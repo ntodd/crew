@@ -58,6 +58,7 @@ defmodule CrewCache.FakeRegistry do
             redirect_host: %{},
             requests: [],
             throttles: %{},
+            tag_heads: %{},
             tokens: %{},
             token_ttl: 300,
             challenge_realm: nil,
@@ -142,6 +143,10 @@ defmodule CrewCache.FakeRegistry do
   @doc "Point a tag somewhere else, as a push would."
   def retag(repo, tag, manifest_digest) do
     update(fn s -> put_in(s.repos[repo].tags[tag], manifest_digest) end)
+  end
+
+  def tag_head(repo, tag, status, headers) do
+    update(fn s -> put_in(s.tag_heads[{repo, tag}], {status, headers}) end)
   end
 
   def corrupt(digest), do: update(&%{&1 | corrupt: MapSet.put(&1.corrupt, digest)})
@@ -245,6 +250,11 @@ defmodule CrewCache.FakeRegistry do
 
         not authorized?(state, repo, auth) ->
           challenge(conn, state, repo)
+
+        kind == "manifests" and conn.method == "HEAD" and
+            is_map_key(state.tag_heads, {repo, ref}) ->
+          {status, headers} = state.tag_heads[{repo, ref}]
+          conn |> merge_resp_headers(headers) |> send_resp(status, "")
 
         kind == "manifests" ->
           manifest(conn, state, repo, ref)

@@ -31,6 +31,39 @@ defmodule CrewCache.RegistryTest do
   end
 
   describe "a pull through the mirror (Design A)" do
+    test "an unusable upstream tag HEAD identifies the registry failure and can recover", %{
+      ctx: ctx
+    } do
+      repo = "docker/library/postgres"
+      image = FakeRegistry.put_image(repo, "18", layers())
+      mirror = "/v2/public.ecr.aws/#{repo}/manifests/18"
+
+      for headers <- [[], [{"docker-content-digest", "invalid"}]] do
+        FakeRegistry.tag_head(repo, "18", 200, headers)
+
+        log =
+          capture_log(fn ->
+            assert %{status: 502, body: body} = req(ctx, :get, mirror)
+            assert body =~ "UNAVAILABLE"
+          end)
+
+        assert log =~ "public.ecr.aws/#{repo}:18"
+        assert log =~ "upstream HEAD returned 200 without a valid Docker-Content-Digest"
+      end
+
+      FakeRegistry.tag_head(repo, "18", 503, [])
+      assert %{status: 502, body: body} = req(ctx, :get, mirror)
+      assert body =~ "UNAVAILABLE"
+
+      FakeRegistry.tag_head(repo, "18", 404, [])
+      assert %{status: 404, body: body} = req(ctx, :get, mirror)
+      assert body =~ "MANIFEST_UNKNOWN"
+
+      FakeRegistry.tag_head(repo, "18", 200, [{"docker-content-digest", image.manifest}])
+      assert %{status: 200, body: body} = req(ctx, :get, mirror)
+      assert FakeRegistry.digest(body) == image.manifest
+    end
+
     test "a cold ECR manifest succeeds after a brief throttle and is cached", %{ctx: ctx} do
       repo = "docker/library/registry"
       image = FakeRegistry.put_image(repo, "2", layers())

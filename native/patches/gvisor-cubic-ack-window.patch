@@ -1,0 +1,16 @@
+Backport google/gvisor 5f8c66e26a94f19486d574255e82b99bf8849ea3.
+Remove when updating to a gVisor revision containing that change.
+https://github.com/google/gvisor/commit/5f8c66e26a94f19486d574255e82b99bf8849ea3
+
+--- a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/cubic.go
++++ b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/cubic.go
+@@ -250,2 +250,7 @@
+-	cwnd := float64(sndCwnd)
+-	for i := 0; i < packetsAcked; i++ {
++	cwnd := float64(sndCwnd)
++	// RFC 9438 section 4.2 bounds the target at cwnd so an ACK does not
++	// reduce the congestion window.
++	if wtRtt < cwnd {
++		wtRtt = cwnd
++	}
++	for i := 0; i < packetsAcked; i++ {
