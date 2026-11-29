@@ -1121,23 +1121,42 @@ defmodule Crew.VMs.ServerTest do
     test "a requested VM's ack timeout waits for the disconnect's delete: still lost, one chain",
          %{box: box, repo: repo} do
       calls = :counters.new(1, [])
+      test = self()
 
-      GitHubStub.stub(
+      routes =
         github_routes(repo,
           delete_status: fn ->
             :counters.add(calls, 1, 1)
             if :counters.get(calls, 1) == 1, do: 500, else: 204
           end
         )
+
+      jit = {"POST", "/repos/#{repo.full_name}/actions/runners/generate-jitconfig"}
+
+      GitHubStub.stub(
+        Map.put(routes, jit, fn conn ->
+          send(test, {:jit_held, self()})
+          receive do: (:release -> routes[jit].(conn))
+        end)
       )
 
       id = place(box, repo)
-      assert_command("vm.start")
-      eventually(fn -> VMs.get!(id).start_op_id end)
+      assert_receive {:jit_held, request}, 1_000
+      server = Server.whereis(id)
 
+      # The disconnect queues right behind the JIT config, so the ack
+      # timer vm.start arms can't run out before the delete starts.
+      :sys.suspend(server)
+      send(request, :release)
+      eventually(fn -> Process.info(server, :message_queue_len) == {:message_queue_len, 1} end)
       VMs.agent_left(box.id)
+      eventually(fn -> Process.info(server, :message_queue_len) == {:message_queue_len, 2} end)
+      :sys.resume(server)
+      assert_command("vm.start")
 
-      # The first delete fails; the ack timer runs out while it waits.
+      # The delete disarms the ack timer vm.start armed; one that fired
+      # anyway, during the failed delete's retry wait, would be ignored.
+      refute Map.has_key?(:sys.get_state(server).timers, :ack)
       assert_receive {:runner_deleted, _}, 1_000
       assert_receive {:runner_deleted, _}, 1_000
       assert await_state(id, "failed").fail_reason == "lost"
