@@ -123,8 +123,11 @@ defmodule CrewCache.Registry do
           {:error, {:rate_limited, retry_after}} ->
             rate_limited(conn, retry_after)
 
-          {:error, status} ->
-            error(conn, status, "MANIFEST_UNKNOWN", "the upstream didn't resolve the tag")
+          {:error, 404} ->
+            error(conn, 404, "MANIFEST_UNKNOWN", "the upstream didn't resolve the tag")
+
+          {:error, 502} ->
+            error(conn, 502, "UNAVAILABLE", "the cache couldn't resolve the upstream tag")
         end
 
       true ->
@@ -155,13 +158,22 @@ defmodule CrewCache.Registry do
             Memo.put_tag(key, value, Config.get().tag_ttl_ms)
             {:ok, value}
           else
-            {:error, 404}
+            Logger.warning(
+              "couldn't resolve #{host.host}/#{repo}:#{tag}: upstream HEAD returned 200 without a valid Docker-Content-Digest"
+            )
+
+            {:error, 502}
           end
 
         {:ok, %{status: status}} ->
+          Logger.info(
+            "couldn't resolve #{host.host}/#{repo}:#{tag}: upstream HEAD returned #{status}"
+          )
+
           {:error, if(status >= 500, do: 502, else: 404)}
 
         {:error, {:rate_limited, _}} = limited ->
+          Logger.info("couldn't resolve #{host.host}/#{repo}:#{tag}: upstream rate limit (429)")
           limited
 
         {:error, reason} ->
