@@ -210,6 +210,22 @@ defmodule CrewWeb.BoxLiveTest do
     assert Boxes.get!(box.id).revoked_at
   end
 
+  test "a native worker's revoke panel shows the command to re-enroll its host", %{conn: conn} do
+    native = box_fixture(type: "linux-native", name: "build01")
+    {:ok, view, _} = live(conn, ~p"/boxes/#{native.id}")
+    assert has_element?(view, "#danger", "add a box with a new name")
+
+    assert has_element?(
+             view,
+             "#danger #reenroll-command",
+             "sudo crew-worker-enroll --reenroll build01 #{Crew.Config.base_url()} NEW_NAME"
+           )
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box_fixture().id}")
+    refute has_element?(view, "#reenroll-command")
+    refute has_element?(view, "#danger", "--reenroll")
+  end
+
   test "the box page updates live when metrics arrive", %{conn: conn} do
     box = box_fixture()
     {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")

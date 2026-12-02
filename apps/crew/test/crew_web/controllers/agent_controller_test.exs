@@ -51,6 +51,63 @@ defmodule CrewWeb.AgentControllerTest do
     assert req.(client_ip()).status == 401
   end
 
+  describe "a native worker naming the box it enrolls as" do
+    setup do
+      admin = Crew.Scope.for_user(user_fixture(role: "admin"))
+
+      {:ok, token} =
+        Crew.Boxes.create_join_token(admin, %{
+          "box_name" => "build04",
+          "box_type" => "linux-native"
+        })
+
+      %{native: token}
+    end
+
+    test "enrolls with the token's own name", %{conn: conn, native: token, key: key} do
+      conn = enroll(conn, token, key, %{"box_name" => "build04"})
+      assert %{"box" => "build04", "type" => "linux-native"} = json_response(conn, 201)
+    end
+
+    test "is refused another box's token, which stays good for its box",
+         %{native: token, key: key} do
+      conn = enroll(new_client(), token, key, %{"box_name" => "build03"})
+      # Nothing about the box the token is for.
+      assert json_response(conn, 409) == %{"error" => "this join token is for another box"}
+      refute Crew.Boxes.get_by_name("build03")
+      refute Crew.Boxes.get_by_name("build04")
+
+      conn = enroll(new_client(), token, key, %{"box_name" => "build04"})
+      assert %{"box" => "build04"} = json_response(conn, 201)
+    end
+
+    test "without a name enrolls as before", %{conn: conn, native: token, key: key} do
+      assert %{"box" => "build04"} = json_response(enroll(conn, token, key, %{}), 201)
+    end
+
+    test "counts a wrong box against the enrollment limit", %{native: token, key: key} do
+      ip = client_ip()
+
+      req = fn ->
+        build_conn()
+        |> put_req_header("x-forwarded-for", ip)
+        |> Map.put(:remote_ip, {127, 0, 0, 1})
+        |> enroll(token, key, %{"box_name" => "build03"})
+      end
+
+      for _ <- 1..10, do: assert(req.().status == 409)
+      assert req.().status == 429
+    end
+  end
+
+  defp enroll(conn, token, key, extra) do
+    post(
+      conn,
+      ~p"/api/agents/enroll",
+      Map.merge(%{"join_token" => token, "public_key" => key}, extra)
+    )
+  end
+
   describe "POST /agent/flatcar/ignition" do
     setup do
       key = Crew.ImageFixtures.keypair()

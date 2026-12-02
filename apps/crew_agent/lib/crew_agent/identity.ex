@@ -54,12 +54,13 @@ defmodule CrewAgent.Identity do
   defp do_enroll(config, opts) do
     {public, private} = Auth.generate_keypair()
 
-    body = %{
-      "join_token" => config.join_token,
-      "public_key" => Base.encode64(public),
-      "os" => to_string(elem(:os.type(), 1)),
-      "agent_version" => version()
-    }
+    body =
+      Map.merge(enroll_name(config), %{
+        "join_token" => config.join_token,
+        "public_key" => Base.encode64(public),
+        "os" => to_string(elem(:os.type(), 1)),
+        "agent_version" => version()
+      })
 
     url = enroll_url(config.url)
 
@@ -79,6 +80,14 @@ defmodule CrewAgent.Identity do
         {:error, "couldn't reach #{url}: #{Exception.message(exception)}"}
     end
   end
+
+  # A native worker's CREW_BOX_NAME always comes from crew-worker-enroll (box.env), so
+  # the control plane can refuse a token for another box. Elsewhere it may be the
+  # hostname, which a token's name needn't match.
+  defp enroll_name(%{driver: "cloud-hypervisor", box_name: name}) when is_binary(name),
+    do: %{"box_name" => name}
+
+  defp enroll_name(_config), do: %{}
 
   defp error_message(%{"error" => message}), do: message
   defp error_message(_), do: "no details"

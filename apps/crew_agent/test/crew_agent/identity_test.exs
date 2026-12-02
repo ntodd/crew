@@ -1,7 +1,7 @@
 defmodule CrewAgent.IdentityTest do
   use ExUnit.Case, async: true
 
-  alias CrewAgent.Identity
+  alias CrewAgent.{Config, Identity}
 
   @moduletag :tmp_dir
 
@@ -31,5 +31,46 @@ defmodule CrewAgent.IdentityTest do
 
     assert mode(agent_dir) == 0o700
     assert {:ok, %Identity{agent_id: "agent-1"}} = Identity.load(agent_dir)
+  end
+
+  # Enrolls against a control plane that refuses the token as another box's,
+  # and returns what the agent sent with what it made of the refusal.
+  defp enroll_refused(driver, tmp) do
+    test = self()
+
+    plug = fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      send(test, {:sent, JSON.decode!(body)})
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(409, ~s({"error":"this join token is for another box"}))
+    end
+
+    config = %Config{
+      url: "wss://crew.example/agent/websocket",
+      join_token: "cj_secret",
+      box_name: "build03",
+      driver: driver,
+      data_dir: tmp
+    }
+
+    result = Identity.enroll(config, req_options: [plug: plug])
+    assert_received {:sent, sent}
+    {sent, result}
+  end
+
+  test "a native worker names the box it enrolls as, and says why it's refused", %{tmp_dir: tmp} do
+    {sent, result} = enroll_refused("cloud-hypervisor", tmp)
+    assert sent["box_name"] == "build03"
+    assert result == {:error, "enrollment refused (HTTP 409): this join token is for another box"}
+    refute File.exists?(Path.join(tmp, "agent/identity.json"))
+  end
+
+  test "other agents enroll without a name", %{tmp_dir: tmp} do
+    for driver <- ~w(firecracker vz) do
+      {sent, _} = enroll_refused(driver, tmp)
+      refute Map.has_key?(sent, "box_name")
+    end
   end
 end

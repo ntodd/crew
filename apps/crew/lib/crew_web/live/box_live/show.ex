@@ -947,8 +947,18 @@ defmodule CrewWeb.BoxLive.Show do
 
       <.panel :if={Scope.admin?(@current_scope)} id="danger" title="Revoke">
         <:subtitle>
-          Deletes the agent's key and drops its connection at once. Re-adding it needs a new join token.
+          Deletes the agent's key and drops its connection at once.
+          <span :if={@box.type == "linux-native"}>
+            To reuse the host, add a box with a new name, then run this on the host with that name and enter its join token.
+          </span>
+          <span :if={@box.type != "linux-native"}>Re-adding it needs a new join token.</span>
         </:subtitle>
+        <div :if={@box.type == "linux-native"} class="mb-4">
+          <.command
+            id="reenroll-command"
+            command={"sudo crew-worker-enroll --reenroll #{@box.name} #{Crew.Config.base_url()} NEW_NAME"}
+          />
+        </div>
         <.button
           id="revoke-box"
           variant="danger_outline"
