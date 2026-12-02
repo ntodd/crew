@@ -944,7 +944,7 @@ box's allocation, whatever state it's in.
 
 | Resource | Rule |
 |---|---|
-| Per-VM limits | `vcpus ≤ max_vcpus_per_vm` and `memory_mib ≤ max_memory_mib_per_vm` (from `capabilities`) |
+| Per-VM limits | `vcpus ≤ max_vcpus_per_vm` and what the VM boots with (`memory_mib` plus the guest reserve) ≤ `max_memory_mib_per_vm` (from `capabilities`) |
 | Memory | Never overcommitted: Σ(`memory_mib + vmm_overhead_mib`) over allocated VMs + this one ≤ `allocatable_memory_mib` |
 | vCPUs | Σ `vcpus` + this one ≤ `allocatable_vcpus × cpu_overcommit` |
 | Disk | `projected_free_mib − 0.5 × disk_gib × 1024 ≥ 0.15 × vm_area_mib` |
@@ -956,8 +956,23 @@ box's allocation, whatever state it's in.
   That's an expected-use estimate for sparse clones. Real exhaustion is
   handled by the disk watchdog (§12.5).
 - **`vmm_overhead_mib`** is the driver's VMM overhead (64 for Firecracker,
-  128 for vz) plus what the guest kernel keeps on top of the VM's memory
-  (`CrewProtocol.GuestMemory`, 199 MiB for an 8 GiB VM).
+  128 for vz, 48 for Cloud Hypervisor) plus what the guest kernel keeps
+  on top of the VM's memory (`CrewProtocol.GuestMemory`, 199 MiB for an
+  8 GiB VM). On Cloud Hypervisor it also counts the host's page tables
+  for guest memory, which grow with the VM: 0.5% of what it boots with
+  (`GuestMemory.page_tables_mib/2`). So an 8 GiB VM, which boots with
+  8,391 MiB, costs 48 + 199 + 41 = 288 MiB on top of its size. Measured
+  on a Debian 13 KVM host with direct I/O, every guest page touched and
+  no huge pages, a Cloud Hypervisor VM's cgroup held 22 and 31 MiB
+  beyond guest RAM at 2 GiB (2 and 32 vCPUs), 47 and 56 at 8 GiB (4 and
+  32), 81 at 16 GiB (8), and 147 and 152 at 32 GiB (16 and 32, 97% of
+  guest memory touched). That's 0.41% of the boot size for the page
+  tables (two 8-byte entries per 4 KiB page), plus about 13 MiB and
+  0.3 MiB per vCPU, which the fixed 48 MiB holds at up to 32 vCPUs. The
+  other drivers keep their flat overhead. A VM's row stores the overhead
+  its placement counted, and later passes count that. A Cloud Hypervisor
+  worker's `max_memory_mib_per_vm` is the largest boot size `b` with
+  `b + 48 + ⌊b / 200⌋` within its memory budget.
 - **`vm_area_mib`** is the size of the clone area (§12.5).
 
 **Ranking eligible boxes** (the first difference wins):
@@ -1523,15 +1538,16 @@ defmodule CrewAgent.Driver do
   @moduledoc "One kind of host: how this box starts, finds and stops job VMs."
 
   @type capabilities :: %{
-          driver: String.t(),               # "firecracker" | "vz" | "null"
+          driver: String.t(),               # "firecracker" | "cloud-hypervisor" | "vz" | "null"
           driver_version: String.t(),
           guest_arch: :x64 | :arm64,
           vcpus: pos_integer(),             # what the driver can give job VMs
           memory_mib: pos_integer(),
           vm_area_mib: pos_integer(),       # size of the clone area (§12.5)
           max_vcpus_per_vm: pos_integer(),
-          max_memory_mib_per_vm: pos_integer(),
-          vmm_overhead_mib: pos_integer(),  # per VM, counted in allocation
+          max_memory_mib_per_vm: pos_integer(),  # the most a VM may boot with
+          vmm_overhead_mib: pos_integer(),  # per VM, counted in allocation; on
+                                            # Cloud Hypervisor, page tables on top (§8.3)
           features: [atom()],               # :rate_limits, :graceful_ctrl_alt_del, ...
           virtualized: boolean(),
           hypervisor_vendor: String.t() | nil,
@@ -1563,8 +1579,10 @@ end
 ```
 
 **Rules:**
-- **The scheduler never sees a driver's name.** It places on capabilities
-  only (§8.3).
+- **The scheduler places on capabilities** (§8.3). The one place it reads
+  the driver's name is Cloud Hypervisor's page tables, which it adds per
+  VM on top of `vmm_overhead_mib` (§8.3). The other drivers keep a flat
+  overhead.
 - **Drivers never talk to the control plane.** The agent owns the protocol,
   the guest API, leases, images and logs.
 - **A driver's `stats/1` is the host's view** of a VM. The guest's own view

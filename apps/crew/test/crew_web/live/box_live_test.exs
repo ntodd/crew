@@ -165,6 +165,32 @@ defmodule CrewWeb.BoxLiveTest do
     refute has_element?(view, "#needs-approval")
   end
 
+  test "a Cloud Hypervisor box's VMM overhead says it grows with the VM", %{conn: conn} do
+    box = box_fixture(name: "debian01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "48 MiB + 0.5% of boot size VMM overhead a VM")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "48 + 0.5% of boot size")
+    # The per-VM maximum is a boot size: the guest reserve is in it.
+    assert has_element?(view, "#capabilities", "Most memory a VM boots with (MiB)")
+  end
+
+  test "a Firecracker box's VMM overhead is flat", %{conn: conn} do
+    box = box_fixture(name: "flatcar01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "firecracker", vmm_overhead_mib: 64)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "64 MiB VMM overhead a VM")
+    refute has_element?(view, "#needs-approval", "+ 0.5% of boot size")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "64")
+    refute has_element?(view, "#capabilities", "+ 0.5% of boot size")
+  end
+
   test "accepting a report that changed meanwhile accepts nothing", %{conn: conn} do
     box = box_fixture(name: "racy", capabilities: nil, pinned_capabilities: nil)
     {:ok, box} = Boxes.report_capabilities(box, capabilities())
@@ -215,7 +241,13 @@ defmodule CrewWeb.BoxLiveTest do
 
     [vm] =
       Crew.VMs.create_placements([
-        %{class: {repo.id, ["crew-m"]}, box: box, size: size, image_id: nil}
+        %{
+          class: {repo.id, ["crew-m"]},
+          box: box,
+          size: size,
+          image_id: nil,
+          vmm_overhead_mib: Crew.VMCase.overhead_mib(box, size)
+        }
       ])
 
     Phoenix.PubSub.broadcast(Crew.PubSub, "box:#{box.id}", {:box_changed, box.id})

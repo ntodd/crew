@@ -216,11 +216,13 @@ defmodule Crew.Scheduler do
   end
 
   # Placement uses the smaller of the pinned and the reported capabilities
-  # (§8.3), and the larger VMM overhead.
+  # (§8.3), and the larger VMM overhead. The driver is the pinned one: a
+  # report that changes it waits for an admin.
   defp caps(pinned, reported) do
     min = fn key -> min(num(pinned[key]), num(reported[key])) end
 
     %{
+      driver: pinned["driver"],
       vcpus: min.("vcpus"),
       memory_mib: min.("memory_mib"),
       vm_area_mib: min.("vm_area_mib"),
@@ -322,7 +324,8 @@ defmodule Crew.Scheduler do
           box: Map.fetch!(boxes, p.box_id),
           size: Map.fetch!(sizes, p.size_id),
           image_id: p.image_id,
-          spare: p.spare
+          spare: p.spare,
+          vmm_overhead_mib: p.vmm_overhead_mib
         }
       end
 
