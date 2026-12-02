@@ -54,7 +54,8 @@ func TestCloudJobConfig(t *testing.T) {
 			Direct  bool
 			Limiter *rateLimiter `json:"rate_limiter_config"`
 		}
-		Net []struct {
+		Serial struct{ Mode, File string }
+		Net    []struct {
 			Tap, Mac string
 			Limiter  *rateLimiter `json:"rate_limiter_config"`
 			TSO      bool         `json:"offload_tso"`
@@ -85,6 +86,10 @@ func TestCloudJobConfig(t *testing.T) {
 		t.Fatal("expected direct I/O, so the clone's page cache isn't charged to the job")
 	}
 	argv := strings.Join(cloudUnit(vm, p, now), " ")
+	// The agent caps console.log by rewriting its tail, which only an appending writer survives.
+	if got.Serial.Mode != "Tty" || got.Serial.File != "" || !strings.Contains(argv, "StandardOutput=append:"+p.Console(vmID)) {
+		t.Errorf("the serial console must reach console.log through the unit's appending stdout: %+v", got.Serial)
+	}
 	// What placement counts, and 64 MiB to spare. The control plane adds the
 	// same numbers up: 48 from the agent and GuestMemory.page_tables_mib's
 	// 10, 41, 83 and 167.
@@ -162,8 +167,20 @@ func TestCloudLauncher(t *testing.T) {
 	}
 	defer sock.Close()
 	t.Setenv("CREW_TEST_INHERITED_SOCKET", "1")
+	// The guest's serial console is the VMM's stdout, which has to be ours:
+	// the unit appends it to console.log.
+	console, err := os.Create(filepath.Join(folder, "console"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer console.Close()
+	defer func(stdout *os.File) { os.Stdout = stdout }(os.Stdout)
+	os.Stdout = console
 	if err = RunCloud(p, vmID, sock.LocalAddr().String()); err != nil {
 		t.Fatal(err)
+	}
+	if out, _ := os.ReadFile(console.Name()); !bytes.Contains(out, []byte("guest console\n")) {
+		t.Fatalf("the VMM's stdout didn't reach ours: %q", out)
 	}
 	sock.SetReadDeadline(time.Now().Add(time.Second))
 	data := make([]byte, 64)
@@ -177,6 +194,7 @@ func TestInheritedCloudAPI(t *testing.T) {
 	if os.Getenv("CREW_TEST_INHERITED_SOCKET") != "1" {
 		t.Skip("child process")
 	}
+	fmt.Println("guest console")
 	fd := os.NewFile(3, "api")
 	defer fd.Close()
 	listener, err := net.FileListener(fd)

@@ -23,7 +23,6 @@ type Peer struct{ UID, GID int }
 type Jail struct {
 	VM     VM
 	Config []byte // the chroot's fc.json
-	Cloud  bool   // serial output is opened by the unprivileged VMM
 	Owner  Peer   // who the clone and kernel must belong to, and who gets the console
 }
 
@@ -208,7 +207,7 @@ func (s *Server) start(ctx context.Context, vmID string, peer Peer) (Response, e
 	if err := s.ensureFilter(ctx); err != nil {
 		return Response{}, err
 	}
-	if err := s.prepareJail(Jail{VM: vm, Config: cfg, Cloud: s.CloudHypervisor, Owner: peer}); err != nil {
+	if err := s.prepareJail(Jail{VM: vm, Config: cfg, Owner: peer}); err != nil {
 		return Response{}, err
 	}
 	argv := SystemdRunArgv(vm, s.Paths, now)
