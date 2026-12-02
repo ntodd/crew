@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -135,14 +139,34 @@ func RunCloud(p Paths, id, notify string) error {
 		return err
 	}
 
-	cmd := exec.Command(p.bin("cloud-hypervisor"), "--api-socket", "fd=3")
-	cmd.ExtraFiles = []*os.File{fd}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName)); err != nil {
+	events, monitor, err := os.Pipe()
+	if err != nil {
 		fd.Close()
 		return err
 	}
+	cmd := exec.Command(p.bin("cloud-hypervisor"), "--api-socket", "fd=3", "--event-monitor", "fd=4")
+	cmd.ExtraFiles = []*os.File{fd, monitor}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err = startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName))
+	monitor.Close()
+	if err != nil {
+		fd.Close()
+		events.Close()
+		return err
+	}
+	// A guest that reboots or panics ends its VM, as Firecracker's does.
+	// Cloud Hypervisor would boot it again on its used disk, with a token
+	// the agent has already taken back.
+	var reset atomic.Bool
+	go func() {
+		defer events.Close()
+		if guestReset(events) {
+			reset.Store(true)
+			fmt.Fprintln(os.Stderr, "crew-vmctl: the guest reset, so its VM ends here")
+			_ = cmd.Process.Kill()
+		}
+	}()
 	defer func() {
 		if cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
@@ -185,5 +209,44 @@ func RunCloud(p Paths, id, notify string) error {
 	if err != nil {
 		return err
 	}
-	return cmd.Wait()
+	// After a reset the VMM dies by the SIGKILL above, or has left by
+	// itself. Any other end is still its failure.
+	if err = cmd.Wait(); reset.Load() && cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
+		return nil
+	}
+	return err
+}
+
+// ExitStatus is what cloud-run exits with after err: the VMM's own status,
+// or 128 plus the signal that ended it, which is how the unit's exit
+// record counts a signal; 1 for a failure of cloud-run's own.
+func ExitStatus(err error) int {
+	var vmm *exec.ExitError
+	if !errors.As(err, &vmm) {
+		return 1
+	}
+	if status, ok := vmm.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	if code := vmm.ExitCode(); code > 0 {
+		return code
+	}
+	return 1
+}
+
+// guestReset reads Cloud Hypervisor's events until the guest resets
+// (true) or the VMM is gone. It never stops reading early: the VMM mustn't
+// find the pipe closed or full.
+func guestReset(events io.Reader) bool {
+	stream := json.NewDecoder(events)
+	for {
+		var e struct{ Source, Event string }
+		if err := stream.Decode(&e); err != nil {
+			_, _ = io.Copy(io.Discard, events)
+			return false
+		}
+		if e.Source == "vm" && e.Event == "rebooting" {
+			return true
+		}
+	}
 }

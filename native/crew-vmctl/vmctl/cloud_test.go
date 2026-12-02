@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -152,7 +153,7 @@ func TestCloudLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\nexec \"" + exe + "\" -test.run=TestInheritedCloudAPI\n"
+	script := "#!/bin/sh\nCREW_TEST_VMM_ARGS=\"$*\" exec \"" + exe + "\" -test.run=TestInheritedCloudAPI\n"
 	if err = os.WriteFile(p.bin("cloud-hypervisor"), []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -215,11 +216,48 @@ func TestCloudLauncher(t *testing.T) {
 	if err = RunCloud(p, vmID, sock.LocalAddr().String()); !errors.Is(err, refused) || ready() {
 		t.Fatalf("started a VMM it couldn't confine: %v", err)
 	}
+	confine = func([]pathRule) error { return nil }
+
+	// A guest that reboots or panics ends its VM, as it does under Firecracker.
+	t.Setenv("CREW_TEST_VMM", "guest reset")
+	began := time.Now()
+	if err = RunCloud(p, vmID, sock.LocalAddr().String()); err != nil || time.Since(began) > 30*time.Second || !ready() {
+		t.Fatalf("a guest reset must end the VM cleanly: %v after %v", err, time.Since(began))
+	}
+	// A VMM that fails by itself is still a failure.
+	t.Setenv("CREW_TEST_VMM", "exit 3")
+	var failed *exec.ExitError
+	if err = RunCloud(p, vmID, sock.LocalAddr().String()); !errors.As(err, &failed) || ExitStatus(err) != 3 {
+		t.Fatalf("lost the VMM's exit status: %v", err)
+	}
+}
+
+// cloud-run ends as its VMM did, so the unit's exit record says how.
+func TestExitStatus(t *testing.T) {
+	killed := exec.Command("/bin/sh", "-c", "kill -KILL $$").Run()
+	for _, c := range []struct {
+		want int
+		err  error
+	}{
+		{1, errors.New("ours")},
+		{7, exec.Command("/bin/sh", "-c", "exit 7").Run()},
+		{137, killed},
+		// Wrapped, as a caller may return it.
+		{137, fmt.Errorf("the VMM: %w", killed)},
+	} {
+		want, err := c.want, c.err
+		if got := ExitStatus(err); got != want {
+			t.Errorf("%v: %d, not %d", err, got, want)
+		}
+	}
 }
 
 func TestInheritedCloudAPI(t *testing.T) {
 	if os.Getenv("CREW_TEST_INHERITED_SOCKET") != "1" {
 		t.Skip("child process")
+	}
+	if args := os.Getenv("CREW_TEST_VMM_ARGS"); args != "--api-socket fd=3 --event-monitor fd=4" {
+		t.Fatalf("started with %q", args)
 	}
 	fmt.Println("guest console")
 	fd := os.NewFile(3, "api")
@@ -248,5 +286,81 @@ func TestInheritedCloudAPI(t *testing.T) {
 		}
 		fmt.Fprint(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
 		conn.Close()
+	}
+	events := os.NewFile(4, "events")
+	switch os.Getenv("CREW_TEST_VMM") {
+	case "guest reset":
+		// Cloud Hypervisor reboots the guest and stays up.
+		fmt.Fprint(events, cloudEvents)
+		time.Sleep(time.Minute)
+	case "exit 3":
+		fmt.Fprint(events, strings.Replace(cloudEvents, `"rebooting"`, `"shutdown"`, 1))
+		os.Exit(3)
+	}
+}
+
+// What Cloud Hypervisor 54.1 wrote to its event monitor when a guest ran reboot.
+const cloudEvents = `{
+  "timestamp": {
+    "secs": 0,
+    "nanos": 14890153
+  },
+  "source": "vm",
+  "event": "booted",
+  "properties": null
+}
+
+{
+  "timestamp": {
+    "secs": 1,
+    "nanos": 559260293
+  },
+  "source": "virtio-device",
+  "event": "reset",
+  "properties": {
+    "id": "_disk0"
+  }
+}
+
+{
+  "timestamp": {
+    "secs": 1,
+    "nanos": 563043338
+  },
+  "source": "vm",
+  "event": "rebooting",
+  "properties": null
+}
+
+`
+
+func TestGuestReset(t *testing.T) {
+	if !guestReset(strings.NewReader(cloudEvents)) {
+		t.Fatal("missed the guest's reset")
+	}
+	shutdown := strings.Replace(cloudEvents, `"rebooting"`, `"shutdown"`, 1)
+	for _, events := range []string{"", shutdown, shutdown[:len(shutdown)/2], "not json"} {
+		if guestReset(strings.NewReader(events)) {
+			t.Fatalf("took %q for a reset", events)
+		}
+	}
+	// Whatever it can't read, it keeps reading: the VMM never finds the pipe closed or full.
+	r, w := io.Pipe()
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := w.Write(append([]byte("not json"), make([]byte, 1<<20)...))
+		w.Close()
+		wrote <- err
+	}()
+	if guestReset(r) {
+		t.Fatal("took garbage for a reset")
+	}
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopped reading the VMM's events")
 	}
 }

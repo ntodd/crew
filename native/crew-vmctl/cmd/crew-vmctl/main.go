@@ -73,7 +73,7 @@ func main() {
 	if args[0] == "cloud-run" && len(args) == 2 && vmctl.IsUUID(args[1]) && os.Geteuid() != 0 {
 		if err := vmctl.RunCloud(paths, args[1], env["NOTIFY_SOCKET"]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			os.Exit(vmctl.ExitStatus(err))
 		}
 		return
 	}

@@ -76,6 +76,9 @@ departs.
 - **The guest's token isn't in `ps`.** The VM is configured over an API
   socket the VMM inherits, and the socket's path is removed once the VM
   boots.
+- **A guest that reboots or panics ends its VM.** Cloud Hypervisor would
+  boot it again on its used disk; `cloud-run` watches the VMM's events
+  and kills it when the guest resets, as a Firecracker VM exits.
 - The agent, crew-vmctl's checks, what root runs and cleanup are as on
   Firecracker boxes.
 
