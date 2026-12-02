@@ -23,6 +23,16 @@ const (
 // 2). The same formula as CrewProtocol.GuestMemory.boot_mib/1.
 func BootMiB(memoryMiB int) int { return memoryMiB + 48 + memoryMiB*37/2000 }
 
+// CloudOverheadMiB is what placement counts for a Cloud Hypervisor VM on
+// top of what it boots with: the 48 MiB the agent reports as its
+// vmm_overhead_mib (CrewAgent.Driver.Firecracker) and 0.5% of the boot
+// size for the host's page tables
+// (CrewProtocol.GuestMemory.page_tables_mib/2). With every guest page
+// touched, direct I/O and no huge pages, the unit's cgroup held this much
+// beyond guest memory: 22 MiB at 2 GiB with 2 vCPUs and 31 MiB with 32,
+// 81 MiB at 16 GiB with 8, 152 MiB at 32 GiB with 32.
+func CloudOverheadMiB(memoryMiB int) int { return 48 + BootMiB(memoryMiB)/200 }
+
 // VM is what crew-vmctl takes from vm.json.
 type VM struct {
 	ID        string
