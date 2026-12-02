@@ -74,7 +74,7 @@ func TestCloudJobConfig(t *testing.T) {
 		t.Fatal("job must keep filesystem confinement and disk/network limits")
 	}
 	argv := strings.Join(cloudUnit(vm, p, now), " ")
-	for _, want := range []string{"--reuid=200003", "--regid=200003", "--bounding-set=-all", "--groups=kvm", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID, "cloud-run " + vmID} {
+	for _, want := range []string{"--reuid=200003", "--regid=200003", "--bounding-set=-all", "--groups=kvm", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID, "cloud-run " + vmID} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %s", want, argv)
 		}

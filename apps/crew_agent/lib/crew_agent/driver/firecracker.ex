@@ -44,8 +44,8 @@ defmodule CrewAgent.Driver.Firecracker do
     config = Config.get()
     vcpus = cpus(config)
     memory = HostMetrics.linux_memory(read(Path.join(config.proc, "meminfo"))).total
-    vcpus = min(vcpus, config.worker_vcpus || vcpus)
-    memory = min(memory, config.worker_memory_mib || memory)
+    vcpus = min(vcpus, config.worker.vcpus || vcpus)
+    memory = min(memory, config.worker.memory_mib || memory)
     {area, _free} = HostMetrics.disk(Config.vms_dir(config))
     info = info()
     {virtualized, vendor} = virtualization()

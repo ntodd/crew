@@ -32,6 +32,8 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 		"CPUQuota=" + strconv.Itoa(vm.VCPUs*100) + "%",
 		"RuntimeMaxSec=" + strconv.FormatInt(max(1, int64(vm.Deadline.Sub(now)/time.Second)), 10),
 		"TasksMax=1024",
+		// As the Firecracker unit: a host short of memory takes a job before Foreman or the agent.
+		"OOMScoreAdjust=500",
 		"NoNewPrivileges=yes",
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP",
 		"PrivateTmp=yes",

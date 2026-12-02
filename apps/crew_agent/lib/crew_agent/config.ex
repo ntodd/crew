@@ -13,8 +13,9 @@ defmodule CrewAgent.Config do
             join_token: nil,
             box_name: nil,
             driver: "null",
-            worker_vcpus: nil,
-            worker_memory_mib: nil,
+            # A native worker's job budget (CREW_WORKER_VCPUS and
+            # CREW_WORKER_MEMORY_MIB); nil advertises the whole host.
+            worker: %{vcpus: nil, memory_mib: nil},
             data_dir: "/srv/crew",
             service_ip: "10.199.0.1",
             vm_net: "10.200.0.0/16",
@@ -24,8 +25,7 @@ defmodule CrewAgent.Config do
             guest_api_port: 7777,
             vzd_socket: nil,
             vmctl_socket: "/run/crew/vmctl.sock",
-            vz_host_reserve_vcpus: 2,
-            vz_host_reserve_mib: 8192,
+            vz_host_reserve: %{vcpus: 2, mib: 8192},
             vz_vm_area_gib: 400,
             # A mac-vz box's cache VM (§15.6, CrewAgent.CacheVM): its address
             # (CREW_VZ_CACHE_ADDR), or its MAC (CREW_VZ_CACHE_MAC) to look

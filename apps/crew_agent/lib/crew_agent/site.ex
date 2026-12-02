@@ -115,7 +115,7 @@ defmodule CrewAgent.Site do
 
     :persistent_term.put({__MODULE__, :egress}, ip)
 
-    if config.driver == "firecracker" and changed do
+    if config.driver in ["firecracker", "cloud-hypervisor"] and changed do
       with {:error, why} <- Firecracker.refresh_site4() do
         Logger.warning("site4 wasn't refilled with the new egress address: #{why}")
       end

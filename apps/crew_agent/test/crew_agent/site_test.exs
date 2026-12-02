@@ -65,4 +65,20 @@ defmodule CrewAgent.SiteTest do
   after
     :persistent_term.erase({Site, :egress})
   end
+
+  @tag :tmp_dir
+  test "a Cloud Hypervisor box asks crew-vmctl to refill site4 with a new egress address", %{
+    tmp_dir: dir
+  } do
+    config = %{Config.get() | driver: "cloud-hypervisor", data_dir: dir}
+
+    # No crew-vmctl answers here, so the attempt shows up as its warning.
+    log =
+      ExUnit.CaptureLog.capture_log(fn -> Site.record_egress(config, "198.51.100.30") end)
+
+    assert log =~ "site4 wasn't refilled with the new egress address"
+    assert File.read!(Path.join([dir, "agent", "egress4"])) == "198.51.100.30\n"
+  after
+    :persistent_term.erase({Site, :egress})
+  end
 end
