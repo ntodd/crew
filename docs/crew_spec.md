@@ -167,15 +167,14 @@ other 14 start as slots free up.
                         ▼
  Browser ─LiveView─► Control plane (Phoenix · SQLite/Postgres · Oban) ── tailnet only
                         ▲ wss:// over the tailnet; agent dials out; signed connect
-     ┌──────────────────┼──────────────────────────────┐
- Linux box           M3 Max box                    M1 Ultra box
- Flatcar (metal or   macOS → vfkit --nested →       macOS
-  host VM on KVM)     Flatcar host VM (nested)       ├ crew agent (darwin, _crewagent)
- ├ crew agent        ├ crew agent                   ├ crew-vzd (LaunchDaemon, _crewvm)
- ├ crew-vmctl (root) ├ crew-vmctl (root)            │   └ crew-vz ×N → job VMs (arm64)
- ├ crew cache        ├ crew cache                   ├ cache VM (Flatcar): crew cache
- └ firecracker ×N    └ firecracker ×N               └ service VM (Flatcar): control
-   (jailed, x86_64)    (jailed, arm64)                plane + parent cache
+     ┌──────────────────┴─────────────────────────┐
+ Linux box                                   Apple silicon Mac
+ Flatcar on metal or in QEMU/KVM              macOS
+ ├ crew agent                                ├ crew agent (darwin, _crewagent)
+ ├ crew-vmctl (root)                         ├ crew-vzd (LaunchDaemon, _crewvm)
+ ├ crew cache                                │   └ crew-vz ×N → arm64 Linux job VMs
+ └ Firecracker ×N (jailed)                   ├ cache VM (Flatcar): crew cache
+                                             └ optional service VM: control plane + parent cache
 ```
 
 A monorepo of separate Mix projects, like Foreman's, and not an umbrella:
@@ -214,7 +213,6 @@ e2e/
 |---|---|---|---|
 | `linux-metal` | Bare-metal Flatcar → agent | `firecracker` | the host's (x86_64 or arm64) |
 | `linux-vm` | Linux with KVM and `nested=1` → Flatcar host VM → agent | `firecracker` | x86_64 |
-| `mac-vm` | macOS 15+ on M3 or later → `vfkit --nested` → Flatcar host VM → agent | `firecracker` | arm64 |
 | `mac-vz` | macOS on Apple Silicon → agent (native) → `crew-vzd` → `crew-vz` per job | `vz` | arm64 |
 
 - **Two hypervisors deep at most** (a host VM on the physical host). A
@@ -225,7 +223,7 @@ e2e/
   - The box page shows them.
   - The setup docs explain that a `linux-vm` box must run on the physical
     host.
-- `mac-vm` depends on spike S1; `mac-vz` on S3 and S4.
+- Existing nested Mac workers drain during migration. [Operator steps](setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz)
 - **A `linux-metal` box needs one disk.** By default `/srv/crew` is
   partition 10 of the OS disk (§12.2, §12.4), since most machines worth
   dedicating have one NVMe drive. A separate data disk is the option.
@@ -235,7 +233,7 @@ e2e/
 | Machine | Runs |
 |---|---|
 | M1 Ultra | The service VM (control plane, parent cache), the cache VM, and a `mac-vz` box |
-| M3 Max | A `mac-vm` box |
+| M3 Max | A `mac-vz` box |
 | Linux machines | `linux-metal` boxes where they're dedicated, `linux-vm` otherwise |
 
 The control plane is a GHCR image run with compose, like Foreman's. It can
@@ -326,7 +324,7 @@ personal account, so it's never missing there.
      - Failures are rate-limited per client, using Foreman's
        `ForemanWeb.ClientIP` (the last `X-Forwarded-For` entry, trusted
        only from loopback), at 60 a minute.
-     - **Correctly signed requests are never rate-limited.**
+     - After 60 signature failures from one client, return 429 before reading further bodies until the minute expires. GitHub redelivery can recover a signed delivery refused during that window.
   3. Insert `webhook_deliveries(github_delivery_id)`. If the id already
      exists, answer 200 and stop.
   4. Enqueue `Crew.GitHub.HookWorker` with the event name, the action and
@@ -335,8 +333,9 @@ personal account, so it's never missing there.
   5. Answer 202. GitHub's 10-second timeout never waits on processing.
 - **Missed deliveries:** GitHub doesn't redeliver on its own.
   - Every 5 minutes, and at boot, `Crew.GitHub.Redeliver` lists
-    `GET /app/hook/deliveries` (JWT auth) back to the newest delivery
-    already processed, at most 3 days back.
+    `GET /app/hook/deliveries` (JWT auth) back to the last completed scan with a
+    ten-minute overlap, at most 3 days back. A scan spanning more than
+    twenty pages resumes from its saved cursor on the next pass.
   - For each failed delivery that isn't in `webhook_deliveries`, it calls
     `POST /app/hook/deliveries/{id}/attempts`.
   - The reconciler (§8.8) covers anything that still slips through.
@@ -384,7 +383,7 @@ personal account, so it's never missing there.
   each repo with Crew activity in the past 24 hours, list its runners. Then
   delete every runner named `crew-<this deployment id>-*` that has:
   - no VM row, or
-  - a VM row in `failed` or `destroyed`, whether the runner shows online or
+  - a VM row in `finished`, `failed` or `destroyed`, whether the runner shows online or
     offline.
 
   Runners of other deployments, such as an e2e test deployment, are never
@@ -423,7 +422,7 @@ All calls go through `Crew.GitHub.Client` (Req). The client:
   450 an hour per installation, under GitHub's secondary limit on
   content-creating requests. JIT generation is served first. Runner DELETEs
   for reaping wait when the bucket is empty.
-- **Backs off** on 403/429 with `retry-after`, or until the reset.
+- **Backs off** on 403/429 with `retry-after` or an exhausted primary budget until reset. A secondary-limit 403 or a 429 without a retry delay starts at one minute and doubles on repeated attempts, up to an hour.
 
 Calls are classed by importance:
 
@@ -985,10 +984,14 @@ with 16 GiB free (largest free: 12 GiB on m3max)".
 | `max_vms` | unset |
 | `spare_pct` | unset (50): the share spare jobs may use (above) |
 
-- **Capabilities are pinned at enrollment** (§19.2 #6). A later report that
-  changes `guest_arch` or `driver`, or moves `vcpus`, `memory_mib` or
-  `vm_area_mib` by more than 10%, puts the box in `needs_approval` (no
-  placements) until an admin accepts it on the box page (audit-logged).
+- **Capabilities are pinned at enrollment** (§19.2 #6). The first report is
+  pinned and puts the box in `needs_approval` (no placements) until an
+  admin accepts it on the box page (audit-logged), so whoever spends a join
+  token can't claim a huge box and draw in the fleet's jobs. So does a
+  later report that changes `guest_arch` or `driver`, or moves `vcpus`,
+  `memory_mib` or `vm_area_mib` by more than 10%. The box page lists
+  everything the report would pin, and Accept is for that report: one
+  the box sent while the admin looked isn't accepted.
 
 **Worked example** (a fixed test in `Crew.Scheduler.PlanTest`): 30 queued
 `crew-m` jobs (4 vCPU, 8 GiB, 60 GiB) from one repo.
@@ -996,12 +999,11 @@ with 16 GiB free (largest free: 12 GiB on m3max)".
 | Box | Reported | Allocatable | Fits m |
 |---|---|---|---|
 | linux-a (`linux-metal`, fc) | 24 vCPU; 65,536 MiB; vm area 768 GiB, all free | vCPU 23 × 1.5 = 34.5; memory 65,536 − (2,048 + 3,276) = 60,212 MiB | vCPU ⌊34.5/4⌋ = 8; memory ⌊60,212 / 8,455⌋ = 7; disk: with k VMs, 786,432 − 30,720k − 30,720 ≥ 117,965 → k ≤ 20 → **7** |
-| m3max (`mac-vm`, fc) | 14 vCPU; 36,864 MiB; vm area 200 GiB | vCPU 13 × 1.5 = 19.5; memory 36,864 − (2,048 + 1,843) = 32,973 | vCPU 4; memory ⌊32,973 / 8,455⌋ = 3; disk: 204,800 − 30,720k − 30,720 ≥ 30,720 → k ≤ 4 → **3** |
+| m3max (`mac-vz`) | 14 vCPU; 36,864 MiB; vm area 200 GiB | vCPU 13 × 1.5 = 19.5; memory 36,864 − (2,048 + 1,843) = 32,973 | vCPU 4; memory ⌊32,973 / 8,519⌋ = 3; disk: 204,800 − 30,720k − 30,720 ≥ 30,720 → k ≤ 4 → **3** |
 | m1ultra (`mac-vz`) | 18 vCPU; 110,592 MiB; vm area 400 GiB | vCPU 17 × 1.5 = 25.5; memory 110,592 − (2,048 + 5,529) = 103,015 | vCPU ⌊25.5/4⌋ = 6; memory ⌊103,015 / 8,519⌋ = 12; disk: 409,600 − 30,720k − 30,720 ≥ 61,440 → k ≤ 10 → **6** |
 
 **Result:** 16 run at once and 14 wait. Each completion frees a slot that
-the next pass fills. (The Macs' figures follow §11.4 for the M1 and the
-vfkit settings for the M3. The RAM numbers are examples, not
+the next pass fills. (The Macs' figures follow §11.4. The RAM numbers are examples, not
 measurements. Each m VM holds 8,192 + 64 (Firecracker) + 199 (guest
 reserve) = 8,455 MiB, or 8,519 MiB on vz.)
 
@@ -1077,11 +1079,26 @@ recorded in `vm_events` and ignored):
 | `vm.state runner_listening` | → idle | → idle | → idle | | | | |
 | `workflow_job.in_progress` names this VM | → busy | → busy | → busy | → busy | | | → busy (see "failed but alive") |
 | `workflow_job.completed` names this VM | → finished | → finished | → finished | → finished | → finished | | → finished |
-| `vm.exited` | → failed (`boot_failed`) | → failed (`boot_failed`/`crashed`) | → failed (`crashed`) | → failed (`crashed`), delete runner | → finished | → destroyed (if cleanup ok) | → destroyed (if cleanup ok) |
+| `vm.exited` | → failed (`boot_failed`) | → failed (`boot_failed`/`crashed`) | → failed (`crashed`) | → failed (`crashed`), delete runner | → finished; with no job linked, `unlinked` until its runner is gone | → destroyed (if cleanup ok) | → destroyed (if cleanup ok) |
 | box disconnects | delete runner (none yet: → failed (`lost`) at once): 204/404 → failed (`lost`); 422 → busy | same | same | same | stays busy | stays | stays |
-| box revoked | → destroyed | → destroyed | → destroyed | → destroyed | → destroyed | → destroyed | → destroyed |
-| join inventory doesn't list the VM | → failed (`lost`) | → failed (`lost`) | → failed (`lost`) | → failed (`lost`) | → finished | → destroyed | → destroyed |
+| box revoked | → destroyed, delete runner | → destroyed, delete runner | → destroyed, delete runner | → destroyed, delete runner | → destroyed; delete the runner if no job is linked | → destroyed | → destroyed |
+| join inventory doesn't list the VM | → failed (`lost`) | → failed (`lost`) | → failed (`lost`) | → failed (`lost`) | → finished; with no job linked, `unlinked` until its runner is gone | → destroyed | → destroyed |
 | join inventory lists the VM as alive | | | | | | sends `vm.stop force` | sends `vm.stop force` |
+
+A `busy` VM with no linked job went busy on the guest's own word (its
+`job_started` hook). When it's gone before GitHub names a job, its JIT
+config may never have been used, and the box still holds it. The VM
+goes `finished` with reason `unlinked` and keeps its share of the box
+while Crew deletes the runner: 204 or 404 (it ran a job and removed
+itself) destroys it, and 422 (it's on a job somewhere) is asked again
+until the runner is gone, giving up after `CREW_IDLE_MAX` + 300 s as
+other deletes do. So a box never holds more runners than it has room
+for. A job GitHub names meanwhile is linked as usual. With a failed
+cleanup, or when the box's inventory lists it alive again (it's sent
+`vm.stop force`), it's `unlinked_cleanup`: the runner's delete and the
+box's cleanup both have to settle, in either order. After a control
+plane restart the delete is asked again, within the give-up counted from
+when the VM finished.
 
 **Timeouts.** A timeout first deletes the VM's runner (when one exists).
 Then:
@@ -1125,10 +1142,19 @@ idempotent by `vm_id` (§10.3) all the same.
 - **Replacements:** a VM that fails before linking a job leaves its class's
   deficit open, so the next pass places a replacement.
 - **Box quarantine:** a box with 3 VM failures in a row before `idle`
-  (counting `boot_failed`, `boot_timeout`, `runner_timeout`, `crashed` and
-  `start_error`, but not `image_not_ready`, `lost` or `cp_restart`) is
+  (counting `boot_failed`, `boot_timeout`, `runner_timeout`, `crashed`,
+  `start_error` and `image_not_ready`, but not `lost` or `cp_restart`) is
   quarantined for 5 minutes, with an activity notice. One success clears
-  the count.
+  the count. `image_not_ready` also marks the image `failed` on that box,
+  so it isn't placed on again until the box prepares it (§13.1); a
+  `ready` the box reported after the VM was placed is left as it is. It
+  counts once for every VM placed before the strike: the rest of a batch,
+  or of VMs placed in earlier passes still waiting on their answer,
+  doesn't count again, so an honest box with a stale image takes one
+  strike. A VM placed after it counts again, whatever `ready` the box
+  reported in between. So a box refusing everything spends at most what
+  it has room for in JIT configs per strike, and three strikes
+  quarantine it.
 - **Class backoff:** a class with 5 failures in a row on any boxes backs off
   1, 2, 4… up to 300 s. The job page shows "Crew can't start runners for
   this class: <last error>".
@@ -1168,13 +1194,15 @@ Its calls are **essential** (§6.6).
   5 minutes until GitHub says it's done: its `workflow_run` `completed`
   may have gone missing too.
 - **Missed jobs:** every 5 minutes, for each enabled repo with Crew jobs in
-  the last 7 days, list the queued and in-progress runs and their jobs, and
-  upsert any job Crew doesn't know.
+  the last 7 days, list the queued and in-progress runs. Check up to two attempts per
+  repository per sweep, finish each round before starting the next, and
+  upsert jobs Crew has missed.
 
 **Poll-only mode:** the missed-job sweep is the only intake. It runs every
 `max(15, ⌈3600 × calls_per_sweep × active_repos ÷ (0.3 × hourly_limit)⌉)`
-seconds, where `calls_per_sweep` is about 3 (two run lists plus their
-jobs). Repos idle for an hour are swept every 5 minutes.
+seconds. Poll-only mode checks every listed attempt. Budget two run lists
+per active repository plus one job list per observed open attempt, with one
+attempt assumed for a newly active repository. Pagination adds calls. Repos idle for an hour are swept every 5 minutes.
 
 ## 9. Control plane
 
@@ -1252,6 +1280,7 @@ what it may show (§18.3).
 | Logs | 30 days (`CREW_LOG_RETENTION_DAYS`), and at most `CREW_LOG_MAX_GIB` in total, oldest deleted first |
 | `box_metrics`, `vm_metrics`, `cache_stats` | 7 days (copy Foreman's `PruneMetrics`) |
 | `usage_days`, `usage_box_days`, `usage_rollups` | Forever: tens of rows a day, and they outlive the job and VM rows they add up (§16.6) |
+| Completed agent operations | `CREW_JOB_RETENTION_DAYS` (default 90 days) after finishing. Unfinished operations stay. |
 | Webhook deliveries | 7 days |
 | Audit log | Forever |
 
@@ -1316,19 +1345,38 @@ Copy Foreman's flow: an admin creates a single-use join token (32 random
 bytes, stored hashed, valid for one hour). The agent generates its keypair
 and registers the public key with the token.
 
+- **An unused token can be cancelled** from Add box, so one made by
+  mistake, or that may have leaked, can't enroll anything: the page lists
+  every token still waiting (name, type, a short fingerprint of its hash,
+  expiry, never the token), and shows a new token's fingerprint with it. Hourly, a token past its hour that never
+  enrolled a box is deleted, and one that did (kept for its box's disks)
+  loses its Tailscale key: none holds a key it can no longer hand out.
+- **Enrollment checks the key before the token**, so a bad key says
+  nothing about whether a token is still good; an `os` or
+  `agent_version` that isn't text is left out.
+
 - **Flatcar boxes:** the control plane renders the Ignition for a join
   token (§12.2). It embeds the join token, the Tailscale auth key, the
   release public key and its fingerprint, plus the GitHub release URLs
-  and SHA-256s of the agent and cache tarballs. The `linux-vm` and
-  `mac-vm` launchers fetch it themselves; `linux-metal`, and a
+  and SHA-256s of the agent and cache tarballs. The `linux-vm` launcher
+  fetches it; `linux-metal`, and a
   `linux-vm` box whose VM is built by hand, download it from **Add box**.
   A `linux-metal` token also keeps the box's disks (§12.2), which its
   reprovision Ignition uses too.
 - **`mac-vz` boxes:** the Add box page shows the steps (§20.2):
   1. download the darwin tarball from the GitHub release;
   2. verify it with the published key fingerprint;
-  3. run `sudo ./install-macos.sh --url … --token …`.
-- **Capabilities are pinned at enrollment** (§8.3).
+  3. run `sudo ./install-macos.sh --url …`, which asks for the join token
+     (so it's on no command line, or in the shell's history, on the Mac).
+- **Capabilities are pinned at enrollment** (§8.3), and the first report
+  waits for an admin before the box gets jobs.
+- **A join token only makes a new box.** Add box refuses a name that
+  belongs to a box already enrolled (or revoked, or retired), and
+  enrollment refuses a token whose name a box took meanwhile (and spends
+  the name's other tokens, so none fetches a first-boot config): a second
+  token would otherwise replace a box's key, and the new key would keep
+  its repos' trust (`allowed_boxes`) and its capacity. A box that's
+  reinstalled from scratch is revoked and enrolled under a new name.
 
 ### 10.3 Commands (control plane → agent)
 
@@ -1364,7 +1412,7 @@ both ends. The vocabulary is fixed: there's no generic exec.
 | `vm.metrics` | `vm_id`, `t`, `cpu_pct`, `mem_used_mib`, `mem_total_mib`, `disk_used_mib`, `net_rx_bps`, `net_tx_bps`, `host_cpu_pct`, `host_rss_mib`; from newer guests, `mem_peak_mib`, `oom_kills`, `cpu_pressure_pct`, `mem_pressure_pct`, `mem_full_pressure_pct` | Every 5 s per VM |
 | `box.metrics` | Host CPU, memory, swap, load, disk, `vm_area_free_mib`, `cache_used_mib`, `vms_running`, `t` | Every 5 s (Foreman's pattern) |
 | `box.capabilities` | §11.1 | On join and on change |
-| `box.inventory` | VMs [{vm_id, alive, since, exited: {reason, exit_status, at} or null}], images [{id, state}] | On join and on request |
+| `box.inventory` | VMs [{vm_id, alive, since, exited: {reason, exit_status, at, cleanup?} or null}], images [{id, state}] | On join and on request |
 | `box.reboot` | `required`, `packages` (≤ 50), `boot_id`, `can_restart`, `os_version`, and on `mac-vz` `cache_vm` {required, packages, boot_id} or null | On join and on change (copy Foreman's `box.reboot`) |
 | `image.state` | `image_id`, `state` ∈ {downloading, verifying, converting, ready, failed}, `progress`, `error` | During prepare |
 | `cache.stats` | Per host: hits, misses, bytes served, bytes stored; evictions; digest mismatches | Every 60 s |
@@ -1806,7 +1854,7 @@ by itself, and nothing reboots a box on its own.
   will fail, and it's audit-logged.
 - **A resent `box.restart`** after the reboot finds a different boot ID
   and answers `ok` with `already: true`. It never reboots twice.
-- **Host VMs:** on `mac-vm`, a guest reboot makes vfkit exit, and launchd
+- **Host VMs:** when a Mac cache VM reboots, vfkit exits and launchd
   starts it again (§12.3). On `linux-vm`, QEMU reboots in place.
 - **Reviewing an update:** the box page shows the pending Flatcar version
   with a link to its release notes on flatcar.org. The admin reads them
@@ -1860,7 +1908,7 @@ but they have no agent:
 
 **Add box** asks for:
 - a name (DNS label, ≤ 40)
-- the type (`linux-metal`, `linux-vm` or `mac-vm`)
+- the type (`linux-metal` or `linux-vm`)
 - a Tailscale auth key, only when there's no Tailscale OAuth client (§5.3)
 - for `linux-metal`, its disks: **one disk** (the default), or a
   **separate data disk**. Both ask for the OS disk, which goes into the
@@ -1877,7 +1925,7 @@ but they have no agent:
 It creates the join token and shows the release-key fingerprint, which
 the admin compares with the one in Crew's README and release notes
 (§20.2). Then:
-- **`linux-vm`, `mac-vm`:** it shows the launcher's one command (§12.3).
+- **`linux-vm`:** it shows the launcher's one command (§12.3).
   The launcher fetches the Ignition itself.
 - **`linux-metal`:** it offers the Ignition for download, and the
   `flatcar-install -d <OS disk>` command.
@@ -1986,7 +2034,7 @@ disk and starts the installed agent.
   command appears once the operator enters the OS disk's by-id path.
 - Tailscale state lives on the data disk (`/srv/crew/tailscale`), so the
   node keeps its identity.
-- On `linux-vm` and `mac-vm`, `crew-box reimage <file>` (§12.3) applies
+- On `linux-vm`, `crew-box reimage <file>` (§12.3) applies
   it. A `linux-vm` box built by hand installs it from Flatcar's live
   image instead (`flatcar-install -d /dev/vda`).
 
@@ -1995,21 +2043,31 @@ disk and starts the installed agent.
 Both launchers copy Foreman's (`priv/agent/vm.sh` and `priv/agent/mac.sh`
 in ntodd/foreman#132), which were tested end to end on an i7-12700 and an
 M4 Max. The control plane serves them at `/agent/linux-vm.sh` and
-`/agent/mac-vm.sh`, built from the running release, with the pinned
+`/agent/mac-cache-vm.sh`, built from the running release, with the pinned
 Flatcar version and its digests filled in. Each is one command:
 
 ```sh
-curl -fsSL https://crew.<tailnet>.ts.net/agent/linux-vm.sh | sudo sh -s -- --token cj_...
-curl -fsSL https://crew.<tailnet>.ts.net/agent/mac-vm.sh   | sudo sh -s -- --token cj_...
+curl -fsSL https://crew.<tailnet>.ts.net/agent/linux-vm.sh | sudo sh -s
+curl -fsSL https://crew.<tailnet>.ts.net/agent/mac-cache-vm.sh   | sudo sh -s -- --role cache --token-file F
 ```
+
+The join token never goes on a command line, where anyone on the host
+could read it (`ps`) during the minutes the box takes to boot and
+enroll, or in the shell's history. `linux-vm.sh` and `install-macos.sh`
+ask for it on the terminal, with echo off, or read `--token-file`;
+`install-macos.sh` hands it to `mac-cache-vm.sh` in a 0600 file it
+removes however the launcher ends. The Ignition fetch on Add box asks
+for it too, and gives it to curl on stdin. Both give it to curl as a file
+(`--data-urlencode join_token@…`), not an argument. `--token` is still
+taken, for older instructions.
 
 **Shared behaviour:**
 - **Options:** `--cpus N`, `--memory GiB`, `--disk GiB` (OS disk,
-  default 12), `--data GiB` (data disk, default 200, minimum 100). Both
+  default 12), `--data GiB` (data disk, Linux default 200, minimum 100; Mac cache default 100, minimum 20). Both
   disks are sparse files.
 - **A bad token fails before anything is downloaded**, and a failed first
   install leaves nothing behind. The launcher fetches the Ignition first,
-  passing `arch` and the public half of an SSH key it generates for
+  passing the Linux architecture when applicable and the public half of an SSH key it generates for
   `crew-box ssh`.
 - **Flatcar** is downloaded from `<arch>-usr/<version>` on Flatcar's
   stable release server and checked against SHA-512 digests from the
@@ -2017,7 +2075,7 @@ curl -fsSL https://crew.<tailnet>.ts.net/agent/mac-vm.sh   | sudo sh -s -- --tok
 - **Running it again** updates the launcher in place and keeps the box
   and its disks. `--cpus` and `--memory` then apply from the next start.
 - **It prints the box's `crew-box: ` lines** from the serial log until
-  `crew-box: enrolled`, or gives up after 10 minutes and says how to
+  `crew-box: enrolled` (worker) or `crew-box: cache ready` (cache), or gives up after 10 minutes and says how to
   watch it.
 - **`crew-box`** manages the box afterwards: `status`, `start`, `stop`,
   `restart`, `ssh`, `logs`, `reimage <ignition>` and `uninstall --yes`.
@@ -2062,8 +2120,7 @@ curl -fsSL https://crew.<tailnet>.ts.net/agent/mac-vm.sh   | sudo sh -s -- --tok
   from a job VM that a listener on the host's `127.0.0.1` can't be
   reached.
 
-**`mac-vm`, and the M1's cache VM and service VM.** Copy Foreman's
-`mac.sh`, with vfkit:
+**The mac-vz cache VM.** The launcher boots Flatcar with vfkit:
 - **vfkit** v0.6.4 (crc-org/vfkit), Red Hat's signed universal release
   with the virtualization entitlement, downloaded from its GitHub release
   and checked against a SHA-256 pinned in the Crew release. It's built on
@@ -2087,12 +2144,7 @@ curl -fsSL https://crew.<tailnet>.ts.net/agent/mac-vm.sh   | sudo sh -s -- --tok
     boot's is kept as `serial.log.1`);
   - `--device virtio-rng`;
   - `--restful-uri unix://<dir>/rest.sock`, which `crew-box status`
-    reads;
-  - `--nested`, **required for `mac-vm` boxes** and not used for the
-    cache and service VMs. The launcher checks first for macOS 15 or
-    later and an M3 or later, and refuses with a message that names
-    both. vfkit itself refuses with "nested virtualization is not
-    supported".
+    reads.
 - **Getting the Ignition in.** vfkit's `--ignition` needs vsock in the
   initrd, which Flatcar's doesn't have, and the OEM partition is btrfs,
   which macOS can't write. So, as in Foreman, a prep boot stages it:
@@ -2381,7 +2433,7 @@ header timeout.
    it, §6.3). The runner must never self-update in a VM.
 8. **Start the runner:**
    - write the JIT config to `/run/crew/jit` (0600, `runner`);
-   - start `run.sh --jitconfig "$(cat /run/crew/jit)"` as `runner`, from a
+   - start `run.sh` with `ACTIONS_RUNNER_INPUT_JITCONFIG` as `runner`, from a
      tiny wrapper that deletes the file once the runner has read it;
    - supervise the runner process through a Port.
 9. **Report** (§16.2): `runner_listening` when the runner prints
@@ -2550,6 +2602,16 @@ VMs don't use it. Instead, each `crew-vz` helper:
   - the destination is in `blocked4`, or in the `site4` list (pushed by the
     agent), **checked on the actual address dialled**; or
   - the VM already has 2048 connections open.
+- **Resets a TCP flow whose guest goes silent:** once bytes to the guest
+  are waiting on an acknowledgement (or its window is closed) and the
+  guest sends nothing on the flow for two minutes, the helper resets it
+  with a RST, so the client sees an error instead of waiting until the
+  job's timeout. Idle flows, and guests that aren't reading but answer
+  window probes, are left alone; the remote side is the macOS kernel's.
+  The retransmission timeout toward the guest is capped at 10 s and
+  gVisor's own give-up, which sends no RST, is pushed past the reset. Each
+  reset is counted (`stalled_flows`) and logged with the guest's TCP
+  state; the final counters go into `vz-exited.json`.
 - **Performance:** spike S4 sets the floor at ≥ 1 Gbit/s for `docker pull`.
 - **This is the vz driver's isolation boundary** (§19.4 #7), and
   conformance item 5 is its acceptance test.
@@ -3256,7 +3318,7 @@ The sidebar has:
     capabilities; firewall and virtualisation.
   - **Reprovision Ignition** (§12.2) and **Revoke** (copy Foreman's).
   - **Add box:** a tab per type, copying Foreman's: the launcher command
-    (`linux-vm`, `mac-vm`), the Ignition download (`linux-metal`, and
+    (`linux-vm`), the Ignition download (`linux-metal`, and
     `linux-vm` for a VM built by hand), or the macOS steps (`mac-vz`)
     (§10.2, §12.2).
 
@@ -3462,8 +3524,7 @@ section.
      through `crew-vmctl`'s fixed verbs (§10.8);
    - nftables (§14.2).
    - On vz: Apple's hypervisor, plus `crew-vz` as `_crewvm` in a sandbox.
-2. **Host VM → physical host:** a second hypervisor boundary on `linux-vm`
-   and `mac-vm` boxes.
+2. **Host VM → physical host:** a second hypervisor boundary on `linux-vm` boxes.
 3. **Job VM → network:** §14.4.
 4. **Job VM → cache:**
    - read-only to guests;
@@ -3518,7 +3579,7 @@ section.
 5. **The guest API token is readable in the guest,** by design (§13.3).
 6. **Nested virtualization isn't a supported Firecracker setup.** It's
    tested in production only on bare metal, and its docs allow nesting for
-   development only. `linux-vm` and `mac-vm` boxes trade that for not
+   development only. `linux-vm` boxes trade that for not
    needing a dedicated machine. `linux-metal` is the hardened option, and
    repos can be pinned to it (`allowed_boxes`).
 7. **The vz driver's network isolation is Crew's own code:** the userspace
@@ -3642,7 +3703,7 @@ A tag `vX.Y.Z` builds everything.
 5. **guest:** guest images for x86_64 and aarch64 (§13.1).
    - The conformance suite runs against `firecracker` on the x86_64 runner
      (S10).
-   - The aarch64 conformance runs before release on the M3 (`mac-vm`)
+   - The aarch64 conformance runs before release on an Apple silicon `mac-vz` box
      through `e2e/release-check.sh`, and its result is attached to the
      release.
 6. **sign:** `mix crew.sign` (copy `mix foreman_agent.sign`) signs each
@@ -3666,6 +3727,11 @@ A tag `vX.Y.Z` builds everything.
 - `agent.update` is signed and checked before download;
 - `current`/`previous` are swapped atomically, with an `update-pending`
   marker;
+- Flatcar root records its highest verified version in `root/version-floor`.
+  To authorize a pinned downgrade, a box administrator writes the exact
+  target version to `/etc/crew-box/allow-downgrade`. Root consumes that
+  authorization once. Its own recovery to the previous installed release
+  preserves the floor.
 - rollback on a crash loop, or no join within 5 minutes;
 - two failures of a version on a box stop it being sent again.
 
@@ -3815,7 +3881,7 @@ jobs(id, repo_id, run_attempt_id null, github_id unique, github_run_id, run_atte
      peak_mem_mib, peak_cpu_pct, avg_cpu_pct, peak_disk_mib, net_bytes, oom bool)
 job_events(id, job_id, source enum(webhook, api, guest, scheduler), kind, payload map, at)
 
-boxes(id, name unique, type enum(linux-metal, linux-vm, mac-vm, mac-vz), driver,
+boxes(id, name unique, type enum(linux-metal, linux-vm, mac-vz), driver,
       guest_arch, public_key, key_fingerprint, agent_version, protocol_version,
       capabilities map, pinned_capabilities map, needs_approval bool,
       allocatable_vcpus_override null, allocatable_memory_mib_override null,
@@ -3952,8 +4018,8 @@ Run these first. They decide details, not the architecture.
 
 | # | Question | How | If it fails |
 |---|---|---|---|
-| S1 | Does Firecracker (arm64) run, with Docker inside, in a Flatcar VM under VZ nested virtualization on the M3 Max? Third parties report a working `/dev/kvm` in such guests; nobody documents Firecracker there. Does the guest kernel need arguments to bring KVM up at virtual EL2? | `mac-vm.sh` (vfkit `--nested`), Flatcar arm64 (its kernel has `CONFIG_KVM=y`), `/dev/kvm`, a microVM running `docker run hello-world`. Measure boot time and a CPU-bound benchmark against the same job under native vz. | The M3 becomes a `mac-vz` box like the M1. Nothing else changes. |
-| S2 | **Resolved** by ntodd/foreman#132: Flatcar arm64 boots under vfkit's EFI bootloader on an M4 Max, and the prep boot of §12.3 stages the Ignition. Its e2e run covers enrollment, reboots, a killed VM, sleep and a real Flatcar update. | What's left is folded into S1 (nested, on the M3) and S3 (as a LaunchDaemon) | None needed |
+| S1 | Retired nested Apple silicon workers in issue #162. | New Mac workers use the native vz driver. | Existing workers drain while operators migrate. |
+| S2 | **Resolved** by ntodd/foreman#132: Flatcar arm64 boots under vfkit's EFI bootloader on an M4 Max, and the prep boot of §12.3 stages the Ignition. Its e2e run covers enrollment, reboots, a killed VM, sleep and a real Flatcar update. | S3 covers operation as a LaunchDaemon | None needed |
 | S3 | Under launchd, with nobody logged in, after a reboot: does VZ work from a LaunchDaemon as `_crewvm`? Does the `sandbox-exec` profile work? Can the helper reach the cache VM (local network privacy)? Does vfkit, with NAT networking, work from a LaunchDaemon (Foreman's runs as a LaunchAgent), and as `_crewvm`? | Install, reboot, test | LaunchAgents can't be the fallback (local network privacy, and nobody is logged in). Run vfkit as root and document it. For `mac-vz`, run unsandboxed as `_crewvm`, documented in security.md. |
 | S4 | Is the `crew-vz` netstack isolated and fast enough? | Conformance 5 plus `iperf3` and `docker pull` (≥ 1 Gbit/s) | First, `VZVmnetNetworkDeviceAttachment` with one vmnet network per VM (macOS 26+), if conformance 5 passes (Apple doesn't document isolation between networks). Second, VZ NAT plus a pf ruleset (needs root). |
 | S5 | Do page capture and worker-log parsing work at the pinned runner version (naming, timestamps, read-after-delete, step records)? **Are pages masked?** | A job with a secret, `::add-mask::`, nested groups and a 20 MB step | Unmasked pages: no live log (§16.2). Worker log won't parse: steps from the API while watched, and page order otherwise. |

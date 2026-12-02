@@ -3,7 +3,7 @@ defmodule CrewWeb.BoxLive.New do
   Add box (§12.2, §10.2): a name and a type, then a single-use join
   token (valid for an hour) and what to run on the machine.
 
-  A Flatcar box (`linux-metal`, `linux-vm`, `mac-vm`) also takes an
+  A Flatcar box (`linux-metal`, `linux-vm`) also takes an
   optional break-glass SSH key, a Tailscale auth key when the control
   plane has no OAuth client to mint one, and on bare metal its disks:
   one disk (the default), which `/srv/crew` shares with Flatcar, or a
@@ -20,7 +20,6 @@ defmodule CrewWeb.BoxLive.New do
   @types [
     {"linux-native", "Debian or Ubuntu on x86-64 (Cloud Hypervisor)"},
     {"mac-vz", "Mac (Virtualization.framework)"},
-    {"mac-vm", "Mac, M3 or later (Firecracker in a Flatcar VM)"},
     {"linux-vm", "Linux with KVM (Flatcar VM)"},
     {"linux-metal", "Dedicated Linux machine (Flatcar on bare metal)"}
   ]
@@ -38,8 +37,18 @@ defmodule CrewWeb.BoxLive.New do
        os_disk: nil,
        data_disk: nil,
        disk_layout: nil
-     )}
+     )
+     |> load_pending()}
   end
+
+  # The token on show has its own Cancel, so it isn't listed again.
+  defp load_pending(socket),
+    do:
+      assign(
+        socket,
+        :pending,
+        Boxes.pending_join_tokens(socket.assigns.current_scope, except: socket.assigns[:token])
+      )
 
   @impl true
   def handle_event("change", %{"box" => params}, socket),
@@ -49,14 +58,16 @@ defmodule CrewWeb.BoxLive.New do
     case Boxes.create_join_token(socket.assigns.current_scope, params) do
       {:ok, token} ->
         {:noreply,
-         assign(socket,
+         socket
+         |> assign(
            token: token,
            box_name: params["box_name"],
            box_type: params["box_type"],
            os_disk: params["os_disk"],
            data_disk: if(params["disk_layout"] == "separate", do: params["data_disk"]),
            disk_layout: params["disk_layout"] || "one"
-         )}
+         )
+         |> load_pending()}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         {:noreply, assign(socket, :form, to_form(changeset, as: :box))}
@@ -64,6 +75,63 @@ defmodule CrewWeb.BoxLive.New do
       {:error, :unauthorized} ->
         {:noreply, put_flash(socket, :error, "Only admins add boxes.")}
     end
+  end
+
+  def handle_event("cancel_token", _params, %{assigns: %{token: token}} = socket)
+      when is_binary(token) do
+    case Boxes.cancel_join_token(socket.assigns.current_scope, token) do
+      :ok ->
+        {:noreply,
+         socket
+         |> put_flash(:info, cancelled(socket.assigns.box_type))
+         |> back_to_form()}
+
+      {:error, :not_found} ->
+        {:noreply,
+         socket
+         |> back_to_form()
+         |> put_flash(:error, "That token has already enrolled its box, or gone.")}
+
+      {:error, :unauthorized} ->
+        {:noreply, put_flash(socket, :error, "Only admins add boxes.")}
+    end
+  end
+
+  def handle_event("cancel_pending", %{"id" => id}, socket) do
+    type = Enum.find_value(socket.assigns.pending, &(&1.id == id && &1.box_type))
+
+    {kind, text} =
+      case Boxes.cancel_pending_token(socket.assigns.current_scope, id) do
+        :ok -> {:info, cancelled(type)}
+        {:error, :not_found} -> {:error, "That token has already enrolled its box, or gone."}
+        {:error, :unauthorized} -> {:error, "Only admins add boxes."}
+      end
+
+    {:noreply, socket |> load_pending() |> put_flash(kind, text)}
+  end
+
+  # A Flatcar box's first-boot config, once downloaded, holds a Tailscale
+  # key that cancelling the token here doesn't revoke.
+  defp cancelled(type) when type in ["linux-vm", "linux-metal"],
+    do:
+      "Cancelled the join token. Nothing can enroll with it. If its first-boot config may " <>
+        "have been downloaded, revoke its Tailscale key in Tailscale's admin console, and " <>
+        "remove any machine it already joined to the tailnet (Machines)."
+
+  defp cancelled(_), do: "Cancelled the join token. Nothing can enroll with it."
+
+  # A fresh form: nothing the last one held, a pasted Tailscale key above
+  # all, goes into the next token.
+  defp back_to_form(socket) do
+    socket
+    |> assign(
+      token: nil,
+      box_name: nil,
+      box_type: nil,
+      form:
+        to_form(%{"box_name" => "", "box_type" => socket.assigns.box_type || "mac-vz"}, as: :box)
+    )
+    |> load_pending()
   end
 
   defp types, do: @types
@@ -126,7 +194,7 @@ defmodule CrewWeb.BoxLive.New do
     </p>
     <.command
       id={@fetch_id}
-      command={"(umask 077; f=crew-#{@box_name}.ign; rm -f \"$f.new\" && curl -fsSL -X POST -d join_token=#{@token} -d arch=amd64 #{Crew.Config.base_url()}/agent/flatcar/ignition -o \"$f.new\" && mv -f \"$f.new\" \"$f\")"}
+      command={"(umask 077; f=crew-#{@box_name}.ign; s=$(stty -g 2>/dev/null); trap 'stty \"$s\" 2>/dev/null' EXIT; trap 'exit 130' INT; stty -echo 2>/dev/null; printf 'Join token: '; read -r t; stty \"$s\" 2>/dev/null; echo; rm -f \"$f.new\" && printf %s \"$t\" | curl -fsSL -X POST --data-urlencode join_token@- -d arch=amd64 #{Crew.Config.base_url()}/agent/flatcar/ignition -o \"$f.new\" && mv -f \"$f.new\" \"$f\")"}
     />
     <p class="mb-2 mt-4 text-sm text-ink-2">
       Then, from Flatcar's live image, install it to the OS disk{if @data_disk?,
@@ -181,6 +249,12 @@ defmodule CrewWeb.BoxLive.New do
           </fieldset>
 
           <div :if={@type in Flatcar.types()} id="flatcar-fields" class="space-y-2">
+            <.input field={@form[:uplink]} label="Uplink interface (optional)" placeholder="eno2" />
+            <.input
+              field={@form[:extra_blocked]}
+              label="Additional blocked IPv4 addresses or CIDRs (comma-separated)"
+              placeholder="203.0.113.7, 198.51.100.0/24"
+            />
             <div :if={@type == "linux-metal"}>
               <fieldset id="disk-layout" class="mb-3">
                 <legend class="label">Disks</legend>
@@ -274,6 +348,36 @@ defmodule CrewWeb.BoxLive.New do
         </.form>
       </.panel>
 
+      <.panel :if={@pending != []} id="pending-tokens" title="Join tokens still waiting">
+        <:subtitle>
+          Each enrolls one box until it expires. Cancel one that was made by mistake, or may have leaked.
+        </:subtitle>
+        <ul class="divide-y divide-line text-sm">
+          <li
+            :for={t <- @pending}
+            id={"pending-#{t.id}"}
+            class="flex items-center justify-between gap-3 py-2"
+          >
+            <span>
+              <span class="font-mono">{t.box_name}</span>
+              <span class="text-ink-3">
+                · {t.box_type} · <span class="font-mono">{t.fingerprint}</span>
+                · expires {Calendar.strftime(t.expires_at, "%H:%M UTC")}
+              </span>
+            </span>
+            <.button
+              size="sm"
+              variant="ghost"
+              phx-click="cancel_pending"
+              phx-value-id={t.id}
+              data-confirm={"Cancel #{t.box_name}'s join token #{t.fingerprint}? Nothing can enroll with it after."}
+            >
+              Cancel
+            </.button>
+          </li>
+        </ul>
+      </.panel>
+
       <.panel :if={@token} id="join-instructions" title={"Add #{@box_name}"}>
         <:subtitle>
           Compare the release key's fingerprint with the one in Crew's README and release notes first.
@@ -307,27 +411,36 @@ defmodule CrewWeb.BoxLive.New do
             </ol>
             <.command
               id="join-command"
-              command={"sudo ./install-macos.sh --url #{agent_url()}/agent/websocket --token #{@token}#{release_key_option()} --cache-vm"}
+              command={"sudo ./install-macos.sh --url #{agent_url()}/agent/websocket --name #{@box_name}#{release_key_option()} --cache-vm"}
             />
+            <p class="mt-3 mb-2 text-sm text-ink-2">
+              When it asks, paste the join token. It goes on no command line on the Mac, or in its shell's history.
+            </p>
+            <.command id="join-token" command={@token} />
             <p id="cache-vm-note" class="mt-3 text-xs text-ink-3">
               <span class="font-mono">--cache-vm</span>
               first makes the box's registry cache: a small Flatcar VM on the same Mac (2 CPUs, 4 GiB, a 100 GiB sparse data disk) that its job VMs pull images through.
               Without it, set <span class="font-mono">CREW_VZ_DNS_FALLBACK</span>
               in the agent's env so job VMs can resolve names.
             </p>
-          <% type when type in ["linux-vm", "mac-vm"] -> %>
+          <% "linux-vm" -> %>
             <p class="mb-2 text-sm text-ink-2">On the host, run:</p>
             <.command
               id="join-command"
-              command={"curl -fsSL #{Crew.Config.base_url()}/agent/#{type}.sh | sudo sh -s -- --token #{@token}"}
+              command={"curl -fsSL #{Crew.Config.base_url()}/agent/linux-vm.sh | sudo sh -s"}
             />
+            <p class="mt-3 mb-2 text-sm text-ink-2">
+              When it asks, paste the join token. It never goes on the host's command line, where anyone on it could read it.
+            </p>
+            <.command id="join-token" command={@token} />
             <p class="mt-3 text-xs text-ink-3">
-              It takes <span class="font-mono">--cpus N</span>,
+              It takes <span class="font-mono">--token-file FILE</span>
+              (no terminal), <span class="font-mono">--cpus N</span>,
               <span class="font-mono">--memory GiB</span>
               and <span class="font-mono">--data GiB</span>
               (the data disk, 200 by default, at least 100). It prints the box's progress until it has enrolled.
             </p>
-            <div :if={type == "linux-vm"} id="hand-built-vm" class="mt-6 border-t border-line pt-4">
+            <div id="hand-built-vm" class="mt-6 border-t border-line pt-4">
               <p class="mb-3 text-sm text-ink-2">
                 Or, where the launcher can't run (TrueNAS SCALE, say), build the VM yourself:
                 host CPU passthrough (it runs VMs of its own), UEFI, fixed memory, and two VirtIO disks,
@@ -351,7 +464,29 @@ defmodule CrewWeb.BoxLive.New do
               data_disk?={@disk_layout == "separate"}
               data_disk={@data_disk}
             />
+            <p class="mt-3 mb-2 text-sm text-ink-2">
+              The join token, for the fetch when it asks:
+            </p>
+            <.command id="join-token" command={@token} />
         <% end %>
+
+        <p id="join-fingerprint" class="mt-4 text-xs text-ink-3">
+          Its fingerprint, to tell it apart in the list of tokens still waiting:
+          <span class="font-mono">{Boxes.token_fingerprint(@token)}</span>
+        </p>
+
+        <div class="mt-6 border-t border-line pt-4">
+          <.button
+            id="cancel-token"
+            size="sm"
+            variant="ghost"
+            phx-click="cancel_token"
+            data-confirm="Cancel this join token? Nothing can enroll with it after."
+          >
+            Cancel this token
+          </.button>
+          <span class="ml-2 text-xs text-ink-3">If it was made by mistake. Unused, it expires in an hour anyway.</span>
+        </div>
 
         <div :if={Crew.Config.dev?()} id="dev-command" class="mt-6">
           <p class="mb-2 text-sm text-ink-2">Development: run an agent here with the null driver.</p>

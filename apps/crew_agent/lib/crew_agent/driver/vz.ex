@@ -16,7 +16,9 @@ defmodule CrewAgent.Driver.VZ do
   """
   @behaviour CrewAgent.Driver
 
-  alias CrewAgent.{Config, Images}
+  require Logger
+
+  alias CrewAgent.{Config, Images, Site}
   alias CrewAgent.Driver.VZ.Daemon
 
   @overhead_mib 128
@@ -47,14 +49,19 @@ defmodule CrewAgent.Driver.VZ do
          # crew-vzd's default ceiling: the Mac's memory less 2 GiB.
          max_memory_mib_per_vm: min(memory, mem_mib - 2048),
          vmm_overhead_mib: @overhead_mib,
-         features: ["graceful_stop"],
+         features:
+           if(Site.echo_configured?(),
+             do: ["graceful_stop"],
+             else: ["graceful_stop", "no_egress_echo"]
+           ),
          virtualized: virtualized,
          hypervisor_vendor: if(virtualized, do: "apple"),
          # The boundary is crew-vzd's helpers; with a cache VM, guests
          # also need it for DNS, so the box takes no jobs until it answers
          # (after a Mac reboot the agent can be up first, §15.6).
          firewall_ok:
-           match?({:ok, _}, daemon(%{"op" => "list"})) and CrewAgent.CacheVM.ready?(config),
+           (not Site.echo_configured?() or is_binary(Site.egress())) and
+             match?({:ok, _}, daemon(%{"op" => "list"})) and CrewAgent.CacheVM.ready?(config),
          sleep_disabled: sleep_disabled?()
        }}
     end
@@ -209,8 +216,14 @@ defmodule CrewAgent.Driver.VZ do
   defp cache_addr(config), do: CrewAgent.CacheVM.address(config) || ""
 
   defp write_config(config, spec) do
-    body = Jason.encode!(vz_json(config, spec))
-    CrewAgent.SafeFS.write_atomic(Path.join(spec.vm_dir, "vz.json"), body, 0o640)
+    cfg = vz_json(config, spec)
+    ip = Site.egress()
+
+    if Site.echo_configured?() and (is_nil(ip) or "#{ip}/32" not in cfg["site4"]) do
+      {:error, "site egress address unknown"}
+    else
+      CrewAgent.SafeFS.write_atomic(Path.join(spec.vm_dir, "vz.json"), Jason.encode!(cfg), 0o640)
+    end
   end
 
   @impl true
@@ -280,11 +293,24 @@ defmodule CrewAgent.Driver.VZ do
 
     with {:ok, body} <- File.read(path),
          {:ok, %{"code" => code} = record} <- Jason.decode(body) do
+      log_stalls(vm_id, record["net"])
       {:ok, %{code: code, reason: reason(record["reason"])}}
     else
       _ -> :unknown
     end
   end
+
+  # The helper resets a TCP flow whose bytes wait untaken past its stall
+  # timeout (native/crew-vz/netstack/flow.go). Each one is a job that
+  # would have hung; the VM's vz.log, kept for an hour, has the detail.
+  defp log_stalls(vm_id, %{"stalled_flows" => n} = net) when is_integer(n) and n > 0 do
+    Logger.warning(
+      "VM #{vm_id}: crew-vz reset #{n} stalled TCP flows " <>
+        "(frames_out_lost #{net["frames_out_lost"] || 0}); each is logged in its vz.log"
+    )
+  end
+
+  defp log_stalls(_vm_id, _net), do: :ok
 
   defp reason("deadline"), do: "killed_deadline"
   defp reason("killed"), do: "killed_stop"

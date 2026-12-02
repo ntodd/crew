@@ -18,7 +18,7 @@ defmodule CrewWeb.BoxLiveTest do
   end
 
   describe "the list's fleet overview" do
-    defp online(box), do: {:ok, _} = Registry.register(Crew.Registry, {:agent, box.id}, %{})
+    defp online(box), do: :ok = Crew.Agents.register(box.id)
 
     setup do
       a = box_fixture(name: "alpha")
@@ -105,7 +105,7 @@ defmodule CrewWeb.BoxLiveTest do
 
   test "the box page warns when the firewall isn't verified", %{conn: conn} do
     box = box_fixture(name: "truenas", firewall_ok: false)
-    {:ok, _} = Registry.register(Crew.Registry, {:agent, box.id}, %{})
+    :ok = Crew.Agents.register(box.id)
     {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
 
     assert has_element?(view, "#firewall-unverified", "Crew places no jobs on this box")
@@ -149,6 +149,31 @@ defmodule CrewWeb.BoxLiveTest do
     view |> element("#approve-capabilities") |> render_click()
     refute has_element?(view, "#needs-approval")
     refute Boxes.get!(box.id).needs_approval
+  end
+
+  test "a box that just enrolled waits for an admin to accept what it reported", %{conn: conn} do
+    box = box_fixture(name: "fresh", capabilities: nil, pinned_capabilities: nil)
+    {:ok, box} = Boxes.report_capabilities(box, capabilities())
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "The agent reports what this box has")
+    # Everything it'd be accepted with, not just a summary.
+    assert has_element?(view, "#needs-approval", "vz")
+    assert has_element?(view, "#needs-approval", "vm area")
+    assert has_element?(view, "#needs-approval", "VMM overhead")
+    view |> element("#approve-capabilities") |> render_click()
+    refute has_element?(view, "#needs-approval")
+  end
+
+  test "accepting a report that changed meanwhile accepts nothing", %{conn: conn} do
+    box = box_fixture(name: "racy", capabilities: nil, pinned_capabilities: nil)
+    {:ok, box} = Boxes.report_capabilities(box, capabilities())
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+
+    stale = Boxes.report_digest(box)
+    {:ok, _} = Boxes.report_capabilities(Boxes.get!(box.id), capabilities(vcpus: 4096))
+    render_click(view, "approve", %{"digest" => stale})
+    assert Boxes.get!(box.id).needs_approval
   end
 
   test "revoking a box", %{conn: conn} do
@@ -239,10 +264,84 @@ defmodule CrewWeb.BoxLiveTest do
       assert html =~ "install-macos.sh"
       # With its cache VM (§15.6), which the installer makes first.
       assert has_element?(view, "#join-command", "--cache-vm")
+      assert has_element?(view, "#join-command", "--name m1ultra")
       assert has_element?(view, "#cache-vm-note")
-      assert [_, token] = Regex.run(~r/--token (cj_[A-Za-z0-9_-]+)/, html)
+      # It asks for the token, so it's on no command line, or in the
+      # shell's history, on the Mac.
+      refute has_element?(view, "#join-command", "cj_")
+      assert [_, token] = Regex.run(~r/id="join-token".*?(cj_[A-Za-z0-9_-]+)/s, html)
       {public, _} = CrewProtocol.Auth.generate_keypair()
       assert {:ok, _} = Boxes.enroll(token, %{"public_key" => Base.encode64(public)})
+    end
+
+    test "a token still waiting can be cancelled later, from a fresh page", %{conn: conn} do
+      {:ok, raw} =
+        Boxes.create_join_token(Crew.Scope.for_user(user_fixture(role: "admin")), %{
+          "box_name" => "leaked",
+          "box_type" => "linux-vm"
+        })
+
+      {:ok, view, html} = live(conn, ~p"/boxes/new")
+      assert has_element?(view, "#pending-tokens", "leaked")
+      refute html =~ raw
+      view |> element("#pending-tokens button", "Cancel") |> render_click()
+      refute has_element?(view, "#pending-tokens", "leaked")
+      assert has_element?(view, "#flash-info", "Machines")
+      {public, _} = CrewProtocol.Auth.generate_keypair()
+
+      assert {:error, :invalid_token} =
+               Boxes.enroll(raw, %{"public_key" => Base.encode64(public)})
+    end
+
+    test "two tokens for one name are told apart by a fingerprint", %{conn: conn} do
+      admin = Crew.Scope.for_user(user_fixture(role: "admin"))
+      attrs = %{"box_name" => "twin", "box_type" => "linux-vm"}
+      {:ok, a} = Boxes.create_join_token(admin, attrs)
+      {:ok, b} = Boxes.create_join_token(admin, attrs)
+      {fa, fb} = {Boxes.token_fingerprint(a), Boxes.token_fingerprint(b)}
+      assert fa != fb
+
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      assert has_element?(view, "#pending-tokens li", fa)
+      row = Enum.find(Boxes.pending_join_tokens(admin), &(&1.fingerprint == fa))
+      view |> element("#pending-#{row.id} button") |> render_click()
+      refute has_element?(view, "#pending-tokens li", fa)
+      assert has_element?(view, "#pending-tokens li", fb)
+    end
+
+    test "a token made by mistake can be cancelled", %{conn: conn} do
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      view |> form("#add-box", %{"box" => %{"box_type" => "linux-vm"}}) |> render_change()
+
+      params = %{
+        "box" => %{
+          "box_name" => "typo",
+          "box_type" => "linux-vm",
+          "tailscale_auth_key" => "tskey-auth-secret1"
+        }
+      }
+
+      # Typed in, then submitted.
+      view |> form("#add-box", params) |> render_change()
+      html = view |> form("#add-box", params) |> render_submit()
+
+      [_, token] = Regex.run(~r/id="join-token".*?(cj_[A-Za-z0-9_-]+)/s, html)
+      # The one on show has its own Cancel, not a second one in the list,
+      # and its fingerprint, to tell it apart there later.
+      refute has_element?(view, "#pending-tokens", "typo")
+      assert has_element?(view, "#join-fingerprint", Boxes.token_fingerprint(token))
+      view |> element("#cancel-token") |> render_click()
+      refute has_element?(view, "#join-instructions")
+      # A Flatcar box's first-boot config carries a Tailscale key of its own.
+      assert has_element?(view, "#flash-info", "Tailscale")
+      assert has_element?(view, "#flash-info", "Machines")
+      # The next token starts from nothing the cancelled one had.
+      refute has_element?(view, "#box_box_name[value=typo]")
+      refute render(view) =~ "tskey-auth-secret1"
+      {public, _} = CrewProtocol.Auth.generate_keypair()
+
+      assert {:error, :invalid_token} =
+               Boxes.enroll(token, %{"public_key" => Base.encode64(public)})
     end
 
     # The agent checks its updates against it (§20.2).
@@ -258,16 +357,10 @@ defmodule CrewWeb.BoxLiveTest do
       assert has_element?(view, "#join-command", "--release-key #{Base.encode64(key.public)}")
     end
 
-    test "shows the launcher command for linux-vm and mac-vm", %{conn: conn} do
+    test "mac-vz is the only Mac worker offered", %{conn: conn} do
       {:ok, view, _} = live(conn, ~p"/boxes/new")
-
-      html =
-        view
-        |> form("#add-box", %{"box" => %{"box_name" => "m3max", "box_type" => "mac-vm"}})
-        |> render_submit()
-
-      assert html =~ "/agent/mac-vm.sh | sudo sh -s -- --token cj_"
-      refute has_element?(view, "#ignition-download")
+      assert has_element?(view, "input[type=radio][value=mac-vz]")
+      refute has_element?(view, "input[type=radio][value=mac-vm]")
     end
 
     # A Flatcar VM built by hand, on a host the launcher can't run on
@@ -285,9 +378,11 @@ defmodule CrewWeb.BoxLiveTest do
         |> form("#add-box", %{"box" => %{"box_name" => "nas1", "box_type" => "linux-vm"}})
         |> render_submit()
 
-      # The launcher stays the way in.
-      assert [_, token] =
-               Regex.run(~r/linux-vm\.sh \| sudo sh -s -- --token (cj_[A-Za-z0-9_-]+)/, html)
+      # The launcher stays the way in. It asks for the token, so the token
+      # never goes on the host's command line.
+      assert has_element?(view, "#join-command", "linux-vm.sh | sudo sh -s")
+      refute has_element?(view, "#join-command", "cj_")
+      assert [_, token] = Regex.run(~r/id="join-token".*?(cj_[A-Za-z0-9_-]+)/s, html)
 
       assert has_element?(
                view,
@@ -296,6 +391,9 @@ defmodule CrewWeb.BoxLiveTest do
 
       assert has_element?(view, "#ignition-download input[name=join_token][value='#{token}']")
       assert has_element?(view, "#ignition-fetch-command", "(umask 077; ")
+      # The command asks for the token and gives it to curl on stdin.
+      assert has_element?(view, "#ignition-fetch-command", "join_token@-")
+      refute has_element?(view, "#ignition-fetch-command", "cj_")
       assert has_element?(view, "#ignition-fetch-command", "arch=amd64")
       # VirtIO disks: the OS disk is /dev/vda, and the Ignition formats
       # /dev/vdb as the data disk.
@@ -420,6 +518,8 @@ defmodule CrewWeb.BoxLiveTest do
         |> render_submit()
 
       assert [_, token] = Regex.run(~r/value="(cj_[A-Za-z0-9_-]+)"/, html)
+      # Shown to paste when the fetch asks, too.
+      assert has_element?(view, "#join-token", token)
 
       assert has_element?(
                view,
@@ -459,7 +559,11 @@ defmodule CrewWeb.BoxLiveTest do
 
       File.write!(curl, """
       #!/bin/sh
-      while [ $# -gt 0 ]; do [ "$1" = -o ] && echo '{"ignition":{}}' > "$2"; shift; done
+      while [ $# -gt 0 ]; do
+        [ "$1" = -o ] && echo '{"ignition":{}}' > "$2"
+        [ "$1" = join_token@- ] && cat > sent-token
+        shift
+      done
       exit 0
       """)
 
@@ -467,12 +571,15 @@ defmodule CrewWeb.BoxLiveTest do
       File.write!(Path.join(dir, "crew-rack1.ign"), "old")
       File.chmod!(Path.join(dir, "crew-rack1.ign"), 0o644)
 
+      # It asks for the token: typed in, as it were.
       {_, 0} =
-        System.cmd("sh", ["-c", command],
+        System.cmd("sh", ["-c", ~s(printf '%s\\n' "$1" | sh -c "$0"), command, token],
           cd: dir,
-          env: [{"PATH", Path.join(dir, "bin") <> ":/usr/bin:/bin"}]
+          env: [{"PATH", Path.join(dir, "bin") <> ":/usr/bin:/bin"}],
+          stderr_to_stdout: true
         )
 
+      assert File.read!(Path.join(dir, "sent-token")) == token
       assert File.read!(Path.join(dir, "crew-rack1.ign")) =~ "ignition"
       assert File.stat!(Path.join(dir, "crew-rack1.ign")).mode |> Bitwise.band(0o777) == 0o600
       assert has_element?(view, "#join-instructions", "Delete it once the box has enrolled")
@@ -508,13 +615,13 @@ defmodule CrewWeb.BoxLiveTest do
 
     test "asks for a Tailscale auth key only without an OAuth client", %{conn: conn} do
       {:ok, view, _} = live(conn, ~p"/boxes/new")
-      view |> form("#add-box", %{"box" => %{"box_type" => "mac-vm"}}) |> render_change()
+      view |> form("#add-box", %{"box" => %{"box_type" => "linux-vm"}}) |> render_change()
       assert has_element?(view, "#box_tailscale_auth_key")
 
       Application.put_env(:crew, :tailscale, %{client_id: "k", client_secret: "s", tailnet: "-"})
       on_exit(fn -> Application.delete_env(:crew, :tailscale) end)
       {:ok, view, _} = live(conn, ~p"/boxes/new")
-      view |> form("#add-box", %{"box" => %{"box_type" => "mac-vm"}}) |> render_change()
+      view |> form("#add-box", %{"box" => %{"box_type" => "linux-vm"}}) |> render_change()
       refute has_element?(view, "#box_tailscale_auth_key")
       assert has_element?(view, "#tailscale-minted")
     end
@@ -657,12 +764,13 @@ defmodule CrewWeb.BoxLiveTest do
       assert has_element?(view, "#reprovision-command", "flatcar-install -d #{@os_disk}")
     end
 
-    test "a VM box's says to use crew-box reimage", %{conn: conn} do
+    test "a retired Mac shows migration steps and continues to show its VMs", %{conn: conn} do
       box = box_fixture(type: "mac-vm")
       {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
-      assert has_element?(view, "#reprovision", "crew-box reimage")
-      refute has_element?(view, "#reprovision input[name=data_disk]")
-      refute has_element?(view, "#reprovision-install-command")
+      assert has_element?(view, "#retired-mac-worker", "sudo crew-box stop #{box.name}")
+      assert has_element?(view, "#vms")
+      refute has_element?(view, "#reprovision")
+      refute has_element?(view, "#undrain")
     end
 
     test "a linux-vm box's also says how to reinstall a VM built by hand", %{conn: conn} do
@@ -780,7 +888,7 @@ defmodule CrewWeb.BoxLiveTest do
     end
 
     defp as_agent(box) do
-      {:ok, _} = Registry.register(Crew.Registry, {:agent, box.id}, %{})
+      :ok = Crew.Agents.register(box.id)
       box
     end
 

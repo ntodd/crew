@@ -24,7 +24,7 @@ departs.
 
 ### Job VM and host (the main boundary)
 
-**Firecracker boxes (`linux-metal`, `linux-vm`, `mac-vm`):**
+**Firecracker boxes (`linux-metal`, `linux-vm`):**
 
 - KVM and Firecracker's small device model, started through the jailer:
   a chroot per VM, a unique uid and gid (`200000 + lease`), a private
@@ -82,9 +82,8 @@ departs.
 
 ### Host VM and physical host
 
-`linux-vm` and `mac-vm` boxes add a second hypervisor boundary: Flatcar
-in QEMU (Linux) or vfkit (macOS), with nested virtualization for
-Firecracker inside it.
+On a `linux-vm` box, Flatcar runs in QEMU on Linux. KVM provides nested
+virtualization for the Firecracker job VMs inside it.
 
 ### Job VM and the network
 
@@ -148,12 +147,20 @@ own code (see Known gaps).
   makes its own ed25519 keypair; only the public key leaves the box.
 - Every socket connect is signed (agent id, time, nonce); bad
   signatures, clocks off by more than the allowed skew, and nonces seen
-  before are refused, and failures are rate-limited per client.
+  before are refused, and failures are counted per client (past the
+  limit, only the log lines stop). A client is its peer, or the last
+  `X-Forwarded-For` entry from loopback or a `CREW_TRUSTED_PROXIES` range
+  (compose's bridge gateway).
 - A fixed command and event vocabulary, validated by `CrewProtocol` on
   both sides. An agent reports only on its own box's VMs and operations.
-- Capabilities are pinned at enrollment; a later report that grows
-  past them needs an admin's approval, so a stolen key can't claim a huge
-  box and draw in the fleet's jobs.
+- Capabilities are pinned at enrollment, and an admin accepts them before
+  the box gets jobs; a later report that grows past them needs an admin's
+  approval again. So neither whoever spends a join token nor a stolen key
+  can claim a huge box and draw in the fleet's jobs.
+- A join token only makes a new box: it can't re-key one that's enrolled,
+  which would keep that box's repos' trust (`allowed_boxes`).
+- Launchers never put the join token on a command line (`ps`): they ask
+  for it on the terminal or read a file.
 - No distributed Erlang anywhere (`RELEASE_DISTRIBUTION=none`).
 
 ### Webhooks
@@ -201,8 +208,8 @@ code.
    use Crew, and the control plane tailnet-only.
 2. **Public repos.** Fork-PR refusal is enforced in the VM before any
    job code runs (below), but repos should still require approval for
-   outside contributors. Workflows triggered by `issue_comment` or
-   `pull_request_target` run the base repo's workflow on Crew: treat
+   outside contributors. Workflows triggered by `issue_comment`,
+   `workflow_run` or `pull_request_target` run the base repo's workflow on Crew: treat
    those triggers as running untrusted input.
 3. **Egress is open** to the public internet, as on GitHub's own
    runners: abuse, mining, exfiltration of whatever the job has.
@@ -211,7 +218,7 @@ code.
 5. **The guest API token is readable in the guest,** by design. It's
    per VM, and the guest API refuses another VM's token.
 6. **Nested virtualization isn't a supported Firecracker setup.**
-   `linux-vm` and `mac-vm` trade it for not needing a dedicated machine.
+   `linux-vm` lets operators share a Linux host.
    `linux-metal` is the hardened option, and repos can be pinned to it.
 7. **The vz driver's network isolation is Crew's own code:** the
    userspace stack in `crew-vz`. A bug there is an isolation bug. It runs
@@ -246,7 +253,10 @@ policy from `/run/crew/policy.json`. For `pull_request`,
 `pull_request_review_comment`, with the policy `refuse`, it exits 1 when
 `pull_request.head.repo` is null or its `full_name` differs from
 `repository.full_name`, prints "Crew: fork PRs are refused on this
-repo" and reports `job_refused`.
+repo" and reports `job_refused`. For a `workflow_run` trigger it checks
+`workflow_run.head_repository.full_name` in the triggering event. The control
+plane can only see the current run's head in its own webhook. The guest
+checks the upstream run before handing control to the job.
 
 **The control plane also checks, as an optimisation:** a job whose run
 isn't known yet is blocked ("checking fork status") and isn't demand; a

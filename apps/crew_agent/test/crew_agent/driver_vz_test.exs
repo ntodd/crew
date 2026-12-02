@@ -118,6 +118,17 @@ defmodule CrewAgent.Driver.VZTest do
     assert File.stat!(spec.clone).mode |> Bitwise.band(0o777) == 0o660
   end
 
+  test "an echo-enabled box waits for an address before starting a guest", ctx do
+    key = :egress_echo_url
+    old = Application.get_env(:crew_agent, key)
+    Application.put_env(:crew_agent, key, "https://echo.example.test")
+    on_exit(fn -> Application.put_env(:crew_agent, key, old) end)
+    :persistent_term.erase({CrewAgent.Site, :egress})
+    vzd(ctx)
+    assert {:error, "site egress address unknown"} = VZ.start(spec(ctx.config))
+    refute_received {:vzd, %{"op" => "start"}}
+  end
+
   test "socket paths too long for macOS are refused before crew-vzd sees them", ctx do
     vzd(ctx)
     long = %{ctx.config | data_dir: Path.join(Path.dirname(ctx.dir), String.duplicate("d", 60))}
@@ -236,6 +247,29 @@ defmodule CrewAgent.Driver.VZTest do
 
       assert {:ok, %{code: ^code, reason: ^expected}} = VZ.exit_status(spec.vm_id)
     end
+  end
+
+  test "a VM whose helper reset stalled flows says so in the agent's log", ctx do
+    spec = spec(ctx.config)
+    record = %{code: 0, reason: "guest_stopped", at: "x"}
+    path = Path.join(spec.vm_dir, "vz-exited.json")
+
+    File.write!(
+      path,
+      Jason.encode!(Map.put(record, :net, %{stalled_flows: 2, frames_out_lost: 7, frames_in: 9}))
+    )
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert {:ok, _} = VZ.exit_status(spec.vm_id) end)
+    assert log =~ "reset 2 stalled TCP flows"
+    assert log =~ "frames_out_lost 7"
+    assert log =~ spec.vm_id
+
+    File.write!(
+      path,
+      Jason.encode!(Map.put(record, :net, %{stalled_flows: 0, frames_out_lost: 7}))
+    )
+
+    assert ExUnit.CaptureLog.capture_log(fn -> VZ.exit_status(spec.vm_id) end) == ""
   end
 
   test "cleanup removes the disk but keeps vz.pid, so the VM is never relaunched", ctx do

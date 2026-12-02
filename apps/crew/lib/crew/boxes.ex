@@ -8,11 +8,12 @@ defmodule Crew.Boxes do
   types. The agent generates its own keypair and enrolls with the
   token, which is then spent; only the public key is stored.
 
-  **Capability pinning (§19.2 #6):** a later report that changes
-  `guest_arch` or `driver`, or moves `vcpus`, `memory_mib` or
-  `vm_area_mib` by more than 10%, puts the box in `needs_approval` until
-  an admin accepts it, so a stolen key can't claim a huge box and draw
-  in the fleet's jobs. Placement uses the pinned values.
+  **Capability pinning (§19.2 #6):** the first report is pinned and puts
+  the box in `needs_approval` until an admin accepts it, so whoever spends
+  a join token can't claim a huge box and draw in the fleet's jobs. So
+  does a later report that changes `guest_arch` or `driver`, or moves
+  `vcpus`, `memory_mib` or `vm_area_mib` by more than 10%, so a stolen
+  key can't either. Placement uses the pinned values.
   """
   import Ecto.Query
 
@@ -49,7 +50,7 @@ defmodule Crew.Boxes do
       box.needs_approval && :needs_approval,
       (box.quarantined_until != nil and DateTime.compare(box.quarantined_until, now) == :gt) &&
         :quarantined,
-      box.draining && :draining,
+      Box.draining?(box) && :draining,
       box.sleep_disabled == false && :sleep_on,
       box.reboot_required && :reboot_required
     ]
@@ -90,6 +91,8 @@ defmodule Crew.Boxes do
       box_name: :string,
       box_type: :string,
       disk_layout: :string,
+      uplink: :string,
+      extra_blocked: :string,
       os_disk: :string,
       data_disk: :string,
       ssh_keys: :string,
@@ -100,12 +103,9 @@ defmodule Crew.Boxes do
       {%{}, types}
       |> Ecto.Changeset.cast(attrs, Map.keys(types))
       |> Ecto.Changeset.validate_required([:box_name, :box_type])
-      |> Ecto.Changeset.validate_change(:box_name, fn :box_name, name ->
-        if CrewProtocol.Names.box_name?(name),
-          do: [],
-          else: [box_name: "must be a lowercase DNS label of at most 40 characters"]
-      end)
+      |> Ecto.Changeset.validate_change(:box_name, &validate_join_name/2)
       |> Ecto.Changeset.validate_inclusion(:box_type, Box.types())
+      |> validate_network()
       |> validate_disks()
       |> Ecto.Changeset.validate_change(:ssh_keys, fn :ssh_keys, keys ->
         if Enum.all?(split_keys(keys), &Flatcar.ssh_key?/1),
@@ -130,12 +130,15 @@ defmodule Crew.Boxes do
         flatcar? = data.box_type in Flatcar.types()
         metal? = data.box_type == "linux-metal"
         layout = if metal?, do: disk_layout(data)
+        network = if flatcar?, do: data, else: %{}
 
         Repo.insert!(%JoinToken{
           token_hash: hash(raw),
           box_name: data.box_name,
           box_type: data.box_type,
           disk_layout: layout,
+          uplink: network[:uplink],
+          extra_blocked: network[:extra_blocked],
           os_disk: if(metal?, do: data[:os_disk]),
           data_disk: if(layout == "separate", do: data[:data_disk]),
           ssh_keys: if(flatcar?, do: split_keys(data[:ssh_keys]), else: []),
@@ -147,6 +150,39 @@ defmodule Crew.Boxes do
         Audit.log(scope, "box.join_token", {"Box", data.box_name}, %{"type" => data.box_type})
         {:ok, raw}
     end
+  end
+
+  defp validate_join_name(:box_name, name) do
+    cond do
+      not CrewProtocol.Names.box_name?(name) ->
+        [box_name: "must be a lowercase DNS label of at most 40 characters"]
+
+      Box.retired?(get_by_name(name)) ->
+        [box_name: "belongs to a retired mac-vm worker. Choose a new name for its replacement."]
+
+      match?(%Box{revoked_at: %DateTime{}}, get_by_name(name)) ->
+        [box_name: "belongs to a revoked box. Choose a new name for its replacement."]
+
+      # A token for a box that's there would replace its key, and the box
+      # would keep its repos' trust (allowed_boxes) and its capacity.
+      get_by_name(name) ->
+        [box_name: "belongs to a box that's already enrolled. Choose a new name for a new box."]
+
+      true ->
+        []
+    end
+  end
+
+  defp validate_network(changeset) do
+    changeset
+    |> Ecto.Changeset.validate_change(:uplink, fn key, value ->
+      if Flatcar.uplink?(value), do: [], else: [{key, "must be a usable uplink interface"}]
+    end)
+    |> Ecto.Changeset.validate_change(:extra_blocked, fn key, value ->
+      if Flatcar.blocked_ranges?(value),
+        do: [],
+        else: [{key, "must be comma-separated IPv4 addresses or CIDRs"}]
+    end)
   end
 
   defp disk_layout(data), do: data[:disk_layout] || "one"
@@ -194,6 +230,102 @@ defmodule Crew.Boxes do
     end)
   end
 
+  @doc """
+  An admin cancels a join token that hasn't enrolled a box: it's gone,
+  with its Tailscale key, and its name is free again. By the raw token
+  (the one Add box just showed) or by its row (`pending_join_tokens/1`).
+  """
+  def cancel_join_token(%Scope{} = scope, raw) when is_binary(raw),
+    do: cancel_where(scope, dynamic([t], t.token_hash == ^hash(raw)))
+
+  def cancel_pending_token(%Scope{} = scope, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> cancel_where(scope, dynamic([t], t.id == ^id))
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp cancel_where(scope, which) do
+    if Scope.admin?(scope) do
+      Repo.transact(fn ->
+        query = from(t in JoinToken, where: ^which, where: is_nil(t.used_at), select: t.box_name)
+
+        case Repo.delete_all(query) do
+          {1, [name]} ->
+            Audit.log(scope, "box.join_token_cancelled", {"Box", name}, %{})
+            {:ok, :ok}
+
+          _ ->
+            {:error, :not_found}
+        end
+      end)
+      |> case do
+        {:ok, :ok} -> :ok
+        error -> error
+      end
+    else
+      {:error, :unauthorized}
+    end
+  end
+
+  @doc """
+  A short fingerprint of a join token, from its hash: shown when it's
+  made and in `pending_join_tokens/2`, to tell two for one name apart.
+  """
+  def token_fingerprint(raw) when is_binary(raw), do: fingerprint(hash(raw))
+
+  defp fingerprint(hash), do: hash |> binary_part(0, 4) |> Base.encode16(case: :lower)
+
+  @doc """
+  For admins: tokens that can still enroll a box, newest first, without
+  the token itself. `except:` leaves out one by its raw value (the one a
+  page has on show).
+  """
+  def pending_join_tokens(%Scope{} = scope, opts \\ []) do
+    now = Keyword.get(opts, :now, DateTime.utc_now())
+    except = if raw = opts[:except], do: hash(raw), else: <<>>
+
+    if Scope.admin?(scope) do
+      Repo.all(
+        from t in JoinToken,
+          where: is_nil(t.used_at) and t.expires_at > ^now and t.token_hash != ^except,
+          # As valid_join_token_row/1 has it: a type that can still enroll,
+          # for a name no box has.
+          where: t.box_type in ^Box.types(),
+          where: t.box_name not in subquery(from(b in Box, select: b.name)),
+          order_by: [desc: t.inserted_at],
+          select: %{
+            id: t.id,
+            box_name: t.box_name,
+            box_type: t.box_type,
+            expires_at: t.expires_at,
+            hash: t.token_hash
+          }
+      )
+      |> Enum.map(fn t ->
+        t |> Map.put(:fingerprint, fingerprint(t.hash)) |> Map.delete(:hash)
+      end)
+    else
+      []
+    end
+  end
+
+  @doc """
+  Hourly: a token past its hour that never enrolled a box goes, and one
+  that did (kept for the box's disks, `disks/1`) loses its Tailscale key.
+  None holds a key it can no longer hand out.
+  """
+  def prune_join_tokens(now \\ DateTime.utc_now()) do
+    Repo.delete_all(from t in JoinToken, where: is_nil(t.box_id) and t.expires_at < ^now)
+
+    Repo.update_all(
+      from(t in JoinToken, where: t.expires_at < ^now and not is_nil(t.tailscale_auth_key)),
+      set: [tailscale_auth_key: nil]
+    )
+
+    :ok
+  end
+
   # SSH keys, given as a list or one per line.
   defp split_keys(keys) when is_list(keys),
     do: keys |> Enum.filter(&is_binary/1) |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
@@ -203,8 +335,8 @@ defmodule Crew.Boxes do
 
   @doc """
   Enrolls an agent: spends the join token and records the agent's public
-  key. Re-enrolling a live box's name replaces its key; a revoked name
-  stays revoked.
+  key. A token only makes a new box: one for a name that's already
+  enrolled (or revoked, or retired) is refused.
 
   The token is claimed with one update that only matches it unused and
   unexpired, in the same transaction as the box's key: of enrollments
@@ -216,12 +348,15 @@ defmodule Crew.Boxes do
     now = DateTime.utc_now()
 
     Repo.transact(fn ->
-      with {:ok, token} <- claim_token(raw_token, now),
-           {:ok, public_key} <- decode_key(attrs["public_key"]),
+      # The key first: a bad one says nothing about the token.
+      with {:ok, public_key} <- decode_key(attrs["public_key"]),
+           :ok <- lock_name(raw_token),
+           {:ok, token} <- claim_token(raw_token, now),
            {:ok, box} <- upsert_enrolled_box(token, public_key, attrs) do
         token |> Ecto.Changeset.change(box_id: box.id) |> Repo.update!()
+        spend_siblings(token, now)
 
-        Audit.log(nil, "box.enroll", box, %{"agent_version" => attrs["agent_version"]})
+        Audit.log(nil, "box.enroll", box, %{"agent_version" => box.agent_version})
         disconnect(box)
         Activity.record("box_joined", "#{box.name} enrolled", box_id: box.id)
         {:ok, changed(box)}
@@ -234,12 +369,46 @@ defmodule Crew.Boxes do
 
   def enroll(_, _), do: {:error, :invalid_token}
 
+  # Every token for the name the token's for, locked in one order before
+  # any is claimed: enrollments for one name then go one after another,
+  # and the one that wins spends the rest in its own transaction (Postgres;
+  # SQLite has one writer at a time anyway).
+  defp lock_name(raw) do
+    with %JoinToken{box_name: name} <- Repo.get_by(JoinToken, token_hash: hash(raw)) do
+      if Repo.database() == "postgres" do
+        Repo.all(
+          from(t in JoinToken,
+            where: t.box_name == ^name,
+            order_by: t.id,
+            lock: "FOR UPDATE",
+            select: t.id
+          )
+        )
+      end
+
+      :ok
+    end
+  end
+
+  # Other unused tokens for the box's name can't enroll it now, so they
+  # can't fetch its first-boot config, with a Tailscale key, either.
+  defp spend_siblings(token, now) do
+    Repo.update_all(
+      from(t in JoinToken,
+        where: t.box_name == ^token.box_name and t.id != ^token.id and is_nil(t.used_at)
+      ),
+      set: [used_at: now, tailscale_auth_key: nil]
+    )
+  end
+
   # Marks the token used if, and only if, it's unused and unexpired, and
   # forgets its Tailscale key, which was for this box's first boot.
   defp claim_token(raw, now) do
     query =
       from t in JoinToken,
-        where: t.token_hash == ^hash(raw) and is_nil(t.used_at) and t.expires_at > ^now,
+        where:
+          t.token_hash == ^hash(raw) and is_nil(t.used_at) and t.expires_at > ^now and
+            t.box_type in ^Box.types(),
         select: t
 
     case Repo.update_all(query, set: [used_at: now, tailscale_auth_key: nil]) do
@@ -277,6 +446,8 @@ defmodule Crew.Boxes do
              type: token.box_type,
              arch: arch,
              disk_layout: token.disk_layout,
+             uplink: token.uplink,
+             extra_blocked: token.extra_blocked,
              os_disk: token.os_disk,
              data_disk: token.data_disk,
              ssh_keys: token.ssh_keys ++ split_keys(params["ssh_keys"]),
@@ -298,7 +469,7 @@ defmodule Crew.Boxes do
   @doc """
   The cache VM's first-boot Ignition for a `mac-vz` box's join token
   (§12.3, §15.6), and the management token it carries: the box's
-  installer (install-macos.sh, through the mac-vm launcher's `--role
+  installer (install-macos.sh, through the cache launcher's `--role
   cache`) gives the same token to the agent. A new token each time; the
   control plane keeps none of them, and the join token stays good for
   the agent's enrollment.
@@ -324,19 +495,29 @@ defmodule Crew.Boxes do
   defp artifact(release),
     do: %{url: Releases.url(release), sha256: release.sha256, signature: release.signature}
 
-  defp valid_join_token(raw) when is_binary(raw) do
-    case Repo.get_by(JoinToken, token_hash: hash(raw)) do
-      %JoinToken{used_at: nil} = token ->
-        if DateTime.compare(token.expires_at, DateTime.utc_now()) == :gt, do: token
-
-      _ ->
-        nil
-    end
-  end
+  defp valid_join_token(raw) when is_binary(raw),
+    do: valid_join_token_row(Repo.get_by(JoinToken, token_hash: hash(raw)))
 
   defp valid_join_token(_), do: nil
 
-  defp box_tailscale_key(%JoinToken{tailscale_auth_key: key}) when is_binary(key), do: {:ok, key}
+  defp valid_join_token_row(%JoinToken{used_at: nil} = token) do
+    if token.box_type in Box.types() and
+         DateTime.compare(token.expires_at, DateTime.utc_now()) == :gt and
+         is_nil(get_by_name(token.box_name)),
+       do: token
+  end
+
+  defp valid_join_token_row(_), do: nil
+
+  # The row as it is now, not as the request read it before choosing the
+  # release: cancelled, spent or expired meanwhile, it hands out nothing.
+  defp box_tailscale_key(%JoinToken{tailscale_auth_key: key} = token) when is_binary(key) do
+    case valid_join_token_row(Repo.reload(token)) do
+      %JoinToken{tailscale_auth_key: key} when is_binary(key) -> {:ok, key}
+      %JoinToken{} = fresh -> box_tailscale_key(fresh)
+      nil -> {:error, :invalid_token}
+    end
+  end
 
   defp box_tailscale_key(token),
     do: if(Crew.Tailscale.configured?(), do: mint_box_key(token), else: {:ok, nil})
@@ -349,16 +530,32 @@ defmodule Crew.Boxes do
 
     case Crew.Tailscale.create_box_auth_key(token.box_name, expiry) do
       {:ok, key} ->
+        # Only on a token that's still good: the box may have enrolled (or
+        # a sibling may have) while Tailscale made it.
         Repo.update_all(
-          from(t in JoinToken, where: t.id == ^token.id and is_nil(t.tailscale_auth_key)),
+          from(t in JoinToken,
+            where: t.id == ^token.id and is_nil(t.tailscale_auth_key) and is_nil(t.used_at)
+          ),
           set: [tailscale_auth_key: key]
         )
 
-        {:ok, Repo.reload!(token).tailscale_auth_key}
+        case valid_join_token_row(Repo.reload(token)) do
+          %JoinToken{tailscale_auth_key: stored} when is_binary(stored) -> {:ok, stored}
+          _ -> {:error, :invalid_token}
+        end
 
       {:error, reason} ->
         {:error, {:tailscale, reason}}
     end
+  end
+
+  defp enrollment(id) do
+    Repo.one(
+      from t in JoinToken,
+        where: t.box_id == ^id,
+        order_by: [desc: t.used_at, desc: t.inserted_at],
+        limit: 1
+    )
   end
 
   @doc """
@@ -368,13 +565,7 @@ defmodule Crew.Boxes do
   its own.
   """
   def disks(%Box{id: id}) do
-    token =
-      Repo.one(
-        from t in JoinToken,
-          where: t.box_id == ^id and t.box_type == "linux-metal",
-          order_by: [desc: t.used_at, desc: t.inserted_at],
-          limit: 1
-      )
+    token = enrollment(id)
 
     %{
       disk_layout: (token && token.disk_layout) || "separate",
@@ -408,6 +599,7 @@ defmodule Crew.Boxes do
         {:error, :not_flatcar}
 
       true ->
+        token = enrollment(box.id)
         disks = if box.type == "linux-metal", do: reprovision_disks(disks(box), params), else: %{}
 
         with {:ok, config} <-
@@ -417,6 +609,8 @@ defmodule Crew.Boxes do
                  type: box.type,
                  arch: params["arch"],
                  disk_layout: disks[:disk_layout],
+                 uplink: token && token.uplink,
+                 extra_blocked: token && token.extra_blocked,
                  os_disk: disks[:os_disk],
                  data_disk: disks[:data_disk],
                  ssh_keys: split_keys(params["ssh_keys"]),
@@ -476,30 +670,42 @@ defmodule Crew.Boxes do
 
   defp present(_), do: nil
 
+  # A token makes a new box, never another key for one that's there: one
+  # minted before the box enrolled with another token can't be used.
   defp upsert_enrolled_box(token, public_key, attrs) do
-    box = get_by_name(token.box_name) || new_worker(token)
-
-    if box.revoked_at do
-      {:error, :revoked}
+    if get_by_name(token.box_name) do
+      {:error, :taken}
     else
-      box
+      token
+      |> new_worker()
       |> Ecto.Changeset.change(
-        type: box.type || token.box_type,
+        type: token.box_type,
         public_key: public_key,
         key_fingerprint: CrewProtocol.Auth.fingerprint(public_key),
-        os: attrs["os"],
-        agent_version: attrs["agent_version"]
+        os: text(attrs["os"]),
+        agent_version: text(attrs["agent_version"])
       )
-      |> Repo.insert_or_update()
+      # Two tokens for one name racing: the name's index takes one.
+      |> Ecto.Changeset.unique_constraint(:name)
+      |> Repo.insert()
     end
   end
 
   # A native worker advertises the operator's job slice, with host and
-  # Foreman headroom already excluded. Re-enrollment keeps admin overrides.
+  # Foreman headroom already excluded.
   defp new_worker(%{box_type: "linux-native", box_name: name}),
     do: %Box{name: name, reserve_vcpus: 0, reserve_memory_mib: 0, cpu_overcommit: 1.0}
 
   defp new_worker(token), do: %Box{name: token.box_name}
+
+  # At most 255 code points, as the column holds; nothing that isn't text
+  # a column takes (Postgres refuses a NUL).
+  defp text(value) when is_binary(value) do
+    if String.valid?(value) and not String.contains?(value, <<0>>),
+      do: value |> String.to_charlist() |> Enum.take(255) |> List.to_string()
+  end
+
+  defp text(_), do: nil
 
   defp decode_key(key) when is_binary(key) do
     case Base.decode64(key) do
@@ -565,48 +771,72 @@ defmodule Crew.Boxes do
   # -- capabilities (§8.3) ---------------------------------------------------------
 
   @doc """
-  Stores a `box.capabilities` report. The first is pinned; a later one
-  that drifts too far sets `needs_approval`.
+  Stores a `box.capabilities` report. The first is pinned and waits for
+  an admin (`needs_approval`); so does a later one that drifts too far.
   """
   def report_capabilities(%Box{} = box, caps) when is_map(caps) do
     caps = stringify(caps)
-    pinned = box.pinned_capabilities
-    was_waiting = box.needs_approval
 
-    # The baseline only moves when an admin accepts a report, so a box
-    # can't creep past it a few percent at a time. Placement uses the
-    # smaller of the two (Crew.Scheduler).
-    {pinned, needs_approval} =
-      cond do
-        is_nil(pinned) -> {caps, false}
-        drifted?(pinned, caps) -> {pinned, true}
-        true -> {pinned, box.needs_approval}
-      end
+    {:ok, {box, notice}} =
+      Repo.transact(fn ->
+        # Read again, locked, so a report and an approval (which reads the
+        # same way) can't each work from what the other is replacing.
+        box = locked(box.id)
+        pinned = box.pinned_capabilities
 
-    box =
-      box
-      |> Ecto.Changeset.change(
-        capabilities: caps,
-        pinned_capabilities: pinned,
-        needs_approval: needs_approval,
-        driver: pinned["driver"],
-        guest_arch: pinned["guest_arch"],
-        firewall_ok: caps["firewall_ok"] == true,
-        virtualized: caps["virtualized"] == true,
-        hypervisor_vendor: caps["hypervisor_vendor"],
-        sleep_disabled: caps["sleep_disabled"]
-      )
-      |> Repo.update!()
+        # The baseline only moves when an admin accepts a report, so a box
+        # can't creep past it a few percent at a time. Placement uses the
+        # smaller of the two (Crew.Scheduler).
+        {new_pinned, needs_approval} =
+          cond do
+            # The first report is pinned too, but an admin accepts it
+            # before the box gets jobs: whoever spends a join token says
+            # what it has.
+            is_nil(pinned) -> {caps, true}
+            drifted?(pinned, caps) -> {pinned, true}
+            true -> {pinned, box.needs_approval}
+          end
 
-    if needs_approval and not was_waiting,
-      do:
-        Activity.record(
-          "box_needs_approval",
-          "#{box.name}'s capabilities changed; an admin has to accept them before it gets jobs",
-          box_id: box.id
-        )
+        updated =
+          box
+          |> Ecto.Changeset.change(
+            capabilities: caps,
+            pinned_capabilities: new_pinned,
+            needs_approval: needs_approval,
+            driver: new_pinned["driver"],
+            guest_arch: new_pinned["guest_arch"],
+            firewall_ok: caps["firewall_ok"] == true,
+            virtualized: caps["virtualized"] == true,
+            hypervisor_vendor: caps["hypervisor_vendor"],
+            sleep_disabled: caps["sleep_disabled"]
+          )
+          |> Repo.update!()
 
+        notice =
+          cond do
+            not needs_approval or box.needs_approval ->
+              nil
+
+            is_nil(pinned) ->
+              "#{box.name} reported what it has; an admin has to accept it before it gets jobs"
+
+            true ->
+              "#{box.name}'s capabilities changed; an admin has to accept them before it gets jobs"
+          end
+
+        {:ok, {updated, notice}}
+      end)
+
+    if notice, do: Activity.record("box_needs_approval", notice, box_id: box.id)
     {:ok, changed(box)}
+  end
+
+  # The box's row, locked for the transaction on Postgres. SQLite has one
+  # writer at a time, so a transaction that writes is serialised anyway.
+  defp locked(id) do
+    query = from(b in Box, where: b.id == ^id)
+    query = if Repo.database() == "postgres", do: lock(query, "FOR UPDATE"), else: query
+    Repo.one!(query)
   end
 
   defp drifted?(pinned, caps) do
@@ -617,32 +847,64 @@ defmodule Crew.Boxes do
   defp moved?(a, b) when is_number(a) and is_number(b) and a > 0, do: abs(b - a) / a > @drift
   defp moved?(a, b), do: a != b
 
-  @doc "An admin accepts the box's reported capabilities (audited)."
-  def approve_capabilities(%Scope{} = scope, %Box{} = box) do
+  @doc """
+  A short digest of the box's last capabilities report, so an admin's
+  approval (`approve_capabilities/3`) is for the report they saw.
+  """
+  def report_digest(%Box{capabilities: caps}) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(caps, [:deterministic]))
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 16)
+  end
+
+  @doc """
+  An admin accepts the box's reported capabilities (audited): the report
+  whose `report_digest/1` they saw. One that's been replaced meanwhile
+  isn't accepted: `{:error, :stale}`.
+  """
+  def approve_capabilities(%Scope{} = scope, %Box{} = box, digest) do
     if Scope.admin?(scope) do
-      box =
-        box
-        |> Ecto.Changeset.change(
-          pinned_capabilities: box.capabilities,
-          needs_approval: false,
-          driver: box.capabilities["driver"],
-          guest_arch: box.capabilities["guest_arch"]
-        )
-        |> Repo.update!()
+      Repo.transact(fn ->
+        current = locked(box.id)
 
-      Audit.log(scope, "box.capabilities_approved", box, %{
-        "vcpus" => box.capabilities["vcpus"],
-        "memory_mib" => box.capabilities["memory_mib"]
-      })
+        if report_digest(current) == digest,
+          do: {:ok, accept_capabilities(scope, current)},
+          else: {:error, :stale}
+      end)
+      |> case do
+        # Told once it's committed, so a page that reloads sees it.
+        {:ok, box} ->
+          Activity.record("box_approved", "#{box.name}'s capabilities were accepted",
+            box_id: box.id
+          )
 
-      Activity.record("box_approved", "#{box.name}'s new capabilities were accepted",
-        box_id: box.id
-      )
+          {:ok, changed(box)}
 
-      {:ok, changed(box)}
+        error ->
+          error
+      end
     else
       {:error, :unauthorized}
     end
+  end
+
+  defp accept_capabilities(scope, box) do
+    box =
+      box
+      |> Ecto.Changeset.change(
+        pinned_capabilities: box.capabilities,
+        needs_approval: false,
+        driver: box.capabilities["driver"],
+        guest_arch: box.capabilities["guest_arch"]
+      )
+      |> Repo.update!()
+
+    Audit.log(scope, "box.capabilities_approved", box, %{
+      "vcpus" => box.capabilities["vcpus"],
+      "memory_mib" => box.capabilities["memory_mib"]
+    })
+
+    box
   end
 
   defp stringify(map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
@@ -691,6 +953,32 @@ defmodule Crew.Boxes do
         inc: [consecutive_failures: 1]
       )
 
+    quarantine_at(box_id, n)
+  end
+
+  @doc """
+  An `image_not_ready` refusal of a VM placed at `placed_at` (§8.6): a
+  failure like `vm_failed/1`, but once per batch of placements. The first
+  refusal of VMs placed since the last strike counts, in the same
+  statement as its mark, and the rest of its batch doesn't.
+  """
+  def image_refused(box_id, placed_at, now \\ DateTime.utc_now()) do
+    case Repo.update_all(
+           from(b in Box,
+             where:
+               b.id == ^box_id and
+                 (is_nil(b.image_refused_at) or b.image_refused_at < ^placed_at),
+             select: b.consecutive_failures
+           ),
+           inc: [consecutive_failures: 1],
+           set: [image_refused_at: now]
+         ) do
+      {1, [n]} -> quarantine_at(box_id, n)
+      _ -> :ok
+    end
+  end
+
+  defp quarantine_at(box_id, n) do
     if n >= @quarantine_after do
       until = DateTime.add(DateTime.utc_now(), @quarantine_s, :second)
 

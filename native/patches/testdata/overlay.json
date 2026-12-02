@@ -1,0 +1,5 @@
+{
+  "Replace": {
+    "vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/crew_cubic_test.go": "patches/testdata/crew_cubic_test.go"
+  }
+}

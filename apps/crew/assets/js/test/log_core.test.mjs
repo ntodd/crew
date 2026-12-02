@@ -56,6 +56,11 @@ test("the index learns from appended lines like the server's", () => {
   assert.deepEqual(index.annotations, [{n: 3, level: "error", text: "boom", file: "a b.ex", line: 3}])
 })
 
+test("annotation headers end at a double colon", () => {
+  assert.deepEqual(annotationOf("::warning  file=C:/src/a,line=7::check::again"),
+    {level: "warning", file: "C:/src/a", line: 7, text: "check::again"})
+})
+
 test("annotations and their links: only the github.com blob form", () => {
   assert.deepEqual(annotationOf("::warning::careful"), {level: "warning", text: "careful", file: null, line: null})
   assert.equal(annotationOf("not ::error:: here"), null)
@@ -98,6 +103,24 @@ test("an index from the server merges into what the viewer learned live", () => 
   // A group the viewer has closed isn't reopened by a stale copy.
   const stale = mergeIndex({steps: {}, groups: [[5, 8, "A"]], annotations: []}, {steps: {}, groups: [[5, null, "A"]], annotations: []})
   assert.deepEqual(stale.index.groups, [[5, 8, "A"]])
+})
+
+test("live groups and merged history keep only the earliest thousand", () => {
+  const local = {steps: {}, groups: [], annotations: []}
+  const lines = Array.from({length: 1001}, (_, i) => ({n: i + 2, text: "::group::live"}))
+  indexAdd(local, lines)
+  assert.equal(local.groups.length, 1000)
+  assert.deepEqual(local.groups.at(-1), [1001, 1001, "live"])
+
+  const remote = {steps: {}, groups: [[1, 1, "early"], [2000, 2001, "late"]], annotations: []}
+  const {index, added} = mergeIndex(local, remote)
+  assert.equal(index.groups.length, 1000)
+  assert.equal(index.groups.at(-1)[0], 1000)
+  assert.deepEqual(added, [[1, 1, "early"]])
+  const rows = new Rows(2000)
+  rows.collapse([[1001, null]])
+  rows.syncEnds(index.groups)
+  assert.equal(rows.count(), 2000)
 })
 
 test("a folded group that was open gets its end when it closes", () => {

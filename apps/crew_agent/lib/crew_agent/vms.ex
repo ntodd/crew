@@ -47,29 +47,61 @@ defmodule CrewAgent.VMs do
   # registered: it holds unacked logs, or hasn't stopped yet after
   # writing exited.json and emitting vm.exited.
   defp existing(vm_id) do
-    if not exited?(vm_id) and (VM.whereis(vm_id) || Driver.impl().alive?(vm_id)),
-      do: :ok,
-      else: {:error, "duplicate", "VM #{vm_id} was started before"}
+    cond do
+      exited?(vm_id) -> start_result({:error, :duplicate}, vm_id)
+      pid = VM.whereis(vm_id) -> await_existing(pid, vm_id)
+      Driver.impl().alive?(vm_id) -> :ok
+      true -> start_result({:error, :duplicate}, vm_id)
+    end
   end
 
   defp start_new(cmd, vm_id) do
-    case DynamicSupervisor.start_child(@sup, {VM, {:start, cmd, nil}}) do
-      {:ok, _pid} ->
-        :ok
+    ref = make_ref()
 
-      {:error, {:start_failed, :image_not_ready}} ->
-        {:error, "image_not_ready", "the image isn't ready on this box"}
+    case DynamicSupervisor.start_child(@sup, {VM, {:start, cmd, {self(), ref}}}) do
+      {:ok, pid} ->
+        monitor = Process.monitor(pid)
 
-      {:error, {:start_failed, reason}} ->
-        {:error, "start_failed", to_string(reason)}
+        result =
+          receive do
+            {^ref, result} -> result
+            {:DOWN, ^monitor, :process, ^pid, reason} -> {:error, reason}
+          end
 
-      {:error, :duplicate} ->
-        {:error, "duplicate", "VM #{vm_id} was started before"}
+        Process.demonitor(monitor, [:flush])
+        start_result(result, vm_id)
+
+      {:error, {:already_started, pid}} ->
+        await_existing(pid, vm_id)
 
       {:error, reason} ->
-        {:error, "start_failed", inspect(reason)}
+        start_result({:error, reason}, vm_id)
     end
   end
+
+  # A second caller arriving during the start waits behind handle_continue.
+  defp await_existing(pid, vm_id) do
+    start_result(GenServer.call(pid, :started, :infinity), vm_id)
+  catch
+    :exit, {{:shutdown, {:start_failed, reason}}, _} -> start_result({:error, reason}, vm_id)
+    :exit, _ -> start_result({:error, :duplicate}, vm_id)
+  end
+
+  defp start_result(:ok, _id), do: :ok
+
+  defp start_result({:error, :duplicate}, id),
+    do: {:error, "duplicate", "VM #{id} was started before"}
+
+  defp start_result({:error, :no_capacity}, _id),
+    do: {:error, "no_capacity", "the Mac's free disk cannot cover the outstanding VM sizes"}
+
+  defp start_result({:error, :image_not_ready}, _id),
+    do: {:error, "image_not_ready", "the image isn't ready on this box"}
+
+  defp start_result({:error, reason}, _id) when is_binary(reason),
+    do: {:error, "start_failed", reason}
+
+  defp start_result({:error, reason}, _id), do: {:error, "start_failed", inspect(reason)}
 
   @doc "`vm.stop`: graceful through the guest, or force."
   def stop(vm_id, force, grace_s) do
@@ -100,25 +132,31 @@ defmodule CrewAgent.VMs do
   @doc "The VMs this agent holds that haven't exited."
   def running_ids, do: Enum.filter(vm_ids(), &(VM.whereis(&1) != nil and not exited?(&1)))
 
+  def image_in_use?(image_id) do
+    Enum.any?(vm_ids(), fn id ->
+      not exited?(id) and get_in(read_json(id, "vm.json"), ["image", "id"]) == image_id
+    end)
+  end
+
   def log_ack(vm_id, epoch, seq) do
-    case VM.call(vm_id, {:log_ack, epoch, seq}) do
-      {:error, :no_vm} -> :ok
-      other -> other
+    case VM.whereis(vm_id) do
+      nil -> :ok
+      pid -> GenServer.cast(pid, {:log_ack, epoch, seq})
     end
   end
 
   @doc "A resend for a VM the agent no longer holds: those lines are gone (§16.2)."
   def log_resend(vm_id, epoch, from_seq) do
-    case VM.call(vm_id, {:log_resend, epoch, from_seq}) do
-      {:error, :no_vm} ->
+    case VM.whereis(vm_id) do
+      nil ->
         {:ok, event} =
           CrewProtocol.Event.new("vm.log.gone", %{vm_id: vm_id, epoch: epoch, up_to_seq: from_seq})
 
         CrewAgent.Outbox.push(event)
         :ok
 
-      other ->
-        other
+      pid ->
+        GenServer.cast(pid, {:log_resend, epoch, from_seq})
     end
   end
 
@@ -222,7 +260,12 @@ defmodule CrewAgent.VMs do
       since: meta["created_at"],
       exited:
         exited &&
-          %{reason: exited["reason"], exit_status: exited["code"] || 0, at: exited["at"] || 0}
+          %{
+            reason: exited["reason"],
+            exit_status: exited["code"] || 0,
+            at: exited["at"] || 0,
+            cleanup: if(Cleanup.pending?(vm_id), do: "error", else: "ok")
+          }
     }
   end
 

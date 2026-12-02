@@ -12,10 +12,14 @@
 //     process as the Mac, after blocked4/site4 checks on the socket address
 //     actually connected (net.Dialer.Control).
 //   - Refusals are RST for TCP and ICMP port unreachable for UDP.
+//   - A TCP flow with bytes queued for a guest that has sent nothing on
+//     it for StallTimeout is reset (flow.go), so a wedged flow fails and
+//     the client can retry, instead of a job hanging until its timeout.
 package netstack
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +58,15 @@ const (
 	// read fills one (bulk transfers are fast).
 	copyBufSmall = 16 << 10
 	copyBufLarge = 128 << 10
+
+	// DefaultStallTimeout is how long a guest may say nothing on a flow
+	// with bytes queued for it before the flow is reset. The guest is
+	// microseconds away and, with guestMaxRTO, hears a retransmission or
+	// a window probe every few seconds, which a live guest answers even
+	// when it isn't reading: two minutes of nothing is a wedge.
+	DefaultStallTimeout = 2 * time.Minute
+	// maxClosingFlowLogs caps the flows logged when the network closes.
+	maxClosingFlowLogs = 32
 )
 
 // DialFunc dials a flow's target.
@@ -71,6 +84,11 @@ type Options struct {
 	// default checks Policy.CheckDialAddress in net.Dialer.Control.
 	DialDirect DialFunc
 
+	// StallTimeout is how long a TCP flow may have bytes queued for the
+	// guest while the guest sends nothing on it before it's reset. Zero
+	// means DefaultStallTimeout.
+	StallTimeout time.Duration
+
 	Logger *slog.Logger
 }
 
@@ -83,6 +101,7 @@ type Stats struct {
 	FramesIn      uint64            `json:"frames_in"`
 	FramesOut     uint64            `json:"frames_out"`
 	FramesOutLost uint64            `json:"frames_out_lost"`
+	StalledFlows  int64             `json:"stalled_flows"`
 	Drops         map[string]uint64 `json:"drops,omitempty"`
 }
 
@@ -96,15 +115,24 @@ type Netstack struct {
 	limiter *netpolicy.ConnLimiter
 	policy  *netpolicy.Policy
 
+	dnsQueries tokenBucket
+	dnsTCP     *netpolicy.ConnLimiter
+
 	dialDirect  DialFunc
 	dialService DialFunc
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+
+	stall time.Duration
+	fmu   sync.Mutex
+	flows map[*flow]struct{}
 
 	policyRefused atomic.Int64
 	dialFailed    atomic.Int64
+	stalledFlows  atomic.Int64
 }
 
 // New builds the stack. Call Run with the helper's end of the socketpair.
@@ -118,15 +146,22 @@ func New(o Options) (*Netstack, error) {
 	if o.MTU == 0 {
 		o.MTU = 1500
 	}
+	if o.StallTimeout == 0 {
+		o.StallTimeout = DefaultStallTimeout
+	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	p := o.Policy
 	n := &Netstack{
-		opts:    o,
-		log:     o.Logger,
-		limiter: o.Limiter,
-		policy:  p,
+		opts:       o,
+		log:        o.Logger,
+		limiter:    o.Limiter,
+		policy:     p,
+		dnsQueries: tokenBucket{rate: 100, burst: 100, tokens: 100, now: time.Now},
+		dnsTCP:     netpolicy.NewConnLimiter(16),
+		stall:      o.StallTimeout,
+		flows:      map[*flow]struct{}{},
 		l2: NewL2(L2Config{
 			GatewayMAC: GatewayMAC,
 			GuestMAC:   o.GuestMAC,
@@ -163,7 +198,7 @@ func New(o Options) (*Netstack, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 	n.stack = s
-	if err := tuneTCP(s); err != nil {
+	if err := tuneTCP(s, o.StallTimeout); err != nil {
 		return nil, err
 	}
 	if err := s.CreateNIC(nicID, n.link); err != nil {
@@ -186,11 +221,25 @@ func New(o Options) (*Netstack, error) {
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 	udpFwd := udp.NewForwarder(s, n.handleUDP)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		n.watch()
+	}()
 	return n, nil
 }
 
-func tuneTCP(s *stack.Stack) error {
+func tuneTCP(s *stack.Stack, stall time.Duration) error {
+	maxRTO := guestMaxRTO(stall)
 	opts := []tcpip.SettableTransportProtocolOption{
+		// A live guest is heard from within maxRTO (a probe or a
+		// retransmission is answered), so silence for the stall timeout
+		// means it's gone, not that it's slow.
+		ptr(tcpip.TCPMaxRTOOption(maxRTO)),
+		// gVisor gives up on its own after this many retransmissions,
+		// and sends the guest nothing when it does: keep that well past
+		// the stall timeout, whose reset does tell the guest.
+		ptr(tcpip.TCPMaxRetriesOption(15 + 2*int(stall/maxRTO))),
 		ptr(tcpip.TCPSACKEnabled(true)),
 		ptr(tcpip.TCPModerateReceiveBufferOption(true)),
 		// The guest is microseconds away, so small windows still fill the
@@ -210,6 +259,13 @@ func tuneTCP(s *stack.Stack) error {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// guestMaxRTO caps the retransmission timeout toward the guest at a
+// twelfth of the stall timeout, between gVisor's 200 ms minimum and 10 s.
+// The link is local, so the RFC's 120 s cap only slows recovery.
+func guestMaxRTO(stall time.Duration) time.Duration {
+	return min(max(stall/12, 200*time.Millisecond), 10*time.Second)
+}
 
 // Run attaches conn (the helper's end of the socketpair) and moves frames
 // from the guest into the stack until conn is closed or Close is called.
@@ -239,11 +295,15 @@ func (n *Netstack) Run(conn *net.UnixConn) error {
 	}
 }
 
-// Close tears down the stack and every proxied flow.
+// Close tears down the stack and every proxied flow, first logging the
+// flows still open. Safe to call more than once.
 func (n *Netstack) Close() {
-	n.cancel()
-	n.stack.Close()
-	n.wg.Wait()
+	n.closeOnce.Do(func() {
+		n.logOpenFlows()
+		n.cancel()
+		n.stack.Close()
+		n.wg.Wait()
+	})
 }
 
 // Stats returns the current counters.
@@ -256,6 +316,7 @@ func (n *Netstack) Stats() Stats {
 		FramesIn:      n.link.framesIn.Load(),
 		FramesOut:     n.link.framesOut.Load(),
 		FramesOutLost: n.link.framesLost.Load(),
+		StalledFlows:  n.stalledFlows.Load(),
 	}
 	for r, c := range n.l2.Drops() {
 		if st.Drops == nil {
@@ -299,11 +360,21 @@ func (n *Netstack) handleTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
+	dns := dst.Addr() == n.policy.ServiceIP && dst.Port() == 53
+	release := n.limiter.Release
+	if dns {
+		if !n.dnsTCP.Acquire() {
+			release()
+			r.Complete(true)
+			return
+		}
+		release = func() { n.dnsTCP.Release(); n.limiter.Release() }
+	}
 	ctx, cancel := context.WithTimeout(n.ctx, dialTimeout)
 	remote, err := n.dial(ctx, d, "tcp4")
 	cancel()
 	if err != nil {
-		n.limiter.Release()
+		release()
 		n.dialFailed.Add(1)
 		n.log.Debug("tcp dial failed", "dst", dst, "err", err)
 		r.Complete(true)
@@ -312,7 +383,7 @@ func (n *Netstack) handleTCP(r *tcp.ForwarderRequest) {
 	var wq waiter.Queue
 	ep, terr := r.CreateEndpoint(&wq)
 	if terr != nil {
-		n.limiter.Release()
+		release()
 		remote.Close()
 		r.Complete(true)
 		return
@@ -320,11 +391,13 @@ func (n *Netstack) handleTCP(r *tcp.ForwarderRequest) {
 	r.Complete(false)
 	ep.SocketOptions().SetKeepAlive(true)
 	guest := gonet.NewTCPConn(&wq, ep)
+	f := n.track(&flow{dst: dst, started: time.Now(), ep: ep, guest: guest, remote: remote})
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		defer n.limiter.Release()
-		n.proxyTCP(guest, remote, ep)
+		defer release()
+		defer n.untrack(f)
+		n.proxyTCP(f, guest, remote, dns)
 	}()
 }
 
@@ -332,30 +405,60 @@ type closeWriter interface{ CloseWrite() error }
 
 // proxyTCP copies both ways with half-close. An error on either side
 // aborts both with a reset.
-func (n *Netstack) proxyTCP(guest *gonet.TCPConn, remote net.Conn, ep tcpip.Endpoint) {
+func (n *Netstack) proxyTCP(f *flow, guest *gonet.TCPConn, remote net.Conn, dns bool) {
+	ep := f.ep
 	stop := context.AfterFunc(n.ctx, func() { abort(guest, remote, ep) })
 	defer stop()
 	var wg sync.WaitGroup
 	var aborted atomic.Bool
-	half := func(dst, src net.Conn) {
+	toRemote := &flowWriter{conn: remote, dir: &f.toRemote}
+	toGuest := &flowWriter{conn: guest, dir: &f.toGuest}
+	fromGuest := &flowReader{conn: guest, dir: &f.toRemote}
+	fromRemote := &flowReader{conn: remote, dir: &f.toGuest}
+	half := func(dst *flowWriter, src *flowReader) {
 		defer wg.Done()
-		_, err := copyBuf(dst, src)
+		var err error
+		if dns && src == fromGuest {
+			err = copyDNSQueries(dst, src, n.dnsQueries.take)
+		} else {
+			_, err = copyBuf(dst, src)
+		}
 		if err != nil {
 			if aborted.CompareAndSwap(false, true) {
 				abort(guest, remote, ep)
 			}
 			return
 		}
-		if cw, ok := dst.(closeWriter); ok {
+		if cw, ok := dst.conn.(closeWriter); ok {
 			cw.CloseWrite()
 		}
 	}
 	wg.Add(2)
-	go half(remote, guest)
-	go half(guest, remote)
+	go half(toRemote, fromGuest)
+	go half(toGuest, fromRemote)
 	wg.Wait()
 	guest.Close()
 	remote.Close()
+}
+
+// TCP carries a two-byte length before every DNS message. Charge each
+// request, even when one read contains several pipelined messages.
+func copyDNSQueries(dst io.Writer, src io.Reader, allow func() bool) error {
+	var prefix [2]byte
+	for {
+		if _, err := io.ReadFull(src, prefix[:]); err != nil {
+			return eofIsNil(err)
+		}
+		if !allow() {
+			return errors.New("guest DNS rate limit")
+		}
+		if _, err := dst.Write(prefix[:]); err != nil {
+			return err
+		}
+		if _, err := io.CopyN(dst, src, int64(binary.BigEndian.Uint16(prefix[:]))); err != nil {
+			return err
+		}
+	}
 }
 
 func abort(guest *gonet.TCPConn, remote net.Conn, ep tcpip.Endpoint) {
@@ -450,22 +553,22 @@ func (n *Netstack) handleUDP(r *udp.ForwarderRequest) bool {
 	go func() {
 		defer n.wg.Done()
 		defer n.limiter.Release()
-		n.proxyUDP(guest, remote, idle)
+		n.proxyUDP(guest, remote, idle, dst.Addr() == n.policy.ServiceIP && dst.Port() == 53)
 	}()
 	return true
 }
 
 // proxyUDP relays datagrams both ways until the flow has been idle for
 // idle, or either side fails.
-func (n *Netstack) proxyUDP(guest *gonet.UDPConn, remote net.Conn, idle time.Duration) {
+func (n *Netstack) proxyUDP(guest *gonet.UDPConn, remote net.Conn, idle time.Duration, dns bool) {
 	var last atomic.Int64
 	last.Store(time.Now().UnixNano())
 	closeBoth := sync.OnceFunc(func() { guest.Close(); remote.Close() })
 	stop := context.AfterFunc(n.ctx, closeBoth)
 	defer stop()
-	// Guest datagrams can't exceed the MTU; replies can be up to 64 KiB.
-	relay := func(dst, src net.Conn, size int) {
-		buf := make([]byte, size)
+	// Both endpoints deliver complete UDP datagrams after IP reassembly.
+	relay := func(dst, src net.Conn) {
+		buf := make([]byte, 65536)
 		for {
 			src.SetReadDeadline(time.Now().Add(idle))
 			k, err := src.Read(buf)
@@ -477,6 +580,9 @@ func (n *Netstack) proxyUDP(guest *gonet.UDPConn, remote net.Conn, idle time.Dur
 				}
 				closeBoth()
 				return
+			}
+			if dns && src == guest && !n.dnsQueries.take() {
+				continue
 			}
 			last.Store(time.Now().UnixNano())
 			if _, err := dst.Write(buf[:k]); err != nil {
@@ -491,8 +597,8 @@ func (n *Netstack) proxyUDP(guest *gonet.UDPConn, remote net.Conn, idle time.Dur
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); relay(remote, guest, n.opts.MTU) }()
-	go func() { defer wg.Done(); relay(guest, remote, 65536) }()
+	go func() { defer wg.Done(); relay(remote, guest) }()
+	go func() { defer wg.Done(); relay(guest, remote) }()
 	wg.Wait()
 }
 

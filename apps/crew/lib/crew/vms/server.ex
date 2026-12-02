@@ -42,6 +42,12 @@ defmodule Crew.VMs.Server do
     deadline_retry: 60_000
   }
 
+  # Gone before GitHub named its job, and holding its share until its
+  # runner is (Crew.VMs.Machine).
+  defguardp unlinked?(vm)
+            when is_map_key(vm, :fail_reason) and
+                   :erlang.map_get(:fail_reason, vm) in ["unlinked", "unlinked_cleanup"]
+
   defp ms(name),
     do: Map.get(Application.get_env(:crew, :vm_timers_ms, %{}), name, Map.fetch!(@timers, name))
 
@@ -108,7 +114,7 @@ defmodule Crew.VMs.Server do
   def handle_continue(:new, state) do
     state = record(state, "provision", %{})
     request_jit(state)
-    {:noreply, arm(state, :jit, ms(:jit), {:timeout, "jit_timeout"})}
+    {:noreply, arm_registration_timer(state, :jit, ms(:jit))}
   end
 
   def handle_continue(:boot, %{vm: %VM{state: "requested", runner_id: nil}} = state) do
@@ -120,8 +126,25 @@ defmodule Crew.VMs.Server do
   def handle_continue(:boot, %{vm: %VM{state: "requested"}} = state) do
     # vm.start may have reached the agent: the runner is deleted first,
     # and a 422 means it took a job, so the VM is busy (§8.6).
-    delete_runner_then(state, "cp_restart")
-    {:noreply, state}
+    {:noreply, effect(state, {:delete_runner_then, "cp_restart"}, :boot)}
+  end
+
+  # Asked again, within the give-up it had: counted from when it finished,
+  # so restarts can't hold its share for ever.
+  def handle_continue(:boot, %{vm: %VM{state: "finished"} = vm} = state) when unlinked?(vm) do
+    # One whose cleanup is outstanding asks the box again, as any
+    # finished VM does (rearm/1).
+    state = if vm.fail_reason == "unlinked_cleanup", do: rearm(state), else: state
+    state = effect(state, {:delete_runner_then, "unlinked"}, :boot)
+    held = DateTime.diff(DateTime.utc_now(), vm.finished_at || DateTime.utc_now(), :millisecond)
+
+    case state.delete_attempt do
+      %{since: since} = attempt ->
+        {:noreply, %{state | delete_attempt: %{attempt | since: since - max(held, 0)}}}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   def handle_continue(:boot, state), do: {:noreply, rearm(state)}
@@ -165,6 +188,18 @@ defmodule Crew.VMs.Server do
 
   # -- JIT and vm.start (§6.3, §8.6) -------------------------------------------------
 
+  defp arm_registration_timer(state, name, delay) do
+    state = cancel_registration_timer(state, name)
+    ref = :erlang.start_timer(delay, self(), name)
+    put_in(state.timers[name], ref)
+  end
+
+  defp cancel_registration_timer(state, name) do
+    {ref, timers} = Map.pop(state.timers, name)
+    if ref, do: Process.cancel_timer(ref)
+    %{state | timers: timers}
+  end
+
   defp request_jit(%{vm: vm}) do
     server = self()
     repo = vm.repo_id |> Repos.get!() |> Repos.with_installation()
@@ -191,7 +226,7 @@ defmodule Crew.VMs.Server do
         %{vm: %VM{state: "requested"}} = state
       ) do
     vm = state.vm |> Ecto.Changeset.change(runner_id: runner_id) |> Repo.update!()
-    state = %{state | vm: vm, jit_config: jit} |> disarm(:jit)
+    state = %{state | vm: vm, jit_config: jit} |> cancel_registration_timer(:jit)
     {:noreply, send_start(state)}
   end
 
@@ -201,10 +236,40 @@ defmodule Crew.VMs.Server do
     {:noreply, state}
   end
 
+  def handle_info(
+        {:jit, {:error, {:write_limited, until_ms}}},
+        %{vm: %VM{state: "requested", runner_id: nil}} = state
+      ) do
+    delay = max(1, until_ms - System.os_time(:millisecond))
+
+    state =
+      state
+      |> cancel_registration_timer(:jit)
+      |> record("jit_budget_wait", %{"until_ms" => until_ms})
+
+    {:noreply, arm_registration_timer(state, :jit_budget, delay)}
+  end
+
   def handle_info({:jit, {:error, reason}}, %{vm: %VM{state: "requested"}} = state) do
     Logger.warning("JIT config for #{state.vm.name} failed: #{inspect(reason)}; retrying")
     Process.send_after(self(), :retry_jit, ms(:jit_retry))
     {:noreply, record(state, "jit_error", %{"error" => inspect(reason) |> String.slice(0, 300)})}
+  end
+
+  def handle_info({:timeout, ref, :jit_budget}, %{timers: %{jit_budget: ref}} = state) do
+    state = cancel_registration_timer(state, :jit_budget)
+
+    if state.vm.state == "requested" and is_nil(state.vm.runner_id) do
+      request_jit(state)
+      {:noreply, arm_registration_timer(state, :jit, ms(:jit))}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:timeout, ref, :jit}, %{timers: %{jit: ref}} = state) do
+    {:noreply,
+     state |> cancel_registration_timer(:jit) |> apply_transition({:timeout, "jit_timeout"})}
   end
 
   def handle_info({:jit, _}, state), do: {:noreply, state}
@@ -216,12 +281,63 @@ defmodule Crew.VMs.Server do
 
   def handle_info(:retry_jit, state), do: {:noreply, state}
 
+  # A timer's message carries its ref. One that isn't armed any more
+  # fired just before it was disarmed or re-armed: the state it timed is
+  # over, and its message is dropped.
+  def handle_info({:timeout, ref, {name, event}}, state) when is_reference(ref) do
+    case Map.pop(state.timers, name) do
+      {^ref, timers} -> on_timer(name, event, %{state | timers: timers})
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info(
+        {:runner_delete_result, ref, result},
+        %{delete_attempt: %{ref: ref, reason: reason} = attempt} = state
+      ) do
+    case result do
+      # The runner of a VM that's gone is on a job somewhere: it's still
+      # registered, so it's asked again until it isn't.
+      {:ok, :busy} when reason == "unlinked" ->
+        retry_delete(state, attempt, :busy)
+
+      {:ok, outcome} ->
+        {:noreply,
+         %{state | delete_attempt: nil} |> apply_transition({:runner_deleted, outcome, reason})}
+
+      {:error, _} when attempt.origin != state.vm.state and reason != "lost" ->
+        {:noreply, %{state | delete_attempt: nil}}
+
+      {:error, error} ->
+        retry_delete(state, attempt, error)
+    end
+  end
+
+  def handle_info({:retry_delete, ref}, %{delete_attempt: %{ref: ref}} = state) do
+    if state.delete_attempt.origin == state.vm.state or state.delete_attempt.reason == "lost" do
+      delete_runner_then(state, ref)
+      {:noreply, state}
+    else
+      {:noreply, %{state | delete_attempt: nil}}
+    end
+  end
+
+  def handle_info({:retry_delete, _ref}, state), do: {:noreply, state}
+  def handle_info({:runner_delete_result, _ref, _result}, state), do: {:noreply, state}
+
+  def handle_info({:op_result, %{status: status} = op}, state) do
+    result = if status == "succeeded", do: :ok, else: :error
+    {:noreply, apply_transition(state, {:start_result, result}, start_error_code: op.error_code)}
+  end
+
+  def handle_info(:stop_self, state), do: {:stop, :normal, state}
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
   # A failed or finished VM that hasn't exited: a forced stop while it's
   # alive, and the box's inventory, which destroys it once it isn't
   # listed (§8.6, §10.6). A VM the agent never started gets no vm.exited.
-  def handle_info({:timer, :check, _}, state) do
-    state = Map.update!(state, :timers, &Map.delete(&1, :check))
-
+  defp on_timer(:check, _event, state) do
     state =
       if state.vm.state == "failed" and state.vm.alive,
         do: apply_transition(state, :failed_alive_tick),
@@ -237,55 +353,14 @@ defmodule Crew.VMs.Server do
   # The deadline: a forced stop, and then every minute a forced stop and
   # the box's inventory until the VM is gone (the agent enforces it too,
   # §10.7).
-  def handle_info({:timer, :deadline, _}, state) do
-    state =
-      state |> Map.update!(:timers, &Map.delete(&1, :deadline)) |> apply_transition(:deadline)
+  defp on_timer(:deadline, _event, state) do
+    state = apply_transition(state, :deadline)
 
     if state.vm.state == "busy", do: Operations.dispatch(state.vm.box_id, "box.inventory", %{})
     {:noreply, state}
   end
 
-  def handle_info({:timer, name, event}, state) do
-    {:noreply, state |> Map.update!(:timers, &Map.delete(&1, name)) |> apply_transition(event)}
-  end
-
-  def handle_info({:runner_delete_result, result, reason}, state) do
-    case result do
-      {:ok, outcome} ->
-        {:noreply,
-         %{state | delete_attempt: nil} |> apply_transition({:runner_deleted, outcome, reason})}
-
-      {:error, error} ->
-        since = state.delete_attempt || System.monotonic_time(:millisecond)
-        limit = (Application.get_env(:crew, :idle_max_s, 600) + 300) * 1000
-
-        if System.monotonic_time(:millisecond) - since > limit do
-          # Past CREW_IDLE_MAX + 300 s: stop anyway, and leave the
-          # runner to garbage collection (§6.3).
-          Logger.warning("giving up deleting #{state.vm.name}'s runner: #{inspect(error)}")
-
-          {:noreply,
-           %{state | delete_attempt: nil} |> apply_transition({:runner_deleted, :gone, reason})}
-        else
-          Process.send_after(self(), {:retry_delete, reason}, ms(:delete_retry))
-          {:noreply, %{state | delete_attempt: since}}
-        end
-    end
-  end
-
-  def handle_info({:retry_delete, reason}, state) do
-    delete_runner_then(state, reason)
-    {:noreply, state}
-  end
-
-  def handle_info({:op_result, %{status: status} = op}, state) do
-    result = if status == "succeeded", do: :ok, else: :error
-    {:noreply, apply_transition(state, {:start_result, result}, start_error_code: op.error_code)}
-  end
-
-  def handle_info(:stop_self, state), do: {:stop, :normal, state}
-
-  def handle_info(_msg, state), do: {:noreply, state}
+  defp on_timer(_name, event, state), do: {:noreply, apply_transition(state, event)}
 
   defp send_start(%{vm: vm, jit_config: jit} = state) do
     repo = Repos.get!(vm.repo_id)
@@ -345,6 +420,9 @@ defmodule Crew.VMs.Server do
   # -- events -------------------------------------------------------------------------
 
   @impl true
+  def handle_cast({:event, {:reap, _}}, %{delete_attempt: attempt} = state)
+      when not is_nil(attempt), do: {:noreply, state}
+
   def handle_cast({:event, {:reap, why} = event}, state),
     do: {:noreply, apply_transition(%{state | reap_why: why}, event)}
 
@@ -362,8 +440,19 @@ defmodule Crew.VMs.Server do
       :ignored ->
         record(state, "ignored", %{"event" => describe(event)})
 
+      {:ok, ^machine, [{:delete_runner_then, _} = delete]} ->
+        effect(state, delete, event)
+
       {:ok, next, effects} ->
         next = override_reason(next, opts)
+
+        # A VM waiting on its runner's delete keeps the attempt while
+        # GitHub names its job.
+        state =
+          if next.state in ~w(busy finished failed destroyed) and not unlinked?(next),
+            do: %{state | delete_attempt: nil},
+            else: state
+
         state = persist(state, machine, next, event)
         state = Enum.reduce(effects, state, &effect(&2, &1, event))
         state = accounting(state, machine, next)
@@ -377,6 +466,8 @@ defmodule Crew.VMs.Server do
   # that's gone doesn't hold its allocation through the timers. A cleanup
   # that failed keeps it.
   @pre_job ~w(requested starting booted idle)
+  defp carry_on(%{vm: vm} = state, "busy", "finished", _event) when unlinked?(vm), do: state
+
   defp carry_on(state, from, to, event)
        when ((from == "busy" and to == "finished") or (from in @pre_job and to == "failed")) and
               (event == :inventory_missing or elem(event, 0) == :exited),
@@ -485,6 +576,22 @@ defmodule Crew.VMs.Server do
     state
   end
 
+  defp retry_delete(state, %{ref: ref, reason: reason, since: since}, why) do
+    limit = (Application.get_env(:crew, :idle_max_s, 600) + 300) * 1000
+
+    if System.monotonic_time(:millisecond) - since > limit do
+      # Past CREW_IDLE_MAX + 300 s: stop anyway, and leave the
+      # runner to garbage collection (§6.3).
+      Logger.warning("giving up deleting #{state.vm.name}'s runner: #{inspect(why)}")
+
+      {:noreply,
+       %{state | delete_attempt: nil} |> apply_transition({:runner_deleted, :gone, reason})}
+    else
+      Process.send_after(self(), {:retry_delete, ref}, ms(:delete_retry))
+      {:noreply, state}
+    end
+  end
+
   # -- effects --------------------------------------------------------------------------
 
   defp effect(state, :record_start_op, _event), do: state
@@ -499,10 +606,20 @@ defmodule Crew.VMs.Server do
   # delete: the answer is :gone, now. Sent to itself instead, it could
   # land after a JIT config already in the mailbox had registered a
   # runner and sent vm.start.
+  defp effect(%{delete_attempt: attempt} = state, {:delete_runner_then, _}, _event)
+       when not is_nil(attempt), do: state
+
   defp effect(state, {:delete_runner_then, reason}, _event) do
     if state.vm.runner_id do
-      delete_runner_then(state, reason)
-      disarm(state, :ack)
+      attempt = %{
+        ref: make_ref(),
+        since: System.monotonic_time(:millisecond),
+        reason: reason,
+        origin: state.vm.state
+      }
+
+      delete_runner_then(state, attempt.ref)
+      disarm(%{state | delete_attempt: attempt}, :ack)
     else
       apply_transition(state, {:runner_deleted, :gone, reason})
     end
@@ -583,7 +700,7 @@ defmodule Crew.VMs.Server do
     |> arm(:check, grace + ms(:finished_force) + ms(:check), :check)
   end
 
-  defp delete_runner_then(state, reason) do
+  defp delete_runner_then(state, ref) do
     server = self()
     vm = state.vm
     repo = vm.repo_id |> Repos.get!() |> Repos.with_installation()
@@ -601,7 +718,7 @@ defmodule Crew.VMs.Server do
           kind, error -> {:error, {kind, error}}
         end
 
-      send(server, {:runner_delete_result, result, reason})
+      send(server, {:runner_delete_result, ref, result})
     end)
   end
 
@@ -615,7 +732,12 @@ defmodule Crew.VMs.Server do
 
   defp accounting(state, %{state: from}, %{state: "failed", fail_reason: reason})
        when from != "failed" do
-    if Machine.quarantine_failure?(reason), do: Boxes.vm_failed(state.vm.box_id)
+    cond do
+      Machine.quarantine_failure?(reason) -> Boxes.vm_failed(state.vm.box_id)
+      reason == "image_not_ready" -> image_refused(state.vm)
+      true -> :ok
+    end
+
     if reason not in ~w(lost cp_restart image_not_ready), do: class_failed(state.vm, reason)
     state
   end
@@ -647,11 +769,24 @@ defmodule Crew.VMs.Server do
   # Class accounting is per field and atomic: VMs of a class fail and
   # get reaped at the same moments, and the scheduler writes
   # `excess_since` on the same row.
+  # image_not_ready is the box's word, so it's the box's failure, or a box
+  # that keeps saying it would be placed on, and spend a JIT config, every
+  # pass. Once per batch, though: the image is taken off the box (§13.1)
+  # by the first refusal, and the rest of the batch placed with it
+  # doesn't count again.
+  defp image_refused(%VM{image_id: image_id} = vm) when is_binary(image_id) do
+    Crew.Images.refused(vm.box_id, image_id, vm.requested_at)
+    Boxes.image_refused(vm.box_id, vm.requested_at)
+  end
+
+  defp image_refused(_vm), do: :ok
+
   defp class_failed(vm, reason) do
     n = class_inc(vm, :consecutive_failures, last_error: reason)
 
     if n >= @backoff_after do
-      seconds = min(300, trunc(:math.pow(2, n - @backoff_after)))
+      # 2^9 is past the cap: a bigger power would only overflow.
+      seconds = min(300, Integer.pow(2, min(n - @backoff_after, 9)))
       class_set(vm, backoff_until: DateTime.add(DateTime.utc_now(), seconds, :second))
     end
   end
@@ -722,7 +857,7 @@ defmodule Crew.VMs.Server do
 
   defp arm(state, name, ms, event) do
     state = disarm(state, name)
-    ref = Process.send_after(self(), {:timer, name, event}, max(ms, 0))
+    ref = :erlang.start_timer(max(ms, 0), self(), {name, event})
     put_in(state.timers[name], ref)
   end
 
@@ -732,8 +867,13 @@ defmodule Crew.VMs.Server do
 
   defp disarm(state, name) do
     case Map.pop(state.timers, name) do
-      {nil, _} -> state
-      {ref, timers} -> Process.cancel_timer(ref) && %{state | timers: timers}
+      {nil, _} ->
+        state
+
+      {ref, timers} ->
+        # False when it has already fired; handle_info drops its message.
+        Process.cancel_timer(ref)
+        %{state | timers: timers}
     end
   end
 

@@ -40,6 +40,7 @@ crew-vmctl:
 
 test:
 	$(GO) test ./...
+	$(GO) test -overlay=patches/testdata/overlay.json gvisor.dev/gvisor/pkg/tcpip/transport/tcp
 
 vet:
 	$(GO) vet ./...
@@ -54,6 +55,7 @@ integration: crew-vz
 vendor:
 	GOFLAGS= GOPROXY=https://proxy.golang.org,direct $(GO) mod tidy
 	GOFLAGS= GOPROXY=https://proxy.golang.org,direct $(GO) mod vendor
+	patch -N -F 0 -p1 < patches/gvisor-cubic-ack-window.patch
 
 clean:
 	rm -rf crew-vz/bin crew-vmctl/bin

@@ -5,6 +5,9 @@ defmodule Crew.Application do
 
   @impl true
   def start(_type, _args) do
+    # A typo in CREW_TRUSTED_PROXIES fails the boot, not the first request.
+    Crew.Config.trusted_proxies()
+
     children =
       [
         CrewWeb.Telemetry,
@@ -22,6 +25,7 @@ defmodule Crew.Application do
         Crew.Cache,
         {Crew.RateLimit, clean_period: :timer.minutes(1)},
         Crew.Agents.NonceCache,
+        Crew.Agents.Connections,
         Crew.GitHub.Budget,
         Crew.GitHub.InstallationTokens,
         {Oban, Application.fetch_env!(:crew, Oban)},

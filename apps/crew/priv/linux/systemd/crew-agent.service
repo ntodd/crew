@@ -15,6 +15,7 @@ StartLimitBurst=5
 User=_crewagent
 Group=_crewagent
 SupplementaryGroups=crewvm
+EnvironmentFile=-/etc/crew-box/network.env
 EnvironmentFile=/srv/crew/agent/env
 Environment=HOME=/srv/crew/agent RELEASE_TMP=/run/crew-agent RELEASE_DISTRIBUTION=none
 RuntimeDirectory=crew-agent

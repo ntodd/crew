@@ -2,7 +2,7 @@ defmodule Crew.Boxes.Box do
   @moduledoc "A machine that runs jobs: one agent, one driver (§3, §22)."
   use Crew.Schema
 
-  @types ~w(linux-native linux-metal linux-vm mac-vm mac-vz)
+  @types ~w(linux-native linux-metal linux-vm mac-vz)
 
   schema "boxes" do
     field :name, :string
@@ -44,6 +44,7 @@ defmodule Crew.Boxes.Box do
     field :cache_ca_generation, :integer, default: 1
     field :cache_top, {:array, :map}, default: []
     field :quarantined_until, :utc_datetime_usec
+    field :image_refused_at, :utc_datetime_usec
     field :consecutive_failures, :integer, default: 0
     field :firewall_ok, :boolean, default: false
     field :virtualized, :boolean, default: false
@@ -59,4 +60,10 @@ defmodule Crew.Boxes.Box do
   end
 
   def types, do: @types
+
+  # Existing nested workers keep their keys and finish their jobs while draining.
+  def retired?(%__MODULE__{type: "mac-vm"}), do: true
+  def retired?(_box), do: false
+
+  def draining?(box), do: box.draining or retired?(box)
 end

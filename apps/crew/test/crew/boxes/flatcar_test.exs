@@ -96,6 +96,13 @@ defmodule Crew.Boxes.FlatcarTest do
     )
   end
 
+  test "Ignition passes the administrator's network settings to root and the services" do
+    config = ignition(uplink: "eno2", extra_blocked: "198.51.100.9,203.0.113.0/24")
+    assert contents(config, "/etc/crew-box/uplink") == "eno2\n"
+    assert contents(config, "/etc/crew-box/extra-blocked") == "198.51.100.9,203.0.113.0/24\n"
+    assert contents(config, "/etc/crew-box/network.env") =~ "CREW_EXTRA_BLOCKED="
+  end
+
   defp files(config), do: config["storage"]["files"]
   defp file?(config, path), do: Enum.any?(files(config), &(&1["path"] == path))
 
@@ -248,11 +255,8 @@ defmodule Crew.Boxes.FlatcarTest do
 
   describe "the data disk (§12.2, §12.4)" do
     test "is /dev/vdb for the launchers' VMs" do
-      for type <- ["linux-vm", "mac-vm"] do
-        config = ignition(type: type)
-        format = body(config, "crew-format-data.service")
-        assert format =~ "ExecStart=/bin/sh /etc/crew-box/format-data.sh /dev/vdb"
-      end
+      format = body(ignition(type: "linux-vm"), "crew-format-data.service")
+      assert format =~ "ExecStart=/bin/sh /etc/crew-box/format-data.sh /dev/vdb"
     end
 
     test "is the device Add box was given on bare metal" do
@@ -543,7 +547,7 @@ defmodule Crew.Boxes.FlatcarTest do
       end
     end
 
-    test "asks DHCP for an address by MAC, as the mac-vm launcher looks it up" do
+    test "asks DHCP for an address by MAC, across reboots" do
       assert contents(ignition(), "/etc/systemd/network/zz-default.network.d/crew-dhcp.conf") =~
                "ClientIdentifier=mac"
     end
@@ -753,6 +757,7 @@ defmodule Crew.Boxes.FlatcarTest do
     test "crew_cache runs as crewcache, binding 53 and 443 and kept by the OOM killer" do
       config = ignition()
       assert unit(config, "crew-cache.service")["enabled"]
+      assert body(config, "crew-cache.service") =~ "LimitNOFILE=65536\n"
       cache = body(config, "crew-cache.service")
 
       for line <- [
@@ -789,7 +794,7 @@ defmodule Crew.Boxes.FlatcarTest do
   end
 
   test "sets the clock from the RTC on Apple's hypervisor only, every 10 s" do
-    config = ignition(type: "mac-vm")
+    config = ignition(type: "linux-vm")
     timer = body(config, "crew-clock-sync.timer")
     assert unit(config, "crew-clock-sync.timer")["enabled"]
     assert timer =~ "OnUnitActiveSec=10s"

@@ -274,7 +274,12 @@ The other spikes are recorded here as they run.
   list in `/srv/crew/vmctl/egress4` (root's, at most 64, never trimmed
   by anything the agent writes; full means no more are added), and every
   address in the list goes into site4. `CREW_EXTRA_BLOCKED` and
-  `CREW_UPLINK` come from `/etc/crew-box/extra-blocked` and
+  `CREW_UPLINK` are set in Add box and retained for reprovisioning. For a
+  previously installed box, an administrator can set the comma-separated
+  IPv4 ranges and interface directly in the two root-owned files and restart
+  crew-net during maintenance. Agent updates preserve those files. The
+  agent checks its configured extra ranges against the verified prefixes.
+  The kernel settings come from `/etc/crew-box/extra-blocked` and
   `/etc/crew-box/uplink`, which the Ignition writes, not from the
   agent's env; crew-vmctl doesn't read `agent/env` at all. `nft-verify`
   checks site4 against the same inputs. The agent asks for a refill the
@@ -674,6 +679,10 @@ The other spikes are recorded here as they run.
 - **Management** updates are partial (what isn't sent is unchanged) and
   unknown fields are refused; `POST /purge` takes `cache.purge`'s scope
   strings. A token, when set, guards every endpoint.
+- On mac-vz the helper meters each guest before forwarding DNS to the
+  cache VM. The cache's boot-time firewall and resolver use the same
+  vmnet gateway address. For an existing installation, update crew-vz
+  before installing the cache VM's updated network configuration.
 - **DNS:** each client gets 100 queries a second (a token bucket): over
   it, UDP queries are dropped without a reply or a task, and TCP ones
   answered REFUSED. A client has at most 16 TCP connections, all clients
@@ -828,17 +837,9 @@ The other spikes are recorded here as they run.
 - **`crew-box reimage`** wraps the given Ignition in one that merges it
   (`ignition.config.merge`, a `data:` URL) and adds the launcher's own
   SSH key for `crew-box ssh`.
-- **The mac-vm launcher, end to end** (`e2e/tests/12-mac-vm.spec.js`,
-  `E2E_MAC_VM=1`): the served `mac-vm.sh` downloads vfkit and Flatcar
-  against their pins, writes the disks, stages the Ignition, starts the
-  box under launchd and follows it to enrollment; a job VM then boots
-  under Firecracker in it (nested), and `crew-box` status, ssh, stop,
-  start and uninstall each do what they say. It runs as the user, not
-  root: `CREW_BOX_ROOT` moves the Mac's paths under `/private/tmp/cmv`,
-  and shims answer `id -u` with 0, skip `chown` and send launchd's
-  system domain to the user's GUI domain. Passed on 2026-11-05 on the
-  M4 Max (macOS 27.2) in 1.9 minutes, downloads included. Not covered:
-  a real root install in the system domain, and a reboot of the Mac.
+- Existing mac-vm boxes drain after the control-plane upgrade. Operators can
+  track the last jobs in the original box and enroll their native replacement
+  with a fresh identity. [Migration and recovery](setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz)
 
 ## Cache VM notes
 
@@ -854,7 +855,7 @@ The other spikes are recorded here as they run.
   only the Mac in, and the bearer token is required off loopback. That
   leaves Tailscale, its auth key and its enrollment out of the cache VM.
 - **Install:** `install-macos.sh --cache-vm` runs the control plane's
-  mac-vm launcher as `--role cache` with the box's join token, before
+  `/agent/mac-cache-vm.sh` launcher as `--role cache` with the box's join token, before
   the agent starts. The launcher gets the Ignition from
   `POST /agent/flatcar/cachevm/ignition` (a mac-vz token only), with the
   management token in `X-Crew-Cache-Token`; the control plane keeps no
@@ -941,14 +942,17 @@ The other spikes are recorded here as they run.
   `0.0.0.0` and publishes 4000 and 4001 on the host's loopback only, so
   §6.2's `127.0.0.1:4001` holds on the host.
 - **Client addresses in the container:** Docker's proxy hands the app
-  connections from the bridge's gateway, not loopback, so
-  `CrewWeb.ClientIP` doesn't trust `X-Forwarded-For` there and rate
-  limits key on the gateway: every client shares one budget each for
-  unsigned webhooks (60 a minute), sign-ins (20 a minute) and failed
-  enrollments. That's stricter, not looser, but someone on the tailnet
-  sending bad join tokens could hold up a real enrollment for the
-  window. Foreman's image has the same property. Trusting the gateway
-  would need a configured proxy list; not done.
+  connections from the bridge's gateway, not loopback. Untrusted, every
+  client would share one rate-limit budget each for unsigned webhooks
+  (60 a minute, and the webhook listener is on Funnel), sign-ins (20 a
+  minute) and failed enrollments, so anyone who could reach them could
+  hold them up for everyone. `CREW_TRUSTED_PROXIES` (comma-separated
+  CIDRs, and `gateway`, checked at boot) names peers whose last
+  `X-Forwarded-For` entry is believed as loopback's is. compose sets it
+  to `gateway`: the container's default gateway from `/proc/net/route`,
+  as a /32, which is where Docker's port publishing connects from.
+  Another container on the network connects from its own address, so it
+  can't claim one.
 - **`crew-update`** (`docker/crew-update`) is Foreman's `foreman-update`
   with Crew's names (`/var/lib/crew-update`, `/etc/crew/update.conf`,
   `CREW_IMAGE` in compose's `.env`, the `crew` service), and:
@@ -1259,7 +1263,7 @@ plane, `CrewAgent.Updater` on the agent, `crew-root-install` and
   (`packaging/release/build-darwin.sh`) is the agent's release with
   `bin/crew-vz`, `bin/crew-launch`, `share/sandbox.sb`, `launchd/`,
   `install-macos.sh` and `VERSION` at its root. It doesn't carry vfkit
-  (§20.1 lists it): that's the mac-vm launcher's, not a mac-vz box's.
+  because the cache launcher fetches the pinned copy.
 - **An update depends on the tarballs' versions:** a box is sent its
   target until it joins on that version, so a release whose
   `bin/crew_agent version` isn't its tag's would be sent forever. Both

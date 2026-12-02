@@ -93,11 +93,115 @@ defmodule Crew.VMs.ServerTest do
       assert Boxes.get!(box.id).consecutive_failures == 1
     end
 
-    test "image_not_ready doesn't count against the box", %{box: box, repo: repo} do
+    test "image_not_ready takes the image off the box until it's prepared again", %{
+      box: box,
+      repo: repo
+    } do
       id = place(box, repo)
+      vm = VMs.get!(id)
       ack_start(box, assert_command("vm.start"), "error", "image_not_ready")
       assert await_state(id, "failed").fail_reason == "image_not_ready"
-      assert Boxes.get!(box.id).consecutive_failures == 0
+      assert Crew.Images.box_states()[{box.id, vm.image_id}] == "failed"
+      # It's the box's word, so it counts as the box's failure; a box that
+      # keeps saying it can't be placed on.
+      assert Boxes.get!(box.id).consecutive_failures == 1
+    end
+
+    test "one stale image refused by a whole batch counts once", %{box: box, repo: repo} do
+      ids = for _ <- 1..3, do: place(box, repo)
+      cmds = for _ <- ids, do: assert_command("vm.start")
+      Enum.each(cmds, &ack_start(box, &1, "error", "image_not_ready"))
+      for id <- ids, do: await_state(id, "failed")
+
+      assert Boxes.get!(box.id).consecutive_failures == 1
+      refute Boxes.get!(box.id).quarantined_until
+    end
+
+    test "a refusal older than the box's newer ready report leaves the image ready", %{
+      box: box,
+      repo: repo
+    } do
+      id = place(box, repo)
+      vm = VMs.get!(id)
+      cmd = assert_command("vm.start")
+      Crew.Images.put_box_state(box.id, vm.image_id, "ready")
+      ack_start(box, cmd, "error", "image_not_ready")
+      await_state(id, "failed")
+
+      assert Crew.Images.box_states()[{box.id, vm.image_id}] == "ready"
+    end
+
+    test "a box can't dodge the strike by reporting ready again after each placement", %{
+      box: box,
+      repo: repo
+    } do
+      for _ <- 1..3 do
+        id = place(box, repo)
+        vm = VMs.get!(id)
+        cmd = assert_command("vm.start")
+        Crew.Images.put_box_state(box.id, vm.image_id, "ready")
+        ack_start(box, cmd, "error", "image_not_ready")
+        await_state(id, "failed")
+        assert Crew.Images.box_states()[{box.id, vm.image_id}] == "ready"
+      end
+
+      assert Boxes.get!(box.id).quarantined_until
+    end
+
+    test "a refusal still counts after the box's inventory dropped the image", %{
+      box: box,
+      repo: repo
+    } do
+      id = place(box, repo)
+      vm = VMs.get!(id)
+      cmd = assert_command("vm.start")
+
+      Repo.delete_all(
+        from(bi in Crew.Images.BoxImage,
+          where: bi.box_id == ^box.id and bi.image_id == ^vm.image_id
+        )
+      )
+
+      ack_start(box, cmd, "error", "image_not_ready")
+      await_state(id, "failed")
+      assert Boxes.get!(box.id).consecutive_failures == 1
+    end
+
+    test "a batch counts once even when the inventory drops the image between refusals", %{
+      box: box,
+      repo: repo
+    } do
+      for _ <- 1..2, do: place(box, repo)
+      [ca, cb] = for _ <- 1..2, do: assert_command("vm.start")
+      {a, b} = {ca.payload.vm_id, cb.payload.vm_id}
+      image_id = VMs.get!(a).image_id
+
+      ack_start(box, ca, "error", "image_not_ready")
+      await_state(a, "failed")
+
+      Repo.delete_all(
+        from(bi in Crew.Images.BoxImage, where: bi.box_id == ^box.id and bi.image_id == ^image_id)
+      )
+
+      ack_start(box, cb, "error", "image_not_ready")
+      await_state(b, "failed")
+      assert Boxes.get!(box.id).consecutive_failures == 1
+    end
+
+    test "a box that keeps answering image_not_ready is quarantined", %{box: box, repo: repo} do
+      for _ <- 1..3 do
+        Crew.Images.put_box_state(
+          box.id,
+          Repo.get_by!(Crew.Images.Image, arch: "arm64").id,
+          "ready"
+        )
+
+        id = place(box, repo)
+        ack_start(box, assert_command("vm.start"), "error", "image_not_ready")
+        await_state(id, "failed")
+      end
+
+      assert Boxes.get!(box.id).quarantined_until
     end
 
     test "three failures in a row quarantine the box for 5 minutes", %{box: box, repo: repo} do
@@ -285,6 +389,116 @@ defmodule Crew.VMs.ServerTest do
       refute vm.alive
       Process.sleep(50)
       assert VMs.get!(id).state == "finished"
+    end
+
+    test "a VM that exits before GitHub names its job holds its share until its runner is gone",
+         %{box: box, repo: repo} do
+      Application.put_env(:crew, :vm_timers_ms, %{delete_retry: 50})
+      GitHubStub.stub(github_routes(repo, delete_status: 422))
+      id = place(box, repo)
+      to_idle(box, id)
+      runner_id = VMs.get!(id).runner_id
+
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "job_started", "at" => 3})
+      await_state(id, "busy")
+      agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
+
+      # 422: the runner is on a job somewhere. It stays counted, and the
+      # delete is tried again.
+      assert_receive {:runner_deleted, path}
+      assert String.ends_with?(path, "/#{runner_id}")
+      assert_receive {:runner_deleted, _}
+      assert %{state: "finished", alive: false} = VMs.get!(id)
+      assert VMs.allocation(box.id).count == 1
+
+      GitHubStub.stub(github_routes(repo, delete_status: 404))
+      await_state(id, "destroyed")
+      assert VMs.allocation(box.id).count == 0
+    end
+
+    @tag timers: %{delete_retry: 50}
+    test "with a failed cleanup it waits for both the cleanup and its runner", %{
+      box: box,
+      repo: repo
+    } do
+      GitHubStub.stub(github_routes(repo, delete_status: 422))
+      id = place(box, repo)
+      to_idle(box, id)
+
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "job_started", "at" => 3})
+      await_state(id, "busy")
+
+      agent_event(box, "vm.exited", %{
+        "vm_id" => id,
+        "reason" => "poweroff",
+        "cleanup" => "error"
+      })
+
+      assert_receive {:runner_deleted, _}
+      agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
+      assert_receive {:runner_deleted, _}
+      assert %{state: "finished", fail_reason: "unlinked"} = VMs.get!(id)
+      assert VMs.allocation(box.id).count == 1
+
+      GitHubStub.stub(github_routes(repo, delete_status: 404))
+      await_state(id, "destroyed")
+    end
+
+    @tag timers: %{finished_grace: 10, finished_force: 10, check: 50}
+    test "with a failed cleanup and its runner gone, it asks the box until it's cleaned up", %{
+      box: box,
+      repo: repo
+    } do
+      GitHubStub.stub(github_routes(repo, delete_status: 404))
+      id = place(box, repo)
+      to_idle(box, id)
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "job_started", "at" => 3})
+      await_state(id, "busy")
+
+      agent_event(box, "vm.exited", %{
+        "vm_id" => id,
+        "reason" => "poweroff",
+        "cleanup" => "error"
+      })
+
+      assert_receive {:runner_deleted, _}
+      eventually(fn -> VMs.get!(id).fail_reason == nil end)
+      assert VMs.allocation(box.id).count == 1
+      assert_command("box.inventory", 1_000)
+
+      entry = %{
+        "vm_id" => id,
+        "alive" => false,
+        "exited" => %{"reason" => "poweroff", "cleanup" => "ok", "at" => 5}
+      }
+
+      agent_event(box, "box.inventory", %{"vms" => [entry], "images" => []})
+      await_state(id, "destroyed")
+    end
+
+    @tag timers: %{delete_retry: 50}
+    test "a later report of a failed cleanup keeps it until both settle", %{box: box, repo: repo} do
+      GitHubStub.stub(github_routes(repo, delete_status: 422))
+      id = place(box, repo)
+      to_idle(box, id)
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "job_started", "at" => 3})
+      await_state(id, "busy")
+      agent_event(box, "box.inventory", %{"vms" => [], "images" => []})
+      assert_receive {:runner_deleted, _}
+
+      entry = %{
+        "vm_id" => id,
+        "alive" => false,
+        "exited" => %{"reason" => "poweroff", "cleanup" => "error", "at" => 5}
+      }
+
+      agent_event(box, "box.inventory", %{"vms" => [entry], "images" => []})
+      eventually(fn -> VMs.get!(id).fail_reason == "unlinked_cleanup" end)
+
+      GitHubStub.stub(github_routes(repo, delete_status: 404))
+      eventually(fn -> VMs.get!(id).fail_reason == nil end)
+      assert %{state: "finished"} = VMs.get!(id)
+      assert VMs.allocation(box.id).count == 1
     end
 
     test "a short job's exit can come before GitHub's webhooks", %{box: box, repo: repo} do
@@ -484,6 +698,35 @@ defmodule Crew.VMs.ServerTest do
       await_state(id, "busy")
     end
 
+    @tag timers: %{jit: 200}
+    test "a local write limit pauses the request timer until registration can resume", %{
+      inst: inst,
+      box: box,
+      repo: repo
+    } do
+      alias Crew.GitHub.Budget
+
+      for _ <- 1..60 do
+        {:ok, ref} = Budget.acquire(inst, :essential, :jit)
+        Budget.release(inst, ref, 201, %{})
+      end
+
+      id = place(box, repo)
+      eventually(fn -> Repo.get_by(Crew.VMs.VMEvent, vm_id: id, kind: "jit_budget_wait") end)
+      pid = Server.whereis(id)
+      state = :sys.get_state(pid)
+      refute Map.has_key?(state.timers, :jit)
+      assert Process.read_timer(state.timers.jit_budget) > 30_000
+      assert VMs.get!(id).state == "requested"
+
+      Budget.reset()
+      send(pid, {:timeout, make_ref(), :jit_budget})
+      assert :sys.get_state(pid).timers.jit_budget == state.timers.jit_budget
+      Process.cancel_timer(state.timers.jit_budget)
+      send(pid, {:timeout, state.timers.jit_budget, :jit_budget})
+      assert assert_command("vm.start").payload.vm_id == id
+    end
+
     @tag timers: %{jit: 50, jit_retry: 10}
     test "no JIT config: jit_timeout", %{box: box, repo: repo} do
       GitHubStub.stub(
@@ -542,7 +785,7 @@ defmodule Crew.VMs.ServerTest do
       assert_command("vm.start")
       eventually(fn -> VMs.get!(id).start_op_id end)
 
-      Process.exit(Server.whereis(id), :kill)
+      kill_server(id)
       assert await_state(id, "failed").fail_reason == "cp_restart"
       refute_received {:jit_requested, _}
     end
@@ -559,7 +802,7 @@ defmodule Crew.VMs.ServerTest do
         id = place(box, repo)
         assert_command("vm.start")
         eventually(fn -> VMs.get!(id).start_op_id end)
-        Process.exit(Server.whereis(id), :kill)
+        kill_server(id)
         assert await_state(id, "failed").fail_reason == "cp_restart"
       end
 
@@ -571,10 +814,32 @@ defmodule Crew.VMs.ServerTest do
       id = place(box, repo)
       ack_start(box, assert_command("vm.start"))
       await_state(id, "starting")
-      pid = Server.whereis(id)
-      Process.exit(pid, :kill)
+      pid = kill_server(id)
       eventually(fn -> Server.whereis(id) not in [nil, pid] end)
       assert await_state(id, "failed").fail_reason == "boot_timeout"
+    end
+
+    @tag timers: %{boot: 500}
+    test "a timer that fires just as its state ends neither crashes the server nor times out the next state",
+         %{box: box, repo: repo} do
+      id = place(box, repo)
+      ack_start(box, assert_command("vm.start"))
+      await_state(id, "starting")
+      pid = Server.whereis(id)
+
+      # booted is queued first, and the boot timer fires behind it: the
+      # server disarms a timer whose message is already in its mailbox.
+      :sys.suspend(pid)
+      boot_timer = :sys.get_state(pid).timers.state
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "booted", "at" => 1})
+      assert is_integer(Process.read_timer(boot_timer)), "the boot timer fired before booted"
+      eventually(fn -> Process.read_timer(boot_timer) == false end)
+      :sys.resume(pid)
+
+      await_state(id, "booted")
+      assert Server.whereis(id) == pid
+      refute_receive {:runner_deleted, _}, 300
+      assert VMs.get!(id).state == "booted"
     end
 
     test "the JIT config isn't in the server's status, which crash reports print", %{
@@ -657,6 +922,25 @@ defmodule Crew.VMs.ServerTest do
       assert DateTime.compare(cs.excess_since, at) == :eq
     end
 
+    test "a class that has failed a great many times backs off 300 s", %{box: box, repo: repo} do
+      id = place(box, repo)
+      vm = VMs.get!(id)
+
+      Repo.insert!(%Crew.Scheduler.ClassState{
+        repo_id: repo.id,
+        class_hash: vm.class_hash,
+        class_key: vm.class_key,
+        consecutive_failures: 2000,
+        updated_at: DateTime.utc_now()
+      })
+
+      ack_start(box, assert_command("vm.start"), "error", "boom")
+      await_state(id, "failed")
+
+      cs = Repo.get_by!(Crew.Scheduler.ClassState, repo_id: repo.id)
+      assert DateTime.diff(cs.backoff_until, DateTime.utc_now()) in 290..300
+    end
+
     test "simultaneous failures are all counted, and the fifth backs the class off", %{
       box: box,
       repo: repo
@@ -711,6 +995,27 @@ defmodule Crew.VMs.ServerTest do
       await_state(id, "destroyed")
     end
 
+    @tag timers: %{delete_retry: 300}
+    test "repeated reaps share a delete and a busy runner cancels the retry", %{
+      box: box,
+      repo: repo
+    } do
+      GitHubStub.stub(github_routes(repo, delete_status: fn -> 500 end))
+      id = place(box, repo)
+      to_idle(box, id)
+      for _ <- 1..5, do: VMs.reap(id, :excess)
+      assert_receive {:runner_deleted, _}, 1_000
+
+      agent_event(box, "vm.state", %{
+        "vm_id" => id,
+        "state" => "job_started",
+        "at" => System.system_time(:millisecond)
+      })
+
+      await_state(id, "busy")
+      refute_receive {:runner_deleted, _}, 600
+    end
+
     test "a spare VM is reaped like any other", %{box: box, repo: repo} do
       id = place(box, repo, label_key: ["crew-m-spare"], spare: true)
       to_idle(box, id)
@@ -758,6 +1063,37 @@ defmodule Crew.VMs.ServerTest do
       assert await_state(id, "failed").fail_reason == "lost"
     end
 
+    test "a queued boot event cannot discard a successful in-flight runner deletion", %{
+      box: box,
+      repo: repo
+    } do
+      test_pid = self()
+
+      GitHubStub.stub(
+        github_routes(repo,
+          delete_status: fn ->
+            send(test_pid, {:deleting, self()})
+
+            receive do
+              :finish_delete -> 204
+            after
+              2_000 -> 500
+            end
+          end
+        )
+      )
+
+      id = place(box, repo)
+      ack_start(box, assert_command("vm.start"))
+      await_state(id, "starting")
+      VMs.agent_left(box.id)
+      assert_receive {:deleting, worker}, 1_000
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "booted", "at" => 1})
+      await_state(id, "booted")
+      send(worker, :finish_delete)
+      assert await_state(id, "failed").fail_reason == "lost"
+    end
+
     test "a disconnect with the runner on a job: the runner is deleted first, a 422 makes the VM busy",
          %{box: box, repo: repo} do
       GitHubStub.stub(github_routes(repo, delete_status: 422))
@@ -785,23 +1121,42 @@ defmodule Crew.VMs.ServerTest do
     test "a requested VM's ack timeout waits for the disconnect's delete: still lost, one chain",
          %{box: box, repo: repo} do
       calls = :counters.new(1, [])
+      test = self()
 
-      GitHubStub.stub(
+      routes =
         github_routes(repo,
           delete_status: fn ->
             :counters.add(calls, 1, 1)
             if :counters.get(calls, 1) == 1, do: 500, else: 204
           end
         )
+
+      jit = {"POST", "/repos/#{repo.full_name}/actions/runners/generate-jitconfig"}
+
+      GitHubStub.stub(
+        Map.put(routes, jit, fn conn ->
+          send(test, {:jit_held, self()})
+          receive do: (:release -> routes[jit].(conn))
+        end)
       )
 
       id = place(box, repo)
-      assert_command("vm.start")
-      eventually(fn -> VMs.get!(id).start_op_id end)
+      assert_receive {:jit_held, request}, 1_000
+      server = Server.whereis(id)
 
+      # The disconnect queues right behind the JIT config, so the ack
+      # timer vm.start arms can't run out before the delete starts.
+      :sys.suspend(server)
+      send(request, :release)
+      eventually(fn -> Process.info(server, :message_queue_len) == {:message_queue_len, 1} end)
       VMs.agent_left(box.id)
+      eventually(fn -> Process.info(server, :message_queue_len) == {:message_queue_len, 2} end)
+      :sys.resume(server)
+      assert_command("vm.start")
 
-      # The first delete fails; the ack timer runs out while it waits.
+      # The delete disarms the ack timer vm.start armed; one that fired
+      # anyway, during the failed delete's retry wait, would be ignored.
+      refute Map.has_key?(:sys.get_state(server).timers, :ack)
       assert_receive {:runner_deleted, _}, 1_000
       assert_receive {:runner_deleted, _}, 1_000
       assert await_state(id, "failed").fail_reason == "lost"
@@ -873,7 +1228,47 @@ defmodule Crew.VMs.ServerTest do
       id = place(box, repo)
       to_idle(box, id)
       VMs.box_revoked(box.id)
-      await_state(id, "destroyed")
+      vm = await_state(id, "destroyed")
+
+      eventually(fn ->
+        all_enqueued(worker: Crew.VMs.DeleteRunner)
+        |> Enum.any?(&(&1.args["runner_id"] == vm.runner_id))
+      end)
+    end
+
+    test "an exit arriving before the VM servers boot is applied", %{box: box} do
+      vm = vm_fixture(box, state: "busy", alive: true, busy_at: DateTime.utc_now())
+      refute Server.whereis(vm.id)
+
+      assert :ok =
+               agent_event(box, "vm.exited", %{
+                 "vm_id" => vm.id,
+                 "reason" => "poweroff",
+                 "cleanup" => "ok"
+               })
+
+      await_state(vm.id, "destroyed")
+    end
+
+    test "an exit recorded in inventory recovers a lost exit event", %{box: box, repo: repo} do
+      id = place(box, repo)
+      to_idle(box, id)
+
+      entry = %{
+        "vm_id" => id,
+        "alive" => false,
+        "exited" => %{"reason" => "poweroff", "at" => 1, "cleanup" => "error"}
+      }
+
+      agent_event(box, "box.inventory", %{"vms" => [entry], "images" => []})
+      assert await_state(id, "failed").fail_reason == "crashed"
+
+      agent_event(box, "box.inventory", %{
+        "vms" => [put_in(entry, ["exited", "cleanup"], "ok")],
+        "images" => []
+      })
+
+      assert await_state(id, "destroyed").destroyed_at
     end
 
     test "the join inventory: missing VMs are lost, unknown live ones are stopped", %{
@@ -925,6 +1320,32 @@ defmodule Crew.VMs.ServerTest do
       assert_receive {:runner_deleted, _}, 1_000
       await_state(id, "busy")
       refute_received {:dispatch, %CrewProtocol.Command{type: "vm.stop"}}
+    end
+
+    @tag timers: %{delete_retry: 10}
+    test "a VM waiting on its runner's delete asks again, within the give-up it had", %{
+      box: box,
+      repo: repo
+    } do
+      Application.put_env(:crew, :idle_max_s, 0)
+      on_exit(fn -> Application.delete_env(:crew, :idle_max_s) end)
+      GitHubStub.stub(github_routes(repo, delete_status: 422))
+      id = place(box, repo)
+      to_idle(box, id)
+      agent_event(box, "vm.state", %{"vm_id" => id, "state" => "job_started", "at" => 3})
+      await_state(id, "busy")
+      agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
+      assert_receive {:runner_deleted, _}
+
+      # Past CREW_IDLE_MAX + 300 s since it finished: the restarted server
+      # gives up rather than holding the share another window.
+      Repo.update_all(from(v in Crew.VMs.VM, where: v.id == ^id),
+        set: [finished_at: DateTime.add(DateTime.utc_now(), -400)]
+      )
+
+      restart(id)
+      assert_receive {:runner_deleted, _}, 1_000
+      await_state(id, "destroyed")
     end
 
     @tag timers: %{delete_retry: 10}
