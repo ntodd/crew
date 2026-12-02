@@ -167,6 +167,23 @@ defmodule Crew.SchedulerTest do
       assert [%{vmm_overhead_mib: 304}] = for({:place, p} <- actions, do: p)
     end
 
+    test "a VM is the size the plan fitted, whatever an admin made it since", %{
+      box: box,
+      repo: repo
+    } do
+      online(box)
+      queued_job(repo, id: 29)
+      snap = Scheduler.snapshot()
+      m = Repo.get_by!(Crew.Sizes.Size, name: "m")
+      Repo.update!(Ecto.Changeset.change(m, memory_mib: 16_384))
+
+      Scheduler.pass(snap)
+      assert [vm] = VMs.list_live()
+      assert vm.memory_mib == 8192
+      assert [b] = snap.boxes
+      assert vm.vmm_overhead_mib == Crew.Scheduler.Plan.overhead_mib(b, 8192)
+    end
+
     test "with no box online, the job waits with a reason", %{repo: repo} do
       job = queued_job(repo, id: 22)
       Scheduler.pass()
