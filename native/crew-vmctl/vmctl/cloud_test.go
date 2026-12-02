@@ -55,6 +55,9 @@ func TestCloudJobConfig(t *testing.T) {
 		Net []struct {
 			Tap, Mac string
 			Limiter  *rateLimiter `json:"rate_limiter_config"`
+			TSO      bool         `json:"offload_tso"`
+			UFO      bool         `json:"offload_ufo"`
+			Csum     bool         `json:"offload_csum"`
 		}
 	}
 	if err = json.Unmarshal(job, &got); err != nil {
@@ -72,6 +75,9 @@ func TestCloudJobConfig(t *testing.T) {
 	if !got.Landlock || got.Disks[0].Limiter == nil || got.Disks[0].Limiter.Ops == nil ||
 		got.Net[0].Limiter == nil || got.Net[0].Limiter.Bandwidth == nil || got.Disks[0].Limiter.Ops.Size != 3000 || got.Net[0].Limiter.Bandwidth.Size != 125000000 {
 		t.Fatal("job must keep filesystem confinement and disk/network limits")
+	}
+	if !got.Net[0].TSO || !got.Net[0].UFO || !got.Net[0].Csum {
+		t.Fatal("expected checksum and segmentation offloads on the job's network interface")
 	}
 	argv := strings.Join(cloudUnit(vm, p, now), " ")
 	for _, want := range []string{"--reuid=200003", "--regid=200003", "--bounding-set=-all", "--groups=kvm", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID, "cloud-run " + vmID} {

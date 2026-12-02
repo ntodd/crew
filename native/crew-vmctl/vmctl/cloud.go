@@ -77,7 +77,10 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 		return nil, fmt.Errorf("Cloud Hypervisor does not support an entropy rate limit")
 	}
 	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "rate_limiter_config": c.Drives[0].RateLimiter}
-	nic := map[string]any{"tap": iface.HostDevName, "mac": iface.GuestMAC, "rate_limiter_config": iface.TxRateLimiter}
+	// Cloud Hypervisor leaves checksum and segmentation offloads off unless asked.
+	// Without them a job moves about a tenth of the traffic for nine times the CPU.
+	nic := map[string]any{"tap": iface.HostDevName, "mac": iface.GuestMAC, "rate_limiter_config": iface.TxRateLimiter,
+		"offload_tso": true, "offload_ufo": true, "offload_csum": true}
 	return json.Marshal(map[string]any{
 		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": c.BootSource.BootArgs},
 		"cpus":    map[string]int{"boot_vcpus": c.MachineConfig.VCPUCount, "max_vcpus": c.MachineConfig.VCPUCount},
