@@ -8,7 +8,7 @@ defmodule CrewAgent.ReporterTest do
 
   import CrewAgent.TestEvents
 
-  alias CrewAgent.{Config, ElfFixtures, Images, Reporter}
+  alias CrewAgent.{Config, ElfFixtures, FakeVmctl, Images, Reporter}
 
   setup do
     base = Config.get()
@@ -48,6 +48,17 @@ defmodule CrewAgent.ReporterTest do
     %{config: config}
   end
 
+  defp vmctl(config, info) do
+    start_supervised!(
+      {FakeVmctl,
+       {config.vmctl_socket,
+        fn
+          %{"verb" => "info"} -> %{"ok" => true, "info" => info}
+          _ -> %{"ok" => true}
+        end, self()}}
+    )
+  end
+
   defp quiet?(pid, type) do
     :sys.get_state(pid)
 
@@ -55,6 +66,34 @@ defmodule CrewAgent.ReporterTest do
       {:outbox_deliver, %CrewProtocol.Event{type: ^type}, _} -> false
     after
       100 -> true
+    end
+  end
+
+  # Whether Crew may reboot the host comes from crew-vmctl (§12.1), which
+  # may not answer yet when the agent joins at boot.
+  describe "box.reboot's can_restart" do
+    test "goes again once crew-vmctl answers, at the next look at the capabilities", ctx do
+      pid = start_supervised!(Reporter)
+      Reporter.report_now()
+      assert %{can_restart: false} = await("box.reboot", fn _ -> true end, 3_000).payload
+
+      vmctl(ctx.config, %{"can_reboot" => true})
+      send(pid, :capabilities)
+      assert %{can_restart: true} = await("box.reboot", fn _ -> true end, 3_000).payload
+
+      # Unchanged: nothing more to say.
+      send(pid, :capabilities)
+      assert quiet?(pid, "box.reboot")
+    end
+
+    test "isn't sent again while crew-vmctl's answer stays the same", ctx do
+      vmctl(ctx.config, %{"can_reboot" => false})
+      pid = start_supervised!(Reporter)
+      Reporter.report_now()
+      assert %{can_restart: false} = await("box.reboot", fn _ -> true end, 3_000).payload
+
+      send(pid, :capabilities)
+      assert quiet?(pid, "box.reboot")
     end
   end
 

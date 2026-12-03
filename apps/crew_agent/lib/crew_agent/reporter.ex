@@ -2,7 +2,8 @@ defmodule CrewAgent.Reporter do
   @moduledoc """
   What the agent tells the control plane without being asked (§10.4):
   `box.capabilities`, `box.inventory` and `box.reboot` on join (and
-  capabilities again when they change), and `box.metrics` every 5 s.
+  capabilities, or `box.reboot`'s `can_restart`, again when they
+  change), and `box.metrics` every 5 s.
   """
   use GenServer
 
@@ -88,8 +89,19 @@ defmodule CrewAgent.Reporter do
 
   def handle_info(:capabilities, state) do
     Process.send_after(self(), :capabilities, @capabilities_ms)
-    {:noreply, send_capabilities(state)}
+    {:noreply, state |> send_capabilities() |> recheck_restart()}
   end
+
+  # Whether Crew may reboot the host is crew-vmctl's to say (§12.1), and
+  # at boot it may not answer by the time the agent joins: it's asked
+  # again with the capabilities, and box.reboot goes again when the
+  # answer changes, so the restart button doesn't stay hidden until the
+  # next join.
+  defp recheck_restart(%{reboot: %{can_restart: was}} = state) do
+    if can_restart?(Config.get()) != was, do: send_reboot(state), else: state
+  end
+
+  defp recheck_restart(state), do: state
 
   defp send_capabilities(state) do
     case Driver.impl().capabilities() do
