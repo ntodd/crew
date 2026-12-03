@@ -59,7 +59,7 @@ If `crew-worker-enroll` reports that the agent has not enrolled, it shows the co
 
 ## Hardware acceptance
 
-On a disposable x86-64 KVM test host, run the driver conformance suite as a shared host, with a freshly built guest kernel and root filesystem. `--shared-host` sets the host up as a native worker’s for the run, so Crew’s firewall keeps the host’s own forwarding and mangle policies and refuses reboots. It needs a host with no `/etc/crew-box` and no Crew tables, links or units.
+On a disposable x86-64 KVM test host, run the driver conformance suite as a shared host, with a freshly built guest kernel and root filesystem. `--shared-host` sets the host up as a native worker’s for the run, so Crew’s firewall keeps the host’s own forwarding and mangle policies and refuses reboots. It needs a host with no `/etc/crew-box` and no Crew tables, links or units, and no `ip mangle` table of any owner (`nft list tables`): the harness refuses a host with one, which rules out a host running Tailscale, since it has one.
 
 ```sh
 sudo CREW_REAL_IMAGE_DIR=/path/to/x64-image native/crew-vmctl/kvm/run.sh --conformance --shared-host
