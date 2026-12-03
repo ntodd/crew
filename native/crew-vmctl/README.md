@@ -318,15 +318,15 @@ hold everything crew-net puts there.
 
 `apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs` (tag `:kvm`,
 excluded by default) boots the guest image through the agent's own start
-path, crew-vmctl's socket, a systemd unit and jailer:
+path, crew-vmctl's socket, a systemd unit and Cloud Hypervisor:
 
 - the host meets §11.3's requirements and the packet filter verifies;
 - a VM boots and crew-guest fetches its payload from `10.199.0.1:7777`;
   with the example JIT config crew-guest then refuses to start the runner
   and powers off, a clean exit (status 0);
 - a forced stop's `vm.exited` is `killed_stop`, status 137, within a
-  couple of seconds; jailer has given the chroot to the VM's uid, and
-  the directory around it is root's;
+  couple of seconds; the jail is root's, and the clone in it the VM's
+  uid's;
 - with its pair deleted the VM never reaches the guest API (`vm_pairs`
   fails closed), and with its server gone (the agent away) systemd's
   `RuntimeMaxSec` kills it at the deadline; adoption reports
@@ -353,7 +353,8 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/kvm-image native/crew-vmctl/kvm/run.sh   # --
   copied.
 - `/srv/crew` must be an XFS with reflink, and not a real box's: the
   script refuses an `agent/` or `root/` it didn't make.
-- It fetches and checks the pinned Firecracker, builds crew-vmctl,
+- It fetches and checks the pinned Cloud Hypervisor for the host's arch
+  (`packaging/release/fetch-cloud-hypervisor.sh`), builds crew-vmctl,
   installs both into `root/kvm-test` with `root/current` linking to it,
   sets up §12.4's XFS project quotas as a box's Ignition does (`vms/` and
   `jail/` in project 10, `agent/` and `images/` in 12; it remounts
@@ -367,20 +368,24 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/kvm-image native/crew-vmctl/kvm/run.sh   # --
   with the socket's group root, since the tests run as root), starts
   crew-net and the socket, runs the suite, checks the host for anything
   left (units, taps, `vm_pairs` elements, jails) and takes it all down.
-- `--cloud-hypervisor` runs the conformance suite on Cloud Hypervisor
-  instead, on x86_64 or aarch64, with the pinned build for the host's
-  arch (`packaging/release/fetch-cloud-hypervisor.sh`). It wants a
-  disposable host (no `/etc/crew-box`, no Crew tables or links) and
-  refuses `--keep`.
+- `--conformance` (or `--cloud-hypervisor`, the same) runs the
+  conformance suite instead, on x86_64 or aarch64.
+- The host is a Flatcar box by default: no marker, so the Crew-only
+  ruleset, and `reboot` allowed. `--shared-host` writes
+  `/etc/crew-box/native-worker` for the run, as on a native worker: the
+  host keeps its forwarding and `mangle` policies, and `reboot` is
+  refused. It wants a disposable host (no `/etc/crew-box`, no Crew
+  tables, links or units) and refuses `--keep`.
 - With `go` and `mix` on PATH it uses them. Otherwise (Flatcar) it runs
   the pinned `golang` and `hexpm/elixir` images through a dockerd of its
   own (a transient unit, no iptables rules, no bridge), stopped at the
   end; the agent's container has the host's network, cgroups, `/srv/crew`
   and `/run/crew`. Caches are in `/var/lib/crew-kvm`.
 
-On the M3's Flatcar VM (arm64, nested virtualization, Flatcar 4757.2.3,
-systemd 260, nft 1.1.6) all eight pass; crew-guest fetches its payload
-about 2 s after `vm.start`, which is answered in about 170 ms.
+On Firecracker, before every box ran Cloud Hypervisor, on the M3's
+Flatcar VM (arm64, nested virtualization, Flatcar 4757.2.3, systemd 260,
+nft 1.1.6) all eight passed; crew-guest fetched its payload
+about 2 s after `vm.start`, which was answered in about 170 ms.
 
 ## What a box needs (the Ignition)
 
