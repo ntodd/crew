@@ -19,11 +19,11 @@ defmodule CrewAgent.FirecrackerCleanupTest do
     root = "#{tmp}/cfcc#{System.unique_integer([:positive])}"
     data = Path.join(root, "data")
     File.mkdir_p!(Path.join(data, "vms"))
-    File.mkdir_p!(Path.join(root, "sys/fs/cgroup/system.slice"))
+    File.mkdir_p!(Path.join(root, "sys/fs/cgroup/crew.slice/crew-jobs.slice"))
 
     config = %{
       base
-      | driver: "firecracker",
+      | driver: "cloud-hypervisor",
         data_dir: data,
         vmctl_socket: Path.join(root, "vmctl.sock"),
         sys: Path.join(root, "sys")
@@ -166,7 +166,12 @@ defmodule CrewAgent.FirecrackerCleanupTest do
   end
 
   defp cgroup(ctx, vm_id),
-    do: Path.join([ctx.root, "sys/fs/cgroup/system.slice", "crew-vm-#{vm_id}.service"])
+    do:
+      Path.join([
+        ctx.root,
+        "sys/fs/cgroup/crew.slice/crew-jobs.slice",
+        "crew-vm-#{vm_id}.service"
+      ])
 
   defp start(ctx) do
     cmd =

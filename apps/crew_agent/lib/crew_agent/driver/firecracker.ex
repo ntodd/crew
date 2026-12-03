@@ -1,9 +1,9 @@
 defmodule CrewAgent.Driver.Firecracker do
   @moduledoc """
-  The Linux driver (§11.3): each job VM runs under Cloud Hypervisor on
-  native Debian/Ubuntu workers, or Firecracker and jailer on Flatcar, in a
-  transient systemd unit `crew-vm-<vm_id>`, so it outlives the agent
-  (§10.7). The agent runs as `_crewagent` and holds no root powers:
+  The Linux driver (§11.3): each job VM runs under Cloud Hypervisor, on
+  Flatcar boxes and native Debian/Ubuntu workers alike, in a transient
+  systemd unit `crew-vm-<vm_id>` in `crew-jobs.slice`, so it outlives
+  the agent (§10.7). The agent runs as `_crewagent` and holds no root powers:
   everything that needs root goes through crew-vmctl's socket
   (`native/crew-vmctl/README.md`, the contract this follows).
 
@@ -20,13 +20,14 @@ defmodule CrewAgent.Driver.Firecracker do
   alias CrewAgent.{Config, HostMetrics, Images, SafeFS}
   alias CrewAgent.Driver.Firecracker.{Monitor, Vmctl}
 
-  # §8.3: Firecracker's own memory, per VM, counted in allocation.
-  @overhead_mib 64
   # Cloud Hypervisor's fixed part, about 0.3 MiB a vCPU included, at up
   # to 32. Its page tables grow with the VM, and the control plane adds
   # them (CrewProtocol.GuestMemory.page_tables_mib/2). crew-vmctl's
   # CloudOverheadMiB (native/crew-vmctl/vmctl/vmjson.go) is the same number.
   @ch_overhead_mib 48
+  # What placement keeps for a Flatcar box's host by default (§8.3,
+  # Crew.Scheduler.Plan.allocatable_memory_mib/1): 2 GiB and 5%.
+  @host_reserve_mib 2048
   @max_vcpus 32
   @min_systemd 252
 
@@ -65,14 +66,8 @@ defmodule CrewAgent.Driver.Firecracker do
        memory_mib: max(memory, 1),
        vm_area_mib: area,
        max_vcpus_per_vm: min(vcpus, @max_vcpus),
-       max_memory_mib_per_vm:
-         if(config.driver == "cloud-hypervisor",
-           do: ch_max_boot_mib(memory),
-           # What's left after placement's default reserve (§8.3).
-           else: max(memory - 2048 - div(memory, 20), 1)
-         ),
-       vmm_overhead_mib:
-         if(config.driver == "cloud-hypervisor", do: @ch_overhead_mib, else: @overhead_mib),
+       max_memory_mib_per_vm: ch_max_boot_mib(for_jobs(config, memory)),
+       vmm_overhead_mib: @ch_overhead_mib,
        features: features(config, info),
        virtualized: virtualized,
        hypervisor_vendor: vendor,
@@ -80,11 +75,17 @@ defmodule CrewAgent.Driver.Firecracker do
      }}
   end
 
-  # A native worker's whole budget can go to one VM: the largest boot
-  # size b with b + 48 + div(b, 200) within it. b + div(b, 200) is
-  # div(201 * b, 200), so that's div(200 * (budget - 48) + 199, 201).
-  defp ch_max_boot_mib(budget),
-    do: max(div(200 * (budget - @ch_overhead_mib) + 199, 201), 1)
+  # The memory placement lets jobs have. A native worker's budget is that
+  # already: its box has no reserve. A Flatcar box has no budget, and
+  # placement keeps its default reserve for the host.
+  defp for_jobs(%{worker: %{memory_mib: budget}}, memory) when is_integer(budget), do: memory
+  defp for_jobs(_config, memory), do: memory - @host_reserve_mib - div(memory, 20)
+
+  # All of it can go to one VM: the largest boot size b with
+  # b + 48 + div(b, 200) within it. b + div(b, 200) is div(201 * b, 200),
+  # so that's div(200 * (for_jobs - 48) + 199, 201).
+  defp ch_max_boot_mib(for_jobs),
+    do: max(div(200 * (for_jobs - @ch_overhead_mib) + 199, 201), 1)
 
   defp info do
     case vmctl(%{"verb" => "info"}) do
@@ -362,15 +363,10 @@ defmodule CrewAgent.Driver.Firecracker do
   @impl true
   def alive?(vm_id), do: File.dir?(cgroup(vm_id))
 
+  # crew-vmctl starts every VM's unit in crew-jobs.slice, on every box.
   defp cgroup(vm_id) do
     config = Config.get()
-
-    slice =
-      if config.driver == "cloud-hypervisor",
-        do: "crew.slice/crew-jobs.slice",
-        else: "system.slice"
-
-    Path.join([config.sys, "fs/cgroup", slice, "crew-vm-#{vm_id}.service"])
+    Path.join([config.sys, "fs/cgroup/crew.slice/crew-jobs.slice", "crew-vm-#{vm_id}.service"])
   end
 
   @impl true
