@@ -9,6 +9,7 @@ defmodule CrewAgent.Reporter do
   require Logger
 
   alias CrewAgent.{Config, Driver, HostMetrics, Images, Outbox, VMs}
+  alias CrewAgent.Driver.Firecracker
   alias CrewProtocol.Event
 
   @metrics_ms 5_000
@@ -125,11 +126,17 @@ defmodule CrewAgent.Reporter do
       required: File.exists?("/run/reboot-required"),
       packages: reboot_packages(),
       boot_id: CrewAgent.Boot.id(),
-      # Firecracker boxes reboot through crew-vmctl (§12.1).
-      can_restart: config.driver == "firecracker",
+      # Through crew-vmctl, where it says Crew may reboot the host
+      # (§12.1): a Flatcar box, not a shared host.
+      can_restart: can_restart?(config),
       os_version: CrewAgent.Boot.os_version(),
       cache_vm: CrewAgent.CacheVM.reboot(config)
     }
+  end
+
+  defp can_restart?(config) do
+    config.driver in ["firecracker", "cloud-hypervisor"] and
+      Firecracker.reboot_allowed(config) == {:ok, true}
   end
 
   defp reboot_packages do

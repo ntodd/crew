@@ -787,33 +787,80 @@ defmodule CrewAgent.Driver.FirecrackerTest do
     end
   end
 
+  # Whether Crew may reboot the host is crew-vmctl's to say (info's
+  # can_reboot), not the driver's name: every Linux box is
+  # cloud-hypervisor, and a Flatcar box may be rebooted, a shared host not.
   describe "box.restart (§12.1)" do
-    test "goes through crew-vmctl reboot, which checks the boot id", ctx do
+    defp host(ctx, info, reboot \\ fn _ -> %{"ok" => true} end) do
+      vmctl(ctx, fn
+        %{"verb" => "info"} ->
+          %{
+            "ok" => true,
+            "info" =>
+              Map.merge(
+                %{"vmctl" => "x", "cloud-hypervisor" => "v54.1.0", "systemd" => 260},
+                info
+              )
+          }
+
+        %{"verb" => "reboot"} = req ->
+          reboot.(req)
+      end)
+    end
+
+    defp restart(boot \\ CrewProtocol.uuid(), force \\ false) do
+      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => boot, "force" => force})
+      CrewAgent.Handler.handle(cmd)
+    end
+
+    test "on a box crew-vmctl may reboot, goes through its reboot, which checks the boot id",
+         ctx do
       boot = CrewProtocol.uuid()
 
-      vmctl(ctx, fn
-        %{"verb" => "reboot", "boot_id" => ^boot, "force" => false} ->
+      host(ctx, %{"can_reboot" => true}, fn
+        %{"boot_id" => ^boot, "force" => false} ->
           %{"ok" => false, "error" => "busy", "detail" => "2 VMs are running"}
 
-        %{"verb" => "reboot", "boot_id" => ^boot, "force" => true} ->
+        %{"boot_id" => ^boot, "force" => true} ->
           %{"ok" => true}
 
-        %{"verb" => "reboot"} ->
+        _ ->
           %{"ok" => true, "already" => true}
       end)
 
       assert {:error, "busy", "2 VMs are running"} = Firecracker.reboot(boot, false)
       assert :ok = Firecracker.reboot(boot, true)
       assert {:ok, %{already: true}} = Firecracker.reboot(CrewProtocol.uuid(), false)
+      FakeVmctl.requests()
 
-      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => boot, "force" => true})
-      assert :ok = CrewAgent.Handler.handle(cmd)
+      assert :ok = restart(boot, true)
+      assert [%{"verb" => "info"}, %{"verb" => "reboot", "force" => true}] = FakeVmctl.requests()
+      assert {:error, "busy", _} = restart(boot, false)
+
+      payload = CrewAgent.Reporter.reboot_payload(Config.get())
+      assert payload.can_restart
+      assert {:ok, _} = CrewProtocol.Event.new("box.reboot", payload)
+    end
+
+    test "isn't offered on a shared host, nor where crew-vmctl doesn't say", ctx do
+      for info <- [%{"can_reboot" => false}, %{}] do
+        host(ctx, info)
+        assert {:error, "unsupported", _} = restart()
+        refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
+        refute Enum.any?(FakeVmctl.requests(), &(&1["verb"] == "reboot"))
+        stop_supervised!(FakeVmctl)
+      end
+    end
+
+    test "isn't offered while crew-vmctl can't be reached" do
+      assert {:error, "unreachable", _} = restart()
+      refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
     end
 
     test "isn't offered by the other drivers" do
-      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => CrewProtocol.uuid()})
       Config.put(%{Config.get() | driver: "null"})
-      assert {:error, "unsupported", _} = CrewAgent.Handler.handle(cmd)
+      assert {:error, "unsupported", _} = restart()
+      refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
     end
   end
 end

@@ -497,6 +497,19 @@ defmodule CrewAgent.Driver.Firecracker do
   defp reason(_), do: nil
 
   @doc """
+  Whether Crew may reboot this host, as crew-vmctl's `info` says
+  (`can_reboot`): a Flatcar box is Crew's own, and a shared host's
+  reboots are its operator's. `{:ok, boolean}`, or crew-vmctl's error.
+  """
+  def reboot_allowed(config \\ Config.get()) do
+    case Vmctl.request(config.vmctl_socket, %{"verb" => "info"}) do
+      {:ok, %{"info" => %{"can_reboot" => true}}} -> {:ok, true}
+      {:ok, _} -> {:ok, false}
+      {:error, code, detail} -> {:error, code, detail}
+    end
+  end
+
+  @doc """
   `box.restart` (§12.1): crew-vmctl checks the boot id, refuses while a
   VM unit is live unless `force`, and reboots 5 s later.
   """
