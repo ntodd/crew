@@ -88,7 +88,9 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": c.BootSource.BootArgs},
 		"cpus":    map[string]int{"boot_vcpus": c.MachineConfig.VCPUCount, "max_vcpus": c.MachineConfig.VCPUCount},
 		// Concurrent short-lived jobs can stall on host compaction when the VMM requests huge pages.
-		"memory":          map[string]any{"size": int64(c.MachineConfig.MemSizeMiB) << 20, "thp": false},
+		"memory": map[string]any{"size": int64(c.MachineConfig.MemSizeMiB) << 20, "thp": false},
+		// Cloud Hypervisor's own rules, on the threads that run the guest.
+		// startConfined confines the whole process.
 		"landlock_enable": true,
 		"landlock_rules":  []map[string]string{{"path": filepath.Join("/sys/class/net", iface.HostDevName, "tun_flags"), "access": "r"}},
 		"disks":           []any{disk},
@@ -137,7 +139,7 @@ func RunCloud(p Paths, id, notify string) error {
 	cmd.ExtraFiles = []*os.File{fd}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
+	if err := startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName)); err != nil {
 		fd.Close()
 		return err
 	}

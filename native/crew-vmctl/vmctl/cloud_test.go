@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -176,17 +178,42 @@ func TestCloudLauncher(t *testing.T) {
 	defer console.Close()
 	defer func(stdout *os.File) { os.Stdout = stdout }(os.Stdout)
 	os.Stdout = console
+	// The stand-in VMM is a shell script, which the job's rules would refuse.
+	var rules []pathRule
+	defer func(real func([]pathRule) error) { confine = real }(confine)
+	confine = func(r []pathRule) error { rules = r; return nil }
 	if err = RunCloud(p, vmID, sock.LocalAddr().String()); err != nil {
 		t.Fatal(err)
 	}
 	if out, _ := os.ReadFile(console.Name()); !bytes.Contains(out, []byte("guest console\n")) {
 		t.Fatalf("the VMM's stdout didn't reach ours: %q", out)
 	}
-	sock.SetReadDeadline(time.Now().Add(time.Second))
-	data := make([]byte, 64)
-	n, err := sock.Read(data)
-	if err != nil || !bytes.Equal(data[:n], []byte("READY=1")) {
-		t.Fatalf("notify: %q %v", data[:n], err)
+	want := []pathRule{
+		{p.bin("cloud-hypervisor"), fsRead | fsExecute},
+		{filepath.Join(dir, "kernel"), fsRead},
+		{filepath.Join(dir, "rootfs.ext4"), fsRead | fsWrite},
+		{"/dev/kvm", fsRead | fsWrite | fsIoctlDev},
+		{"/dev/net/tun", fsRead | fsWrite | fsIoctlDev},
+		{"/dev/urandom", fsRead},
+		{"/sys/class/net/crewt3/tun_flags", fsRead},
+	}
+	if !reflect.DeepEqual(rules, want) {
+		t.Fatalf("the VMM must start confined to its own files:\n got %v\nwant %v", rules, want)
+	}
+	ready := func() bool {
+		sock.SetReadDeadline(time.Now().Add(time.Second))
+		data := make([]byte, 64)
+		n, err := sock.Read(data)
+		return err == nil && bytes.Equal(data[:n], []byte("READY=1"))
+	}
+	if !ready() {
+		t.Fatal("the unit was never told the VM is ready")
+	}
+	// A VMM that can't be confined isn't started.
+	refused := errors.New("no Landlock")
+	confine = func([]pathRule) error { return refused }
+	if err = RunCloud(p, vmID, sock.LocalAddr().String()); !errors.Is(err, refused) || ready() {
+		t.Fatalf("started a VMM it couldn't confine: %v", err)
 	}
 }
 
