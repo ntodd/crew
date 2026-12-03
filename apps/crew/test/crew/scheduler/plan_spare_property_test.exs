@@ -15,7 +15,9 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
   @repos ["repo-a", "repo-b", "repo-c"]
   @projected ~w(requested starting booted)
 
-  defp gen_box do
+  defp gen_box, do: one_of([gen_any_box(), gen_native_box()])
+
+  defp gen_any_box do
     gen all(
           n <- integer(1..1000),
           vcpus <- integer(2..64),
@@ -24,7 +26,8 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
           arch <- member_of(["arm64", "x64"]),
           online <- frequency([{4, constant(true)}, {1, constant(false)}]),
           max_vms <- one_of([constant(nil), integer(1..20)]),
-          overhead <- member_of([64, 128]),
+          {driver, overhead} <-
+            member_of([{"firecracker", 64}, {"vz", 128}, {"cloud-hypervisor", 48}]),
           spare_pct <- one_of([constant(nil), integer(0..100), member_of([0, 50, 100])])
         ) do
       box("b#{n}",
@@ -34,11 +37,62 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
         guest_arch: arch,
         online: online,
         max_vms: max_vms,
+        driver: driver,
         vmm_overhead_mib: overhead,
         spare_pct: spare_pct
       )
     end
   end
+
+  # A native worker with a budget of k VMs of a size, page tables
+  # included, give or take a MiB, so they decide what fits.
+  defp gen_native_box do
+    gen all(
+          n <- integer(1..1000),
+          vcpus <- integer(2..64),
+          size <- member_of(@sizes),
+          k <- integer(1..4),
+          delta <- integer(-1..1),
+          area_gib <- integer(100..2000),
+          arch <- member_of(["arm64", "x64"]),
+          online <- frequency([{4, constant(true)}, {1, constant(false)}]),
+          max_vms <- one_of([constant(nil), integer(1..20)]),
+          spare_pct <- one_of([constant(nil), integer(0..100), member_of([0, 50, 100])])
+        ) do
+      native_box("b#{n}", k * native_cost(size) + delta,
+        vcpus: vcpus,
+        vm_area_mib: area_gib * 1024,
+        guest_arch: arch,
+        online: online,
+        max_vms: max_vms,
+        spare_pct: spare_pct
+      )
+    end
+  end
+
+  # As a native worker enrols (Boxes: no reserve, no overcommit) and
+  # reports its budget (CrewAgent.Driver.Firecracker: 48 MiB, and VMs up
+  # to the largest boot size b with b + 48 + b / 200 within it).
+  defp native_box(name, budget, attrs) do
+    box(
+      name,
+      [
+        driver: "cloud-hypervisor",
+        vmm_overhead_mib: 48,
+        memory_mib: budget,
+        max_memory_mib_per_vm: max(div(200 * (budget - 48) + 199, 201), 1),
+        reserve_vcpus: 0,
+        reserve_memory_mib: 0,
+        cpu_overcommit: 1.0
+      ] ++ attrs
+    )
+  end
+
+  # What a VM of the size holds of a native worker, independently of Plan.
+  defp native_cost(size),
+    do:
+      size.memory_mib + 48 + GuestMemory.reserve_mib(size.memory_mib) +
+        GuestMemory.page_tables_mib("cloud-hypervisor", size.memory_mib)
 
   defp gen_job_spec do
     tuple(
@@ -133,7 +187,9 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
 
     %{
       memory_mib: size.memory_mib,
-      vmm_overhead_mib: box.caps.vmm_overhead_mib + GuestMemory.reserve_mib(size.memory_mib),
+      vmm_overhead_mib:
+        box.caps.vmm_overhead_mib + GuestMemory.reserve_mib(size.memory_mib) +
+          GuestMemory.page_tables_mib(box.caps.driver, size.memory_mib),
       vcpus: size.vcpus,
       disk_gib: size.disk_gib,
       state: "requested",
@@ -260,6 +316,15 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
         assert GuestMemory.boot_mib(size.memory_mib) <= box.caps.max_memory_mib_per_vm
         assert is_nil(box.max_vms) or length(after_) <= box.max_vms
       end
+    end
+  end
+
+  property "a native worker whose budget is k VMs of a size holds k, and a MiB less k - 1" do
+    check all(size <- member_of(@sizes), k <- integer(1..4), short <- integer(0..1)) do
+      b = native_box("n", k * native_cost(size) - short, vcpus: 64, vm_area_mib: 10_000_000)
+      jobs = for i <- 1..(k + 1), do: job(i, size_id: size.id, label_key: key(size, false))
+      placed = placements(Plan.plan(snapshot(boxes: [b], sizes: @sizes, jobs: jobs)))
+      assert length(placed) == k - short
     end
   end
 end

@@ -82,13 +82,18 @@ defmodule CrewWeb.BoxLive.Show do
       "#{caps["vcpus"]} vCPUs",
       "#{caps["memory_mib"]} MiB",
       "#{caps["vm_area_mib"]} MiB vm area",
-      "at most #{caps["max_vcpus_per_vm"]} vCPUs and #{caps["max_memory_mib_per_vm"]} MiB a VM",
-      "#{caps["vmm_overhead_mib"]} MiB VMM overhead a VM"
+      "at most #{caps["max_vcpus_per_vm"]} vCPUs and #{caps["max_memory_mib_per_vm"]} MiB a VM boots with",
+      "#{caps["vmm_overhead_mib"]} MiB#{page_tables(caps)} VMM overhead a VM"
     ]
     |> Enum.join(", ")
   end
 
   defp proposed(_), do: "nothing yet"
+
+  # Cloud Hypervisor reports only its fixed part: placement adds the page
+  # tables, 0.5% of what the VM boots with (CrewProtocol.GuestMemory).
+  defp page_tables(%{"driver" => "cloud-hypervisor"}), do: " + 0.5% of boot size"
+  defp page_tables(_caps), do: ""
 
   defp load(socket, box) do
     assign(socket,
@@ -358,7 +363,7 @@ defmodule CrewWeb.BoxLive.Show do
     {"memory_mib", "Memory (MiB)"},
     {"vm_area_mib", "Clone area (MiB)"},
     {"max_vcpus_per_vm", "Most vCPUs per VM"},
-    {"max_memory_mib_per_vm", "Most memory per VM (MiB)"},
+    {"max_memory_mib_per_vm", "Most memory a VM boots with (MiB)"},
     {"vmm_overhead_mib", "VMM overhead per VM (MiB)"},
     {"driver", "Driver"},
     {"driver_version", "Driver version"},
@@ -366,6 +371,9 @@ defmodule CrewWeb.BoxLive.Show do
   ]
 
   defp fields, do: @fields
+
+  defp field(caps, "vmm_overhead_mib" = key), do: "#{caps[key]}#{page_tables(caps)}"
+  defp field(caps, key), do: caps[key]
 
   @impl true
   def render(assigns) do
@@ -543,7 +551,7 @@ defmodule CrewWeb.BoxLive.Show do
           <dl :if={@box.pinned_capabilities} class="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
             <%= for {key, label} <- fields() do %>
               <dt class="text-ink-2">{label}</dt>
-              <dd class="text-right tabular-nums text-ink">{@box.pinned_capabilities[key]}</dd>
+              <dd class="text-right tabular-nums text-ink">{field(@box.pinned_capabilities, key)}</dd>
             <% end %>
           </dl>
           <p :if={is_nil(@box.pinned_capabilities)} class="text-sm text-ink-3">

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,6 +51,7 @@ func TestCloudJobConfig(t *testing.T) {
 		}
 		Disks []struct {
 			Path    string
+			Direct  bool
 			Limiter *rateLimiter `json:"rate_limiter_config"`
 		}
 		Net []struct {
@@ -79,7 +81,21 @@ func TestCloudJobConfig(t *testing.T) {
 	if !got.Net[0].TSO || !got.Net[0].UFO || !got.Net[0].Csum {
 		t.Fatal("expected checksum and segmentation offloads on the job's network interface")
 	}
+	if !got.Disks[0].Direct {
+		t.Fatal("expected direct I/O, so the clone's page cache isn't charged to the job")
+	}
 	argv := strings.Join(cloudUnit(vm, p, now), " ")
+	// What placement counts, and 64 MiB to spare. The control plane adds the
+	// same numbers up: 48 from the agent and GuestMemory.page_tables_mib's
+	// 10, 41, 83 and 167.
+	for memory, want := range map[int]int{2048: 58, 8192: 89, 16384: 131, 32768: 215} {
+		if got := CloudOverheadMiB(memory); got != want {
+			t.Errorf("overhead of a %d MiB VM: %d, not %d", memory, got, want)
+		}
+	}
+	if want := "MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M"; !strings.Contains(argv, want) {
+		t.Errorf("missing %q in %s", want, argv)
+	}
 	for _, want := range []string{"--reuid=200003", "--regid=200003", "--bounding-set=-all", "--groups=kvm", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID, "cloud-run " + vmID} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %s", want, argv)

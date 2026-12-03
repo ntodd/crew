@@ -27,7 +27,8 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 		"TimeoutStartSec=30",
 		"TimeoutStopSec=5",
 		"KillMode=control-group",
-		"MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+256) + "M",
+		// 64 MiB over what placement counts. crew-jobs.slice holds the sum to the worker's budget.
+		"MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M",
 		"MemorySwapMax=0",
 		"CPUQuota=" + strconv.Itoa(vm.VCPUs*100) + "%",
 		"RuntimeMaxSec=" + strconv.FormatInt(max(1, int64(vm.Deadline.Sub(now)/time.Second)), 10),
@@ -76,7 +77,9 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 	if c.Entropy != nil && c.Entropy.RateLimiter != nil {
 		return nil, fmt.Errorf("Cloud Hypervisor does not support an entropy rate limit")
 	}
-	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "rate_limiter_config": c.Drives[0].RateLimiter}
+	// Direct I/O: the guest has its own page cache, and a second copy on the
+	// host would be charged to the job's unit and fill what it has to spare.
+	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "direct": true, "rate_limiter_config": c.Drives[0].RateLimiter}
 	// Cloud Hypervisor leaves checksum and segmentation offloads off unless asked.
 	// Without them a job moves about a tenth of the traffic for nine times the CPU.
 	nic := map[string]any{"tap": iface.HostDevName, "mac": iface.GuestMAC, "rate_limiter_config": iface.TxRateLimiter,

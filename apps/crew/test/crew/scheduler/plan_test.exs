@@ -65,6 +65,65 @@ defmodule Crew.Scheduler.PlanTest do
       assert fits.(16_909) == 1
     end
 
+    test "on Cloud Hypervisor, each VM also counts its page tables (CrewProtocol.GuestMemory)" do
+      ch = box("a", driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+      # The fixed 48, the guest reserve, and 0.5% of what the VM boots with.
+      assert Plan.overhead_mib(ch, 2048) == 48 + 85 + 10
+      assert Plan.overhead_mib(ch, 8192) == 48 + 199 + 41
+      assert Plan.overhead_mib(ch, 16_384) == 48 + 351 + 83
+      # Firecracker keeps its flat overhead.
+      assert Plan.overhead_mib(box("b", vmm_overhead_mib: 64), 2048) == 64 + 85
+
+      # 8192 + 288 = 8480 each.
+      fits = fn mib ->
+        b =
+          box("a",
+            driver: "cloud-hypervisor",
+            vmm_overhead_mib: 48,
+            vcpus: 64,
+            memory_mib: mib,
+            reserve_memory_mib: 0
+          )
+
+        length(placements(Plan.plan(snapshot(boxes: [b], jobs: for(n <- 1..3, do: job(n))))))
+      end
+
+      assert fits.(16_960) == 2
+      assert fits.(16_959) == 1
+    end
+
+    test "a native worker's budget holds exactly the largest VM its agent says it can boot" do
+      # An 8192 MiB budget as a native worker reports it (CrewAgent's
+      # Firecracker driver) and enrols (Boxes: no reserve, no overcommit).
+      b =
+        box("native",
+          driver: "cloud-hypervisor",
+          vmm_overhead_mib: 48,
+          vcpus: 8,
+          memory_mib: 8192,
+          # 8104 + 48 + 40 = 8192.
+          max_memory_mib_per_vm: 8104,
+          reserve_vcpus: 0,
+          reserve_memory_mib: 0,
+          cpu_overcommit: 1.0
+        )
+
+      # 7910 MiB boots with 8104: 7910 + 48 + 194 (guest reserve) + 40.
+      fits = size("fits", 4, 7910, 60)
+      too_big = size("too-big", 4, 7911, 60)
+      snap = snapshot(boxes: [b], sizes: [fits, too_big], jobs: [job(1, size_id: fits.id)])
+
+      assert [%{vmm_overhead_mib: overhead}] = placements(Plan.plan(snap))
+      assert overhead == 282
+      assert fits.memory_mib + overhead == 8192
+
+      # 7911 boots with 8105: more than one VM may have, whatever's free.
+      actions = Plan.plan(%{snap | jobs: [job(2, size_id: too_big.id)]})
+      assert placements(actions) == []
+      assert {:reasons, "job-2", "no box could ever hold this size", nil} in actions
+      refute Plan.could_hold?(%{b | allocatable_memory_mib_override: 100_000}, too_big)
+    end
+
     test "a box whose per-VM maximum is the size itself can't boot it" do
       b = box("a", max_memory_mib_per_vm: 8192)
       assert placements(Plan.plan(snapshot(boxes: [b], jobs: [job(1)]))) == []
