@@ -925,6 +925,25 @@ defmodule Crew.Boxes.FlatcarTest do
       assert contents(config, "/etc/crew-box/box.env") =~ ~s(CREW_BOX_NAME="m3max")
     end
 
+    # A new OS disk's first boot doesn't start the agent: it requires
+    # crew-net, whose unit crew-root-units installs from the data disk and
+    # then starts the agent with. So the status line waits for that, and
+    # for the release the Ignition brings, whose download comes first;
+    # otherwise it says "the agent didn't start" on the boot that moves a
+    # box to Cloud Hypervisor, and `crew-box reimage` stops at that line.
+    test "says how the boot went once root's units have started the agent" do
+      config = reprovision(release: @opts.release, url: @opts.url)
+
+      [after_] =
+        Regex.run(~r/^After=(.*)$/m, body(config, "crew-box-status.service"),
+          capture: :all_but_first
+        )
+
+      for u <-
+            ~w(crew-agent.service crew-agent-upgrade.service crew-root-units.service srv-crew.mount),
+          do: assert(u in String.split(after_), u)
+    end
+
     test "for bare metal, still on the given data disk" do
       config = reprovision(type: "linux-metal", data_disk: "/dev/nvme1n1")
       assert body(config, "crew-format-data.service") =~ "format-data.sh /dev/nvme1n1"

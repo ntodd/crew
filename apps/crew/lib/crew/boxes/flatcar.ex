@@ -1085,11 +1085,16 @@ defmodule Crew.Boxes.Flatcar do
   # first unit placed in it.
   defp jobs_slice, do: "[Unit]\nDescription=Crew job VMs\n[Slice]\nMemorySwapMax=0\n"
 
+  # After crew-root-units too: on a new OS disk's first boot the agent
+  # isn't in the boot's transaction (it requires crew-net, whose unit
+  # crew-root-units installs from the data disk and then starts the agent
+  # with), so After=crew-agent.service alone doesn't hold this back, and
+  # crew-agent-upgrade's download delays root's units past the sleep.
   defp status do
     """
     [Unit]
     Description=Say how the box's boot went, on the consoles
-    After=crew-agent.service srv-crew.mount
+    After=crew-agent.service crew-agent-upgrade.service crew-root-units.service srv-crew.mount
     ConditionPathExists=!/etc/crew-box/provision.env
 
     [Service]
