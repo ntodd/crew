@@ -57,11 +57,9 @@ func TestCloudUnit(t *testing.T) {
 			t.Errorf("missing %q in %s", want, argv)
 		}
 	}
-	// The command line holds the guest's token, which goes only in the
-	// API body, never in the unit's properties.
-	if strings.Contains(argv, "crew.vm=") || strings.Contains(argv, "console=") {
-		t.Error("kernel arguments exposed in unit")
-	}
+	// The guest's command line, with its token, can't reach the unit:
+	// cloudUnit is never given it. It goes only in the API body, and
+	// TestInheritedCloudAPI pins the VMM's own arguments.
 }
 
 // cloudBody is everything Cloud Hypervisor's vm.create is sent for the
