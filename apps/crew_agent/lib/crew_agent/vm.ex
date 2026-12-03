@@ -278,12 +278,16 @@ defmodule CrewAgent.VM do
   @doc """
   The kernel command line (§13.3). Firecracker's serial port is an 8250
   UART on arm64 too, so it's ttyS0 there, not §13.3's ttyAMA0 (a PL011,
-  which Firecracker doesn't have: the guest found no console).
+  which Firecracker doesn't have: the guest found no console). Cloud
+  Hypervisor's arm64 serial port is a PL011, so its guests do use
+  ttyAMA0. Its NIC is virtio over PCI on both arches, which the kernel
+  would name by slot, so net.ifnames=0 keeps it eth0, which ip= names.
   """
-  def boot_args(config, lease, vm_id, token) do
+  def boot_args(config, lease, vm_id, token, arch \\ guest_arch()) do
     console =
-      case {config.driver, guest_arch()} do
+      case {config.driver, arch} do
         {"cloud-hypervisor", "x64"} -> "console=ttyS0 panic=1 quiet loglevel=4 net.ifnames=0"
+        {"cloud-hypervisor", "arm64"} -> "console=ttyAMA0 panic=1 quiet loglevel=4 net.ifnames=0"
         {"vz", _} -> "console=hvc0 panic=1 quiet loglevel=4"
         {_, "arm64"} -> "console=ttyS0 panic=1 quiet loglevel=4"
         _ -> "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=4"
