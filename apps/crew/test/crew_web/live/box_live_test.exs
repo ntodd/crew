@@ -935,6 +935,8 @@ defmodule CrewWeb.BoxLiveTest do
       assert has_element?(view, migration, "Drain it first")
       assert has_element?(view, migration, "keeps its name, identity and data")
       assert has_element?(view, migration, "accept")
+      # Draining first leaves it drained after the change is accepted.
+      assert has_element?(view, migration, "undrain it")
       assert has_element?(view, "#reprovision-command", "crew-box reimage")
     end
 

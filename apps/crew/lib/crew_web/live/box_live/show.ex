@@ -944,7 +944,7 @@ defmodule CrewWeb.BoxLive.Show do
           <p>
             Drain it first: jobs running when it reboots are lost. It keeps its name, identity and data.
             When it reconnects it reports Cloud Hypervisor and gets no jobs until an admin
-            accepts the change at the top of this page.
+            accepts the change at the top of this page. Then undrain it.
           </p>
         </div>
         <form
