@@ -380,7 +380,11 @@ that history still shows.
   `can_reboot`.
 - **`box.restart`** goes through `crew-vmctl reboot` where `info` says
   `can_reboot` (a Flatcar box), and `box.reboot` reports `can_restart`
-  from it. A native worker's shared host refuses both.
+  from it. The agent asks `info` when it joins and again on its
+  one-minute capabilities tick, and sends `box.reboot` again when the
+  answer changes, so an `info` that failed at boot doesn't hide
+  **Reboot** until the next reconnect. A native worker's shared host
+  refuses both.
 - **Cloud Hypervisor v54.1** is pinned for both arches: x86_64 by
   Foreman's manifest at the commit `fetch-cloud-hypervisor.sh` names,
   aarch64 by `packaging/release/cloud-hypervisor-aarch64.sha256`, and the
