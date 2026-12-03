@@ -18,7 +18,7 @@ defmodule CrewAgent.Updater.RootStep do
   `crew-root-install.path` (PathExists on `request`) starts
   `crew-root-install.service`, which runs `/etc/crew-box/root-install.sh`
   as root: it takes the request, checks both tarballs' SHA-256s and
-  signatures, installs root's half (crew-vmctl, jailer, Firecracker, the
+  signatures, installs root's half (crew-vmctl, Cloud Hypervisor, the
   ruleset and the units), moves `root/current`, reloads the units, and
   answers in `root/update.result` (root's, readable by all):
 

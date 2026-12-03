@@ -29,7 +29,7 @@ defmodule CrewAgent.Updater do
   most 10 minutes), then for no VM to be `starting`, i.e. booted but
   without its payload (at most 90 s). After either bound it goes ahead.
 
-  **On Linux, root's half** (crew-vmctl, jailer, Firecracker, the ruleset
+  **On Linux, root's half** (crew-vmctl, Cloud Hypervisor, the ruleset
   and their units) is installed by root from the tarballs themselves
   (`CrewAgent.Updater.RootStep`), never from anything the agent wrote.
   Once root has it, the agent moves `current`, restarts crew-cache onto
@@ -65,10 +65,12 @@ defmodule CrewAgent.Updater do
 
   @units ~w(crew-net-site4.service crew-net-site4.timer crew-net.service crew-vmctl.socket crew-vmctl@.service)
 
-  # What each OS's release must hold (packaging/release/build-*.sh).
+  # What each OS's release must hold (packaging/release/build-*.sh). On
+  # Linux that's what root installs from it too (Flatcar's lib.sh,
+  # root_half).
   @required %{
     "linux" =>
-      ~w(bin/crew_agent bin/crew-vmctl bin/jailer bin/firecracker etc/nft.conf etc/connlimit.rules
+      ~w(bin/crew_agent bin/crew-vmctl bin/cloud-hypervisor etc/nft.conf etc/connlimit.rules
          cache/bin/crew_cache) ++ Enum.map(@units, &"etc/systemd/#{&1}"),
     "darwin" => ~w(bin/crew_agent bin/crew-launch bin/crew-vz share/sandbox.sb)
   }
