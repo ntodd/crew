@@ -263,6 +263,35 @@ func TestLeaseIDs(t *testing.T) {
 	}
 }
 
+// The lease start recorded in the jail names the VMM's tap; anything else
+// there stops cloud-run before it starts a VMM.
+func TestJailTap(t *testing.T) {
+	p := Paths{Data: t.TempDir()}
+	if _, err := jailTap(p, vmID); err == nil {
+		t.Error("took a tap without a lease file")
+	}
+	if err := os.MkdirAll(p.JailDir(vmID), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLease := func(body string) {
+		if err := os.WriteFile(leaseFile(p, vmID), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, good := range []struct{ body, tap string }{{"3\n", "crewt3"}, {"1", "crewt1"}, {"16383\n", "crewt16383"}} {
+		writeLease(good.body)
+		if tap, err := jailTap(p, vmID); err != nil || tap != good.tap {
+			t.Errorf("%q: %q, %v", good.body, tap, err)
+		}
+	}
+	for _, bad := range []string{"", "\n", "0\n", "-3\n", "16384\n", "3 4\n", "crewt3\n", "0x3\n", "3.0\n"} {
+		writeLease(bad)
+		if tap, err := jailTap(p, vmID); err == nil {
+			t.Errorf("%q: took tap %s", bad, tap)
+		}
+	}
+}
+
 func TestSharedHostForwarding(t *testing.T) {
 	// crew-worker-enroll (packaging/debian/enroll.py) writes it.
 	if SharedHostMarker != "/etc/crew-box/native-worker" {
