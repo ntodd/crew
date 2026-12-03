@@ -40,7 +40,7 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 		"CPUQuota=" + strconv.Itoa(vm.VCPUs*100) + "%",
 		"RuntimeMaxSec=" + strconv.FormatInt(max(1, int64(vm.Deadline.Sub(now)/time.Second)), 10),
 		"TasksMax=1024",
-		// As the Firecracker unit: a host short of memory takes a job before Foreman or the agent.
+		// A host short of memory takes a job before Foreman or the agent.
 		"OOMScoreAdjust=500",
 		"NoNewPrivileges=yes",
 		"CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP",
@@ -166,9 +166,9 @@ func RunCloud(p Paths, id, notify string) error {
 		events.Close()
 		return err
 	}
-	// A guest that reboots or panics ends its VM, as Firecracker's does.
-	// Cloud Hypervisor would boot it again on its used disk, with a token
-	// the agent has already taken back.
+	// A guest that reboots or panics ends its VM. Cloud Hypervisor would
+	// boot it again on its used disk, with a token the agent has already
+	// taken back.
 	var reset atomic.Bool
 	go func() {
 		defer events.Close()

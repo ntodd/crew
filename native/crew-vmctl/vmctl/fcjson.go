@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 )
 
-// The agent writes vms/<vm_id>/fc.json in Firecracker's own format, with
-// host paths and the size's rate limiters (§11.3). crew-vmctl decodes it
-// against the subset of the schema Crew uses (anything else is refused),
-// checks every value against vm.json and fixed bounds, and writes the
-// chroot's fc.json from what it checked: chroot paths, and its own
-// logger and metrics.
+// The agent writes vms/<vm_id>/fc.json, with host paths and the size's
+// rate limiters (§11.3), in the schema of Firecracker's configuration
+// file, which Crew's VMs ran under first. crew-vmctl decodes it against
+// the subset of the schema Crew uses (anything else is refused), checks
+// every value against vm.json and fixed bounds, and writes the jail's
+// fc.json from what it checked, which cloud-run turns into Cloud
+// Hypervisor's configuration (cloudConfig).
 
 type fcConfig struct {
 	BootSource        bootSource  `json:"boot-source"`
@@ -18,8 +19,6 @@ type fcConfig struct {
 	MachineConfig     machineConf `json:"machine-config"`
 	NetworkInterfaces []netIface  `json:"network-interfaces"`
 	Entropy           *entropy    `json:"entropy"`
-	Logger            *fcLogger   `json:"logger,omitempty"`
-	Metrics           *fcMetrics  `json:"metrics,omitempty"`
 }
 
 type bootSource struct {
@@ -64,31 +63,18 @@ type entropy struct {
 	RateLimiter *rateLimiter `json:"rate_limiter,omitempty"`
 }
 
-type fcLogger struct {
-	LogPath       string `json:"log_path"`
-	Level         string `json:"level"`
-	ShowLevel     bool   `json:"show_level"`
-	ShowLogOrigin bool   `json:"show_log_origin"`
-}
-
-type fcMetrics struct {
-	MetricsPath string `json:"metrics_path"`
-}
-
 // Bounds on rate limiters: a bucket holds at most 1 TiB (or 2^40 ops)
 // and refills in 1 ms to a minute.
 const (
-	maxBucket     = int64(1) << 40
-	maxRefillMs   = 60_000
-	maxBootArgs   = 2048 // the kernel's COMMAND_LINE_SIZE on arm64 and x86
-	chrootKernel  = "/kernel"
-	chrootRootfs  = "/rootfs.ext4"
-	chrootLog     = "/fc.log"
-	chrootMetrics = "/fc.metrics"
+	maxBucket    = int64(1) << 40
+	maxRefillMs  = 60_000
+	maxBootArgs  = 2048 // the kernel's COMMAND_LINE_SIZE on arm64 and x86
+	chrootKernel = "/kernel"
+	chrootRootfs = "/rootfs.ext4"
 )
 
 // ChrootConfig checks the agent's fc.json against vm and returns the
-// chroot's fc.json.
+// jail's fc.json, with the paths relative to the jail's root/.
 func ChrootConfig(body []byte, vm VM, p Paths) ([]byte, error) {
 	if len(body) > MaxFile {
 		return nil, fail(ErrInvalidConfig, "fc.json is over %d bytes", MaxFile)
@@ -108,8 +94,6 @@ func ChrootConfig(body []byte, vm VM, p Paths) ([]byte, error) {
 
 	c.BootSource.KernelImagePath = chrootKernel
 	c.Drives[0].PathOnHost = chrootRootfs
-	c.Logger = &fcLogger{LogPath: chrootLog, Level: "Warning", ShowLevel: true}
-	c.Metrics = &fcMetrics{MetricsPath: chrootMetrics}
 	out, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return nil, err
@@ -177,9 +161,6 @@ func check(c *fcConfig, vm VM, p Paths) error {
 	}
 	if err := checkLimiter(c.Entropy.RateLimiter); err != nil {
 		return bad("entropy: %v", err)
-	}
-	if c.Logger != nil || c.Metrics != nil {
-		return bad("the logger and metrics are crew-vmctl's to set")
 	}
 	return nil
 }

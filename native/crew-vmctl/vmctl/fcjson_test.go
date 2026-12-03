@@ -20,7 +20,7 @@ func vmJSON(deadline int64) []byte {
 	"lease_index":3,"created_at":1,"log_limit_bytes":100,"policy":{"fork_prs":"refuse"},"labels":["crew-m"]}`)
 }
 
-// fc.json as the agent's Firecracker driver writes it.
+// fc.json as the agent's driver writes it.
 func agentFC() map[string]any {
 	limiter := map[string]any{"bandwidth": map[string]any{"size": 125000000, "refill_time": 1000}}
 	return map[string]any{
@@ -97,7 +97,7 @@ func TestChrootConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Paths are the chroot's, the logger and metrics are crew-vmctl's own.
+	// Paths are relative to the jail's root/.
 	want := `{
   "boot-source": {
     "kernel_image_path": "/kernel",
@@ -141,16 +141,7 @@ func TestChrootConfig(t *testing.T) {
       }
     }
   ],
-  "entropy": {},
-  "logger": {
-    "log_path": "/fc.log",
-    "level": "Warning",
-    "show_level": true,
-    "show_log_origin": false
-  },
-  "metrics": {
-    "metrics_path": "/fc.metrics"
-  }
+  "entropy": {}
 }
 `
 	if string(out) != want {

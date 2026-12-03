@@ -92,5 +92,5 @@ func ParseVM(body []byte, vmID string, net VMNet, now time.Time) (VM, error) {
 		Deadline: deadline, Lease: lease}, nil
 }
 
-// Firecracker's rule, and §7.1's.
+// §7.1's rule: one vCPU, or an even number of them.
 func validVCPUs(n int) bool { return n == 1 || (n >= 2 && n <= MaxVCPUs && n%2 == 0) }
