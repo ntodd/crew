@@ -74,7 +74,7 @@ func TestCloudJobConfig(t *testing.T) {
 		t.Fatal("expected explicit memory.thp=false in the Cloud Hypervisor request")
 	}
 	if got.Payload.Cmdline != checked.BootSource.BootArgs || got.Payload.Kernel != filepath.Join(p.Chroot(vmID), "kernel") ||
-		got.Cpus.Boot != vm.VCPUs || got.Memory.Size != int64(BootMiB(vm.MemoryMiB))<<20 ||
+		got.Cpus.Boot != vm.VCPUs || got.Memory.Size != int64(cloudMemoryMiB(BootMiB(vm.MemoryMiB)))<<20 ||
 		len(got.Disks) != 1 || got.Disks[0].Path != filepath.Join(p.Chroot(vmID), "rootfs.ext4") ||
 		len(got.Net) != 1 || got.Net[0].Tap != vm.Lease.Tap || got.Net[0].Mac != vm.Lease.MAC {
 		t.Fatalf("wrong Cloud Hypervisor request: %s", job)
@@ -438,5 +438,28 @@ func TestGuestReset(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("stopped reading the VMM's events")
+	}
+}
+
+// A guest whose memory isn't a multiple of 2 MiB ran seven times slower
+// on arm64: first request after 14 s at 2133 MiB, 1.9 s at 2134.
+func TestCloudConfigAlignsGuestMemory(t *testing.T) {
+	for boot, want := range map[int]int{2133: 2134, 2134: 2134, 8391: 8392, 33422: 33422} {
+		c := fcConfig{
+			Drives:            []drive{{}},
+			NetworkInterfaces: []netIface{{HostDevName: "crewt1"}},
+			MachineConfig:     machineConf{VCPUCount: 2, MemSizeMiB: boot},
+		}
+		job, err := cloudConfig(c, "/jail")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Memory struct{ Size int64 } }
+		if err = json.Unmarshal(job, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Memory.Size != int64(want)<<20 {
+			t.Errorf("a %d MiB boot size asks Cloud Hypervisor for %d bytes, not %d MiB", boot, got.Memory.Size, want)
+		}
 	}
 }

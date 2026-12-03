@@ -93,7 +93,7 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": c.BootSource.BootArgs},
 		"cpus":    map[string]int{"boot_vcpus": c.MachineConfig.VCPUCount, "max_vcpus": c.MachineConfig.VCPUCount},
 		// Concurrent short-lived jobs can stall on host compaction when the VMM requests huge pages.
-		"memory": map[string]any{"size": int64(c.MachineConfig.MemSizeMiB) << 20, "thp": false},
+		"memory": map[string]any{"size": int64(cloudMemoryMiB(c.MachineConfig.MemSizeMiB)) << 20, "thp": false},
 		// Cloud Hypervisor's own rules, on the threads that run the guest.
 		// startConfined confines the whole process.
 		"landlock_enable": true,
@@ -107,6 +107,14 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 		"console": map[string]string{"mode": "Off"},
 	})
 }
+
+// cloudMemoryMiB is the memory Cloud Hypervisor gives a guest that boots
+// with bootMiB: the next multiple of 2 MiB. A guest with an odd number of
+// MiB ran seven times slower on arm64 under nested KVM (first request
+// after 14 s at 2133 MiB, 1.9 s at 2134), and BootMiB is odd for most
+// sizes. The extra MiB is inside what CloudOverheadMiB counts beyond the
+// measured overhead, and inside the unit's MemoryMax.
+func cloudMemoryMiB(bootMiB int) int { return bootMiB + bootMiB%2 }
 
 // RunCloud runs as the job's uid. Pass the guest token in a private API
 // request so it never appears in ps, the unit properties or journald.
