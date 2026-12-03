@@ -405,6 +405,27 @@ defmodule CrewWeb.BoxLiveTest do
       assert has_element?(view, "#join-command", "--release-key #{Base.encode64(key.public)}")
     end
 
+    # Every Linux box runs Cloud Hypervisor; the three types differ in how
+    # Crew gets onto the machine, and placement treats them differently.
+    test "the Linux types say how each is installed, and that all run Cloud Hypervisor", %{
+      conn: conn
+    } do
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      label = &"#add-box label:has(input[value=#{&1}])"
+      assert has_element?(view, label.("linux-native"), "crew-worker package")
+      assert has_element?(view, label.("linux-vm"), "Flatcar in a VM")
+      assert has_element?(view, label.("linux-metal"), "Flatcar on a dedicated machine")
+
+      for type <- ~w(linux-native linux-vm linux-metal),
+          do: refute(has_element?(view, label.(type), "Cloud Hypervisor"), type)
+
+      assert has_element?(
+               view,
+               "#linux-vmm",
+               "All three Linux types run job VMs with Cloud Hypervisor"
+             )
+    end
+
     test "mac-vz is the only Mac worker offered", %{conn: conn} do
       {:ok, view, _} = live(conn, ~p"/boxes/new")
       assert has_element?(view, "input[type=radio][value=mac-vz]")
