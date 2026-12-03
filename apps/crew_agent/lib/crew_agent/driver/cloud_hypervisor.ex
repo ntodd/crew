@@ -24,7 +24,8 @@ defmodule CrewAgent.Driver.CloudHypervisor do
   # Cloud Hypervisor's fixed part, about 0.3 MiB a vCPU included, at up
   # to 32. Its page tables grow with the VM, and the control plane adds
   # them (CrewProtocol.GuestMemory.page_tables_mib/2). crew-vmctl's
-  # CloudOverheadMiB (native/crew-vmctl/vmctl/vmjson.go) is the same number.
+  # CloudOverheadMiB (native/crew-vmctl/vmctl/vmjson.go) is both: this
+  # and 0.5% of the boot size, 48 + BootMiB/200.
   @ch_overhead_mib 48
   # What placement keeps for a Flatcar box's host by default (§8.3,
   # Crew.Scheduler.Plan.allocatable_memory_mib/1): 2 GiB and 5%.
