@@ -195,14 +195,20 @@ enter_stage() {
 
 # settings: the agent's settings (§21.2), as ./env.new, when they change.
 # systemd reads them as root; the agent never needs to. root reads the
-# old ones only from a plain file, never through a link. A first install
-# (or a join token) writes them whole. Otherwise they're the box's, and
-# only the driver is this script's to set: Cloud Hypervisor, on every
-# Linux box (a Firecracker box's say firecracker).
+# old ones only from a plain file, never through a link: what it reads
+# is a hard link of its own to whatever agent/env named when it looked
+# (ln -P links a link, not what it points at), so the agent can't swap
+# the name between the look and the read. A first install (or a join
+# token) writes them whole. Otherwise they're the box's, and only the
+# driver is this script's to set: Cloud Hypervisor, on every Linux box
+# (a Firecracker box's say firecracker).
 settings() {
   tidy=""
+  if ! ln -P ../env env.old 2>/dev/null && { [ -e ../env ] || [ -L ../env ]; }; then
+    fail "couldn't read the agent's settings in $agent/env"
+  fi
   umask 077
-  if [ -n "$CREW_JOIN_TOKEN" ] || [ -L "$agent/env" ] || [ ! -f "$agent/env" ] || [ ! -s "$agent/env" ]; then
+  if [ -n "$CREW_JOIN_TOKEN" ] || [ -L env.old ] || [ ! -f env.old ] || [ ! -s env.old ]; then
     if [ -n "$settings_only" ]; then return 0; fi
     {
       echo "CREW_URL=$CREW_AGENT_SOCKET_URL"
@@ -215,10 +221,10 @@ settings() {
       if [ -n "$CREW_JOIN_TOKEN" ]; then echo "CREW_JOIN_TOKEN=$CREW_JOIN_TOKEN"; fi
     } > env.new
   else
-    awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
+    head -c 65536 env.old | awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
       { print }
-      END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' "$agent/env" > env.new
-    if cmp -s env.new "$agent/env"; then rm -f env.new; else tidy=1; fi
+      END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' > env.new
+    if cmp -s env.new env.old; then rm -f env.new; else tidy=1; fi
   fi
   umask 022
   if [ -f env.new ]; then
@@ -227,10 +233,12 @@ settings() {
   fi
 }
 
-# put_settings: renames ./env.new over agent/env, where systemd reads it.
+# put_settings: renames ./env.new onto agent/env, where systemd reads it:
+# onto the name, replacing whatever the agent left there, never through
+# a link to a directory into it (lib.sh's replace).
 put_settings() {
   [ -f env.new ] || return 0
-  mv -f env.new ../env || return 1
+  replace env.new ../env || return 1
   if [ -n "$tidy" ]; then say "set CREW_DRIVER=cloud-hypervisor in the agent's settings"; fi
 }
 
@@ -283,7 +291,7 @@ record_version_floor "$root_dir" "$CREW_VERSION" "$etc" || fail "release is belo
 rm -rf "${root_dir:?}/${CREW_VERSION:?}"
 mv "$priv" "$root_dir/$CREW_VERSION"
 rm -rf "../$CREW_VERSION"
-mv release "../$CREW_VERSION"
+replace release "../$CREW_VERSION"
 # Both halves on the disk, names and contents, before a link points at
 # them.
 sync

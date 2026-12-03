@@ -393,6 +393,55 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read!(secret) == "CREW_SECRET=root-only\n"
     end
 
+    # Another account's directory, like crewcache's /srv/crew/cache: root
+    # must replace the link, not write a file of its own in there.
+    test "replaces settings the agent swapped for a link to a directory", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      cache = Path.join(ctx.root, "cache")
+      File.mkdir_p!(cache)
+      File.write!(Path.join(cache, "env"), "CREW_CACHE_SECRET=crewcache-only\n")
+      File.rm!(Path.join(agent, "env"))
+      File.ln_s!(cache, Path.join(agent, "env"))
+
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data)
+      env = Path.join(agent, "env")
+      assert {:error, :einval} = File.read_link(env)
+      assert File.regular?(env)
+      assert File.read!(env) =~ "CREW_DRIVER=cloud-hypervisor\n"
+      refute File.read!(env) =~ "crewcache-only"
+      assert File.ls!(cache) == ["env"]
+      assert File.read!(Path.join(cache, "env")) == "CREW_CACHE_SECRET=crewcache-only\n"
+    end
+
+    # The agent swaps the plain file it had for a link between root's
+    # look at it and root's read (awk, stubbed, does the swap first): root
+    # reads only what it looked at.
+    test "reads the settings it looked at, not a link swapped in after", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      env = Path.join(agent, "env")
+      secret = Path.join(ctx.root, "root-only.env")
+      File.write!(secret, "CREW_SECRET=root-only\n")
+      swap = Path.join(ctx.root, "swap")
+      File.mkdir_p!(swap)
+
+      File.write!(Path.join(swap, "awk"), """
+      #!/bin/sh
+      case "$*" in
+        *CREW_DRIVER*) rm -f "#{env}"; ln -s "#{secret}" "#{env}" ;;
+      esac
+      exec #{System.find_executable("awk")} "$@"
+      """)
+
+      File.chmod!(Path.join(swap, "awk"), 0o755)
+      path = Enum.join([swap, ctx.bin, System.get_env("PATH")], ":")
+
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data, [{"PATH", path}])
+      assert {:error, :einval} = File.read_link(env)
+      refute File.read!(env) =~ "root-only"
+      assert File.read!(env) == String.replace(@old_settings, "=firecracker", "=cloud-hypervisor")
+      assert File.read!(secret) == "CREW_SECRET=root-only\n"
+    end
+
     for {label, version} <- [{"the same release", "0.3.0"}, {"a newer one", "0.4.0"}] do
       test "leaves a box on #{label} as it is", ctx do
         files =
