@@ -79,6 +79,10 @@ fi
 
 release_version "$CREW_VERSION" || fail "the release version in release.env isn't one"
 case "$CREW_TARGET" in linux-amd64 | linux-arm64) ;; *) fail "the target '$CREW_TARGET' isn't one" ;; esac
+# An Ignition for the other arch would verify, install and switch to
+# binaries that can't run here.
+mine=$(box_target)
+[ "$CREW_TARGET" = "$mine" ] || fail "the release is for $CREW_TARGET, and this box is $mine"
 [ -d "$agent" ] || fail "$agent isn't there (crew-quota.service makes it)"
 
 root=""

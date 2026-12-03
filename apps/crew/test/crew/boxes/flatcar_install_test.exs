@@ -19,7 +19,20 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     files = write_release(release_dir, key, "0.3.0", "linux-arm64")
     data = Path.join(root, "srv-crew")
     File.mkdir_p!(Path.join(data, "agent"))
-    %{key: key, root: root, files: files, data: data}
+
+    # The machine's arch is STUB_UNAME_M's (aarch64, for the arm64 release
+    # here), whatever runs the test.
+    bin = Path.join(root, "bin")
+    File.mkdir_p!(bin)
+    uname = System.find_executable("uname")
+
+    File.write!(Path.join(bin, "uname"), """
+    #!/bin/sh
+    if [ "$*" = -m ]; then echo "${STUB_UNAME_M:-aarch64}"; else exec #{uname} "$@"; fi
+    """)
+
+    File.chmod!(Path.join(bin, "uname"), 0o755)
+    %{key: key, root: root, files: files, data: data, bin: bin}
   end
 
   defp release(files, overrides \\ %{}) do
@@ -74,9 +87,16 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     etc
   end
 
-  defp install(etc, data) do
+  defp install(etc, data, env \\ []) do
+    bin = Path.join(Path.dirname(data), "bin")
+
     System.cmd("sh", [Path.join(etc, "agent-install.sh")],
-      env: [{"CREW_BOX_ETC", etc}, {"CREW_BOX_DATA", data}],
+      env:
+        [
+          {"CREW_BOX_ETC", etc},
+          {"CREW_BOX_DATA", data},
+          {"PATH", bin <> ":" <> System.get_env("PATH")}
+        ] ++ env,
       stderr_to_stdout: true
     )
   end
@@ -193,7 +213,12 @@ defmodule Crew.Boxes.FlatcarInstallTest do
 
     {out, status} =
       System.cmd("sh", ["-c", ~S(umask 077; exec sh "$1/agent-install.sh"), "sh", etc],
-        env: [{"CREW_BOX_ETC", etc}, {"CREW_BOX_DATA", ctx.data}],
+        env: [
+          {"CREW_BOX_ETC", etc},
+          {"CREW_BOX_DATA", ctx.data},
+          {"PATH", ctx.bin <> ":" <> System.get_env("PATH")},
+          {"STUB_UNAME_M", "x86_64"}
+        ],
         stderr_to_stdout: true
       )
 
@@ -245,6 +270,17 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     etc = render_etc(ctx.root, ctx.key, release(put_in(ctx.files, ["agent", :signature], sig)))
     assert {out, 1} = install(etc, ctx.data)
     assert out =~ "the agent's signature doesn't verify"
+  end
+
+  # An arm64 Ignition on an x86-64 machine would verify and install
+  # binaries that can't run there, so nothing is fetched or changed.
+  test "refuses a release for another machine's arch", ctx do
+    etc = render_etc(ctx.root, ctx.key, release(ctx.files))
+    assert {out, 1} = install(etc, ctx.data, [{"STUB_UNAME_M", "x86_64"}])
+    assert out =~ "crew-box: the release is for linux-arm64, and this box is linux-amd64"
+    refute out =~ "downloading"
+    assert File.ls!(Path.join(ctx.data, "agent")) == []
+    refute File.exists?(Path.join(ctx.data, "root"))
   end
 
   # A reprovision's Ignition brings a release (release.env), and the box
@@ -397,6 +433,20 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
       assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
       assert File.read!(Path.join(agent, "env")) == @old_settings
+      refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
+    end
+
+    test "a release for another arch leaves the box as it is", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      floor = File.read!(Path.join(ctx.data, "root/version-floor"))
+
+      assert {out, 1} = install(reprovision_etc(ctx), ctx.data, [{"STUB_UNAME_M", "x86_64"}])
+      assert out =~ "crew-box: the release is for linux-arm64, and this box is linux-amd64"
+      refute out =~ "downloading"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+      assert File.read!(Path.join(ctx.data, "root/version-floor")) == floor
       refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
     end
   end

@@ -35,6 +35,16 @@ release_version() {
   one_line "$1" '[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-[0-9A-Za-z.]{1,32})?'
 }
 
+# box_target: the release target this machine runs (linux-amd64 or
+# linux-arm64), or "unknown".
+box_target() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo linux-amd64 ;;
+    aarch64 | arm64) echo linux-arm64 ;;
+    *) echo unknown ;;
+  esac
+}
+
 # Order release versions by their numeric core and SemVer prerelease identifiers.
 version_before() {
   LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN {

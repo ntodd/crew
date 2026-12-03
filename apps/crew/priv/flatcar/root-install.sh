@@ -101,11 +101,7 @@ cache_sha=$(field CACHE_SHA256)
 cache_sig=$(field CACHE_SIG)
 
 release_version "$version" || refuse "the request's version isn't a release version"
-case "$(uname -m)" in
-  x86_64 | amd64) mine=linux-amd64 ;;
-  aarch64 | arm64) mine=linux-arm64 ;;
-  *) mine=unknown ;;
-esac
+mine=$(box_target)
 [ "$target" = "$mine" ] || refuse "the request's target isn't this box's ($mine)"
 for sha in "$agent_sha" "$cache_sha"; do
   one_line "$sha" '[0-9a-f]{64}' || refuse "the request has a SHA-256 that isn't one"
