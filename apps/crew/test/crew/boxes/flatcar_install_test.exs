@@ -449,7 +449,105 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read!(Path.join(ctx.data, "root/version-floor")) == floor
       refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
     end
+
+    # At boot the network may still be coming up: a move waits up to 5
+    # minutes for it, and for answers worth asking again, and gives up at
+    # once on one that can't change, like a 404.
+    test "waits for the network to come up, and for a server that's busy", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      net = net_stubs(ctx, ["6", "7", "22:503"])
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data, net.env)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      # Three failures and the agent, then the cache.
+      assert length(curl_calls(net)) == 5
+      assert File.read!(net.sleeps) == "5\n5\n5\n"
+    end
+
+    test "gives up on a 404 at once", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      net = net_stubs(ctx, ["22:404"])
+
+      assert {out, 1} = install(reprovision_etc(ctx), ctx.data, net.env)
+      assert out =~ "crew-box: couldn't download the agent"
+      # Not curl's own --retry-all-errors either, which retries a 404.
+      assert [call] = curl_calls(net)
+      refute call =~ "--retry-all-errors"
+      assert File.read!(net.sleeps) == ""
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+    end
+
+    test "gives up on a network that doesn't come up within 5 minutes", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      net = net_stubs(ctx, List.duplicate("6", 1000))
+
+      assert {out, 1} = install(reprovision_etc(ctx), ctx.data, net.env)
+      assert out =~ "crew-box: couldn't download the agent"
+      assert String.to_integer(String.trim(File.read!(net.clock))) in 300..305
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+    end
+
+    test "bounds each transfer", ctx do
+      firecracker_box(ctx, "0.2.0")
+      net = net_stubs(ctx, [])
+
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data, net.env)
+
+      for call <- curl_calls(net) do
+        assert call =~ "--connect-timeout 20 "
+        assert call =~ "--max-time 600 "
+        assert call =~ "--speed-limit 1024 --speed-time 60 "
+      end
+    end
   end
+
+  # curl, sleep and date for the downloads: each curl call takes the next
+  # of `plan`'s outcomes ("<exit>" or "<exit>:<HTTP code>"), and then runs
+  # the real curl; sleep moves date's clock on instead of sleeping.
+  defp net_stubs(ctx, plan) do
+    dir = Path.join(ctx.root, "net-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    files = for f <- ~w(plan curl.log sleeps clock), into: %{}, do: {f, Path.join(dir, f)}
+    File.write!(files["plan"], Enum.map_join(plan, &(&1 <> "\n")))
+    File.write!(files["clock"], "0\n")
+    for f <- ~w(curl.log sleeps), do: File.write!(files[f], "")
+
+    stubs = [
+      {"curl",
+       """
+       echo "$*" >> "#{files["curl.log"]}"
+       next=$(head -n 1 "#{files["plan"]}")
+       tail -n +2 "#{files["plan"]}" > "#{files["plan"]}.rest"
+       mv "#{files["plan"]}.rest" "#{files["plan"]}"
+       case "$next" in
+         "") exec #{System.find_executable("curl")} "$@" ;;
+         *:*) printf '%s' "${next#*:}"; exit "${next%%:*}" ;;
+         *) printf 000; exit "$next" ;;
+       esac
+       """},
+      {"sleep",
+       """
+       echo "$1" >> "#{files["sleeps"]}"
+       echo $(($(cat "#{files["clock"]}") + $1)) > "#{files["clock"]}"
+       """},
+      {"date", ~s(cat "#{files["clock"]}"\n)}
+    ]
+
+    for {name, body} <- stubs do
+      File.write!(Path.join(dir, name), "#!/bin/sh\n" <> body)
+      File.chmod!(Path.join(dir, name), 0o755)
+    end
+
+    %{
+      env: [{"PATH", Enum.join([dir, ctx.bin, System.get_env("PATH")], ":")}],
+      curl_log: files["curl.log"],
+      sleeps: files["sleeps"],
+      clock: files["clock"]
+    }
+  end
+
+  defp curl_calls(net), do: net.curl_log |> File.read!() |> String.split("\n", trim: true)
 
   # crew-format-data's script, with blkid, blockdev, wipefs, mkfs.xfs and
   # udevadm stubbed. blkid finds a crew-data disk with STUB_LABELLED and

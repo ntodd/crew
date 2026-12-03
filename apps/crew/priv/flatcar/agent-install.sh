@@ -89,13 +89,40 @@ root=""
 if [ "$(id -u)" -eq 0 ]; then root=1; fi
 
 # At boot the network may still be coming up, and in development the
-# URLs are the control plane's, over the tailnet: an upgrade waits for
-# them a while (and a box whose upgrade fails starts on what it has).
-retry="--retry 5 --retry-delay 2"
+# URLs are the control plane's, over the tailnet: a move waits for them
+# for up to 5 minutes (and a box whose move fails starts on what it
+# has). A first install, which crew-provision starts once the control
+# plane answers, tries for 10 seconds.
+wait_s=10
+pause=2
 if [ -n "$from" ]; then
   say "moving the agent from $from to $CREW_VERSION"
-  retry="--connect-timeout 20 --retry 20 --retry-delay 5 --retry-max-time 300 --retry-all-errors"
+  wait_s=300
+  pause=5
 fi
+
+# get <url> <file>: what's tried again is what a network coming up looks
+# like (a name that doesn't resolve yet, a host it can't reach, a timeout
+# or a broken transfer) and the answers worth asking for again (408, 429
+# and 5xx); anything else, a 404 among them, fails at once. A transfer
+# gives up after 10 minutes, or after a minute under 1 KiB/s, so a
+# stalled one can't hold the boot.
+get() {
+  _until=$(($(date +%s) + wait_s))
+  while :; do
+    _status=0
+    _code=$(curl -fsSL --connect-timeout 20 --max-time 600 --speed-limit 1024 --speed-time 60 \
+      -w '%{http_code}' -o "$2" "$1" </dev/null) || _status=$?
+    [ "$_status" -ne 0 ] || return 0
+    case "$_status:$_code" in
+      22:408 | 22:429 | 22:5??) ;;
+      5:* | 6:* | 7:* | 16:* | 18:* | 28:* | 35:* | 52:* | 55:* | 56:* | 92:*) ;;
+      *) return 1 ;;
+    esac
+    [ "$(date +%s)" -lt "$_until" ] || return 1
+    sleep "$pause"
+  done
+}
 
 mkdir -p "$root_dir"
 if [ -n "$root" ]; then chown root:root "$root_dir"; fi
@@ -111,9 +138,7 @@ trap 'rm -rf "$tmp"' EXIT
 # fetch <name> <url> <sha256> <signature>
 fetch() {
   say "downloading the $1 $CREW_VERSION ($CREW_TARGET)"
-  # shellcheck disable=SC2086 # $retry is curl's options
-  curl -fsSL $retry -o "$tmp/$1.tar.gz" "$2" </dev/null ||
-    fail "couldn't download the $1 from $2"
+  get "$2" "$tmp/$1.tar.gz" || fail "couldn't download the $1 from $2"
   check_release "$1" "$tmp/$1.tar.gz" "$CREW_VERSION" "$CREW_TARGET" "$3" "$4" \
     "$etc/release-key.pem" "$tmp" || fail "$why ($CREW_RELEASE_KEY_FINGERPRINT)"
 }
