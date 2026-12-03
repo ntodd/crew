@@ -57,8 +57,15 @@ defmodule CrewAgent.Config do
     __MODULE__
     |> struct(Keyword.take(env, Map.keys(%__MODULE__{}) -- [:__struct__]))
     |> Map.update!(:box_name, &(&1 || hostname()))
+    |> Map.update!(:driver, &linux_vmm/1)
     |> Map.update!(:release_public_key, &decode_key/1)
   end
+
+  # Every Linux box runs Cloud Hypervisor. A Flatcar box enrolled before
+  # that may still say CREW_DRIVER=firecracker in agent/env; crew-vmctl
+  # only starts Cloud Hypervisor there now, and that's what it reports.
+  defp linux_vmm("firecracker"), do: "cloud-hypervisor"
+  defp linux_vmm(driver), do: driver
 
   @doc "The loaded config. Loaded on first use and cached."
   @spec get() :: t()
