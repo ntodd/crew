@@ -9,8 +9,7 @@
 #
 # Every box runs Cloud Hypervisor, and crew-vmctl starts nothing else, so
 # this does too, on x86_64 or aarch64: the pinned build for this arch
-# (packaging/release/fetch-cloud-hypervisor.sh). Firecracker isn't
-# fetched: a box's root/ no longer has it (lib.sh's root_half).
+# (packaging/release/fetch-cloud-hypervisor.sh).
 #
 # --conformance runs the driver conformance suite (spec §11.6,
 # apps/crew_agent/test/conformance/) instead of the :kvm suite, with
