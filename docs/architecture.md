@@ -825,7 +825,9 @@ that history still shows.
   `etc/systemd/` (`native/crew-vmctl/etc/systemd`); the cache's,
   `bin/crew_cache`. The install refuses a release without any of them.
   Releases up to 0.3.2 carried `bin/jailer` and `bin/firecracker`
-  instead, and only linux-amd64's had `bin/cloud-hypervisor`.
+  instead, and no `bin/cloud-hypervisor`; builds from before every Linux
+  box ran Cloud Hypervisor put it in linux-amd64's alone, for native
+  workers.
 - **On the data disk:** `/srv/crew/agent/<version>/` is the agent
   tarball and `<version>/cache/` the cache's, both root's and read-only;
   `agent/current` points at the version, `agent/env` is root's 0600.
