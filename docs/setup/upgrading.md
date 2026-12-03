@@ -180,10 +180,18 @@ capabilities.
 1. Update the control plane first, to a release after 0.3.2, as above.
    Its image carries the release the boxes move to. **Deployment** then
    lists every box still on Firecracker under **Boxes to reprovision**.
-2. Open the box in **Boxes** and choose **Drain**. Idle runners are
+2. **Before you reprovision an x86-64 box,** make this release's x64
+   guest image the x64 default on the **Images** page (the newest is,
+   unless an older one is pinned: pin this one instead), and wait until
+   the page shows it ready on the box. Guest images up to 0.3.2 were
+   built without the PVH entry Cloud Hypervisor needs to boot an x86-64
+   kernel. Once the box has moved, its agent reports such an image as
+   failed, saying why, and the box can't run a job until it has an
+   image it can boot. arm64 boxes boot the older images as they are.
+3. Open the box in **Boxes** and choose **Drain**. Idle runners are
    stopped and busy jobs run to completion. Wait until its VM list is
    empty: jobs still running when the box reboots are lost.
-3. In the box page's **Reprovision** panel, choose the box's
+4. In the box page's **Reprovision** panel, choose the box's
    architecture. The panel names the release the Ignition brings (it
    should be the one you updated to); if it says this control plane has
    no release for the target, the Ignition can't move the box. On a
@@ -194,7 +202,7 @@ capabilities.
    key, except the launcher's own on its VMs. Choose **Download
    Ignition**. The file is `crew-NAME-ARCH-reprovision.ign` and holds no
    join token or Tailscale key.
-4. Apply it in one of three ways. The box page shows each command with
+5. Apply it in one of three ways. The box page shows each command with
    the file name filled in.
    - **A `linux-vm` box the launcher made:** copy the file to the host
      and run `sudo crew-box reimage crew-NAME-ARCH-reprovision.ign`
@@ -231,14 +239,21 @@ capabilities.
    its GitHub release, checks it against the release key, installs it
    and sets the agent's driver to Cloud Hypervisor, before the agent
    starts.
-5. When the box reconnects it reports Cloud Hypervisor, and its page
+6. When the box reconnects it reports Cloud Hypervisor, and its page
    says the capabilities differ from the ones accepted and that it moved
    from Firecracker. It gets no jobs until an admin accepts them. Check
-   what it reports first: its VMs' overhead drops from 64 MiB to 48, and
-   its largest VM a little, since Cloud Hypervisor's page tables are
-   counted per VM (from 60,212 to 59,865 MiB on a box reporting
-   65,536; [spec §8.3](../crew_spec.md#83-placement)). Choose **Accept**, then **Undrain**.
-6. Check the box and its first job. Its capabilities name
+   what it reports first. Its VMs' overhead, the field it reports, drops
+   from 64 MiB to 48, but placement now adds Cloud Hypervisor's page
+   tables, 0.5% of each VM's boot size, so it charges more per VM from a
+   size of 3,292 MiB up: an 8 GiB VM takes 8,480 MiB of the box where it
+   took 8,455. Its largest VM shrinks a little for the same reason (from
+   60,212 to 59,865 MiB on a box reporting 65,536;
+   [spec §8.3](../crew_spec.md#83-placement)). Choose **Accept**, then
+   **Undrain**. Accepting also clears the box's agent pin, if it has
+   one: a pin set while it ran Firecracker can name a release without
+   Cloud Hypervisor, which its agent now refuses. From here it follows
+   the newest release, and you can pin it again.
+7. Check the box and its first job. Its capabilities name
    `cloud-hypervisor` with its version and crew-vmctl's, the firewall is
    verified, and the agent version is the release the Ignition brought.
    Run a workflow that lands on the box, check DNS and a registry pull

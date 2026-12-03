@@ -906,7 +906,20 @@ that history still shows.
   Firecracker's root half. Deployment lists them under **Boxes to
   reprovision**, and each box page says so and offers its Ignition. Once
   a reprovisioned box reports `cloud-hypervisor`, the changed driver
-  waits for an admin's approval like any other.
+  waits for an admin's approval like any other. Accepting that change
+  also clears the box's agent pin, in the same transaction and in the
+  approval's audit entry: a pin set while it ran Firecracker can name a
+  release without Cloud Hypervisor, which its new updater refuses, and
+  would keep newer releases from it. The box page's note says so.
+- **An x86-64 guest image needs a PVH entry** to boot under Cloud
+  Hypervisor, which starts a `vmlinux` only there (Xen's
+  `PHYS32_ENTRY` note); images up to 0.3.2 were built without
+  `CONFIG_PVH`. On an x86-64 box the agent reads the kernel's ELF
+  program headers and notes (`CrewAgent.Images.Kernel`, bounded reads),
+  and an image without one isn't ready: the inventory says failed,
+  `image.state` gives the reason, which the Images and box pages show,
+  a VM start refuses it, and a prepare checks the kernel before it
+  downloads the root filesystem. arm64 boots the `Image` as it is.
 - **crew-net's shipped units have an ordering cycle:** `crew-net.service`
   (default dependencies, so after `basic.target`) is `Before=` the socket,
   which (also with defaults) is before `sockets.target` and so before
