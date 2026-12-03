@@ -915,11 +915,13 @@ defmodule Crew.Boxes do
       end)
       |> case do
         # Told once it's committed, so a page that reloads sees it.
-        {:ok, box} ->
+        {:ok, {box, unpinned?}} ->
           Activity.record("box_approved", "#{box.name}'s capabilities were accepted",
             box_id: box.id
           )
 
+          # Unpinned, an online box gets the release it follows now.
+          if unpinned?, do: Crew.Agents.Updates.maybe_update(box)
           {:ok, changed(box)}
 
         error ->
@@ -930,23 +932,36 @@ defmodule Crew.Boxes do
     end
   end
 
+  # Accepting the move from Firecracker to Cloud Hypervisor also clears
+  # the agent's pin, and the version that failed under it: a pin set
+  # before the move names a release without Cloud Hypervisor, which the
+  # box's updater refuses, and would keep newer releases from it.
   defp accept_capabilities(scope, box) do
+    pin = if Box.moved_to_cloud_hypervisor?(box), do: box.desired_agent_version
+    unpin = if pin, do: [desired_agent_version: nil, failed_agent_version: nil], else: []
+
     box =
       box
       |> Ecto.Changeset.change(
-        pinned_capabilities: box.capabilities,
-        needs_approval: false,
-        driver: box.capabilities["driver"],
-        guest_arch: box.capabilities["guest_arch"]
+        [
+          pinned_capabilities: box.capabilities,
+          needs_approval: false,
+          driver: box.capabilities["driver"],
+          guest_arch: box.capabilities["guest_arch"]
+        ] ++ unpin
       )
       |> Repo.update!()
 
-    Audit.log(scope, "box.capabilities_approved", box, %{
+    metadata = %{
+      "driver" => box.capabilities["driver"],
       "vcpus" => box.capabilities["vcpus"],
       "memory_mib" => box.capabilities["memory_mib"]
-    })
+    }
 
-    box
+    metadata = if pin, do: Map.put(metadata, "cleared_agent_pin", pin), else: metadata
+    Audit.log(scope, "box.capabilities_approved", box, metadata)
+
+    {box, pin != nil}
   end
 
   defp stringify(map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)

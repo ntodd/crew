@@ -968,6 +968,32 @@ defmodule CrewWeb.BoxLiveTest do
       {:ok, view, _} = live(conn, ~p"/admin")
       refute has_element?(view, "#firecracker-boxes")
     end
+
+    # A pin from before the move names a release without Cloud
+    # Hypervisor (Crew.Boxes.approve_capabilities/3).
+    test "accepting the move clears the agent pin, and the note says so", %{
+      conn: conn,
+      box: box
+    } do
+      box = box |> Ecto.Changeset.change(desired_agent_version: "0.2.0") |> Crew.Repo.update!()
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#driver-moved", "clears the agent's pin to 0.2.0")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert is_nil(Boxes.get!(box.id).desired_agent_version)
+    end
+
+    test "the note says nothing of a pin the box hasn't got", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#driver-moved")
+      refute has_element?(view, "#driver-moved", "pin")
+    end
   end
 
   describe "the agent's version (§20.2)" do

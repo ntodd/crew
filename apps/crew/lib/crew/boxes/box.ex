@@ -79,4 +79,14 @@ defmodule Crew.Boxes.Box do
     do: driver == "firecracker"
 
   def firecracker?(%__MODULE__{driver: driver}), do: driver == "firecracker"
+
+  @doc """
+  Whether the box reports Cloud Hypervisor where it was accepted with
+  Firecracker: the first report after a reprovision moved it, which
+  waits for an admin (`Crew.Boxes.approve_capabilities/3`).
+  """
+  def moved_to_cloud_hypervisor?(%__MODULE__{driver: "firecracker", capabilities: caps}),
+    do: (caps || %{})["driver"] == "cloud-hypervisor"
+
+  def moved_to_cloud_hypervisor?(_box), do: false
 end

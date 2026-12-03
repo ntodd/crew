@@ -354,11 +354,6 @@ defmodule CrewWeb.BoxLive.Show do
   defp update_color(state) when state in [:blocked, :missing, :reprovision], do: "amber"
   defp update_color(:none), do: "zinc"
 
-  # A reprovisioned box's first report after the move: what it was
-  # accepted with stays until an admin accepts the change.
-  defp moved_to_cloud_hypervisor?(box),
-    do: box.driver == "firecracker" and (box.capabilities || %{})["driver"] == "cloud-hypervisor"
-
   # The release a reprovision Ignition for `arch` brings
   # (Boxes.reprovision_ignition/3), if this control plane has one.
   defp reprovision_version(arch) do
@@ -507,9 +502,13 @@ defmodule CrewWeb.BoxLive.Show do
           The agent reports capabilities that differ from the ones accepted:
         <% end %>
         {proposed(@box.capabilities)}. It gets no jobs until an admin accepts them.
-        <p :if={moved_to_cloud_hypervisor?(@box)} id="driver-moved" class="mt-1">
+        <p :if={Boxes.Box.moved_to_cloud_hypervisor?(@box)} id="driver-moved" class="mt-1">
           It moved from Firecracker to Cloud Hypervisor, as reprovisioning it does.
           Its VMs' overhead and what it offers may have changed with it.
+          <span :if={@box.desired_agent_version}>
+            Accepting it also clears the agent's pin to {@box.desired_agent_version}, set while it
+            ran Firecracker: from here the box follows the newest release.
+          </span>
         </p>
         <:actions :if={Scope.admin?(@current_scope)}>
           <.button
