@@ -424,6 +424,18 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read!(Path.join(agent, "env")) == @old_settings
     end
 
+    # The floor is recorded before anything moves: a move that stopped
+    # after it is the same release again at the next boot.
+    test "moves to the release root's floor already names", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      File.write!(Path.join(ctx.data, "root/version-floor"), "0.3.0\n")
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.3.0"
+    end
+
     test "a release that doesn't check out leaves the box on the one it has", ctx do
       agent = firecracker_box(ctx, "0.2.0")
       files = put_in(ctx.files, ["agent", :sha256], String.duplicate("0", 64))
@@ -502,6 +514,153 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     end
   end
 
+  # A move stopped after each step that changes the data disk, every one
+  # an mv, ln, rm or sync: by a power cut (nothing after the step runs,
+  # the script's cleanup included) or by the step failing. Either way
+  # the box must be left on a pair that runs together, the release it had
+  # or the new one, and the next boot must finish the move.
+  describe "a move that stops part way" do
+    @tag timeout: 300_000
+    test "leaves the box on one pair or the other, and the next boot moves it", ctx do
+      full = scenario(ctx, "full")
+      firecracker_box(full, "0.2.0")
+      stubs = step_stubs(full, [])
+      assert {_, 0} = install(reprovision_etc(full), full.data, stubs.env)
+      steps = stubs.log |> File.read!() |> String.split("\n", trim: true)
+      assert length(steps) > 10
+
+      problems =
+        for(n <- 1..length(steps), how <- [:power_cut, :failure], do: {n, how})
+        |> Task.async_stream(&stop_at(ctx, &1),
+          timeout: :infinity,
+          max_concurrency: System.schedulers_online()
+        )
+        |> Enum.flat_map(fn
+          {:ok, :ok} -> []
+          {:ok, {{n, how}, why}} -> ["#{how} after step #{n} (#{Enum.at(steps, n - 1)}): #{why}"]
+        end)
+
+      assert problems == []
+    end
+  end
+
+  defp stop_at(ctx, {n, how}) do
+    sc = scenario(ctx, "#{how}-#{n}")
+    agent = firecracker_box(sc, "0.2.0")
+    etc = reprovision_etc(sc)
+    env = if how == :power_cut, do: "STUB_STOP_AT", else: "STUB_FAIL_AT"
+    {_, status} = install(etc, sc.data, step_stubs(sc, [{env, "#{n}"}]).env)
+
+    # A power cut: the next boot runs this before the agent or root's
+    # half, and here the network isn't up.
+    status =
+      if how == :power_cut do
+        {_, status} = install(etc, sc.data, net_stubs(sc, List.duplicate("6", 200)).env)
+        status
+      else
+        status
+      end
+
+    runs_together(sc, agent, status)
+
+    # And the boot after that, with the network, finishes the move.
+    assert {out, 0} = install(etc, sc.data)
+    assert File.read_link!(Path.join(agent, "current")) == "0.3.0", out
+    assert File.read_link!(Path.join(sc.data, "root/current")) == "0.3.0"
+
+    assert Enum.sort(File.ls!(Path.join(sc.data, "root/0.3.0/bin"))) ==
+             ["cloud-hypervisor", "crew-vmctl"]
+
+    assert File.read!(Path.join(agent, "0.3.0/bin/crew_agent")) =~ "crew_agent 0.3.0"
+
+    assert File.read!(Path.join(agent, "env")) ==
+             String.replace(@old_settings, "=firecracker", "=cloud-hypervisor")
+
+    assert File.read!(Path.join(sc.data, "root/version-floor")) == "0.3.0\n"
+    # Nothing to roll back to, and nothing left over.
+    assert Enum.sort(File.ls!(agent)) == ["0.2.0", "0.3.0", "current", "env"]
+
+    assert Enum.sort(File.ls!(Path.join(sc.data, "root"))) == [
+             "0.2.0",
+             "0.3.0",
+             "current",
+             "version-floor"
+           ]
+
+    :ok
+  rescue
+    e in ExUnit.AssertionError -> {{n, how}, Exception.message(e)}
+  end
+
+  # The links name one release, and what it needs is there: the release
+  # the box had (the move failed) or the new one.
+  defp runs_together(sc, agent, status) do
+    root = Path.join(sc.data, "root")
+
+    case {File.read_link(Path.join(agent, "current")), File.read_link(Path.join(root, "current"))} do
+      {{:ok, "0.2.0"}, {:ok, "0.2.0"}} ->
+        assert status != 0, "it didn't move, and didn't fail"
+        assert File.read!(Path.join(agent, "0.2.0/bin/crew_agent")) =~ "crew_agent 0.2.0"
+        assert "firecracker" in File.ls!(Path.join(root, "0.2.0/bin"))
+        assert File.read!(Path.join(agent, "env")) == @old_settings
+
+      {{:ok, "0.3.0"}, {:ok, "0.3.0"}} ->
+        assert status == 0, "it moved, and failed"
+        assert File.read!(Path.join(agent, "0.3.0/bin/crew_agent")) =~ "crew_agent 0.3.0"
+        assert "cloud-hypervisor" in File.ls!(Path.join(root, "0.3.0/bin"))
+        # Its settings may still say firecracker, which it reads as
+        # cloud-hypervisor.
+        assert File.read!(Path.join(agent, "env")) =~
+                 ~r/CREW_DRIVER=(firecracker|cloud-hypervisor)\n/
+
+      pair ->
+        flunk("the box would start on agent and root #{inspect(pair)}")
+    end
+  end
+
+  # A box of its own under the test's directory.
+  defp scenario(ctx, name) do
+    root = Path.join(ctx.root, name)
+    bin = Path.join(root, "bin")
+    File.mkdir_p!(bin)
+    File.cp!(Path.join(ctx.bin, "uname"), Path.join(bin, "uname"))
+    data = Path.join(root, "srv-crew")
+    File.mkdir_p!(Path.join(data, "agent"))
+    %{ctx | root: root, data: data, bin: bin}
+  end
+
+  # mv, ln, rm and sync, counted: the nth call is the script's last
+  # (STUB_STOP_AT, after it runs) or fails (STUB_FAIL_AT, instead).
+  defp step_stubs(ctx, env) do
+    dir = Path.join(ctx.root, "steps")
+    File.mkdir_p!(dir)
+    count = Path.join(dir, "count")
+    log = Path.join(dir, "log")
+    File.write!(count, "0\n")
+    File.write!(log, "")
+
+    for name <- ~w(mv ln rm sync) do
+      real = if name == "sync", do: ":", else: System.find_executable(name)
+
+      File.write!(Path.join(dir, name), """
+      #!/bin/sh
+      if [ "$1" = --version ]; then exec #{real} "$@"; fi
+      n=$(($(cat "#{count}") + 1))
+      echo "$n" > "#{count}"
+      echo "#{name} $*" >> "#{log}"
+      if [ "$n" = "${STUB_FAIL_AT:-}" ]; then exit 1; fi
+      status=0
+      #{real} "$@" || status=$?
+      if [ "$n" = "${STUB_STOP_AT:-}" ]; then kill -KILL "$PPID"; fi
+      exit "$status"
+      """)
+
+      File.chmod!(Path.join(dir, name), 0o755)
+    end
+
+    %{env: [{"PATH", Enum.join([dir, ctx.bin, System.get_env("PATH")], ":")} | env], log: log}
+  end
+
   # curl, sleep and date for the downloads: each curl call takes the next
   # of `plan`'s outcomes ("<exit>" or "<exit>:<HTTP code>"), and then runs
   # the real curl; sleep moves date's clock on instead of sleeping.
@@ -519,7 +678,7 @@ defmodule Crew.Boxes.FlatcarInstallTest do
        echo "$*" >> "#{files["curl.log"]}"
        next=$(head -n 1 "#{files["plan"]}")
        tail -n +2 "#{files["plan"]}" > "#{files["plan"]}.rest"
-       mv "#{files["plan"]}.rest" "#{files["plan"]}"
+       #{System.find_executable("mv")} "#{files["plan"]}.rest" "#{files["plan"]}"
        case "$next" in
          "") exec #{System.find_executable("curl")} "$@" ;;
          *:*) printf '%s' "${next#*:}"; exit "${next%%:*}" ;;

@@ -182,13 +182,23 @@ root_half() {
   done
 }
 
+# replace <from> <to>: renames <from> onto the name <to> itself, in one
+# rename: a link there is replaced, never followed, and a directory
+# there is an error, never moved into.
+if mv --version >/dev/null 2>&1; then
+  replace() { mv -fT "$1" "$2"; }
+else
+  # BSD mv (the control plane's tests on a Mac) has no -T; its -h renames
+  # over a link to a directory, and only a directory itself is left.
+  replace() {
+    if [ -d "$2" ] && [ ! -L "$2" ]; then return 1; fi
+    mv -fh "$1" "$2"
+  }
+fi
+
 # relink <dir> <name> <target>: points <dir>/<name> at <target> with a new
 # link renamed over the old one, so it always exists.
 relink() {
   ln -sfn "$3" "$1/.$2.new"
-  if ! mv -Tf "$1/.$2.new" "$1/$2" 2>/dev/null; then
-    # BSD mv (the control plane's tests on a Mac) has no -T.
-    rm -f "$1/$2"
-    mv -f "$1/.$2.new" "$1/$2"
-  fi
+  replace "$1/.$2.new" "$1/$2"
 }

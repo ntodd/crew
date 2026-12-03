@@ -6,12 +6,12 @@
 # agent or root's half. A native worker's crew-worker-enroll runs it too.
 #
 # With an agent installed, it installs the release in release.env only
-# when that's newer than everything the data disk has had, and otherwise
-# does nothing. That's how a reprovision (a new OS disk, whose Ignition
-# brings a release) moves a box onto a release its old OS disk's scripts
-# couldn't install, a Firecracker box onto Cloud Hypervisor; and since
-# release.env stays on the OS disk while the box updates itself, it
-# never takes a box back.
+# when that's newer than the agent's and not below root's floor, and
+# otherwise does nothing. That's how a reprovision (a new OS disk, whose
+# Ignition brings a release) moves a box onto a release its old OS
+# disk's scripts couldn't install, a Firecracker box onto Cloud
+# Hypervisor; and since release.env stays on the OS disk while the box
+# updates itself, it never takes a box back.
 #
 # The tarballs come from the URLs in the Ignition (the GitHub release's;
 # the control plane's in development). Each must match its SHA-256 and
@@ -30,6 +30,15 @@
 # The agent owns agent/ (it updates itself, §20.2), so root never runs
 # anything from there: root/ is root's, and the units are pointed at it.
 #
+# Both halves are put in place beside the ones the box runs and synced
+# before anything points at them. Then root/current moves, as
+# root-install.sh moves it for an update, and agent/current last: it's
+# also the completion marker. A move that fails before agent/current
+# puts root/current back, so the box starts on the release it had and
+# the next boot tries again. One a power cut stops is taken up by the
+# next boot's run, before anything runs the agent or root's half: it
+# finishes the move or, when it can't, puts root/current back.
+#
 # CREW_BOX_ETC and CREW_BOX_DATA move /etc/crew-box and /srv/crew, for
 # the control plane's tests.
 set -eu
@@ -41,6 +50,8 @@ etc=${CREW_BOX_ETC:-/etc/crew-box}
 data=${CREW_BOX_DATA:-/srv/crew}
 # shellcheck source=SCRIPTDIR/lib.sh
 . "$etc/lib.sh"
+# The script works from inside agent/ (enter_stage), so both are absolute.
+case "$etc:$data" in /*:/*) ;; *) fail "CREW_BOX_ETC and CREW_BOX_DATA must be absolute" ;; esac
 
 # CREW_BOX_NAME and CREW_BOX_TYPE.
 # shellcheck source=/dev/null
@@ -58,31 +69,39 @@ if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
 agent="$data/agent"
 root_dir="$data/root"
 
-# Newer than the agent's current release and than root's floor (lib.sh),
-# which stays at the newest release root installed when an admin allows
-# a downgrade: one the box has never had.
+# A move needs the release to be newer than the agent's current one and
+# not below root's floor (lib.sh), which stays at the newest release
+# root installed when an admin allows a downgrade. One at the floor
+# moves: the floor is recorded before anything moves, so a move that
+# stopped part way is the same release again at the next boot.
 from=""
+settings_only=""
 if [ -e "$agent/current" ]; then
   installed=$(readlink "$agent/current" || true)
   floor=$(version_floor "$root_dir" 2>/dev/null) || floor=$installed
   if release_version "$installed" && release_version "$floor" && release_version "$CREW_VERSION" &&
-    version_before "$installed" "$CREW_VERSION" && version_before "$floor" "$CREW_VERSION"; then
+    version_before "$installed" "$CREW_VERSION" && ! version_before "$CREW_VERSION" "$floor"; then
     from=$installed
   else
     release_version "$installed" || installed="not a release"
     # The journal's alone: this runs at every boot, and a launcher
     # following the consoles takes "crew-box: the agent ..." as the end.
     echo "the agent is installed ($installed)"
-    exit 0
+    # On the release.env's release, a move that stopped after
+    # agent/current may have left the settings to change.
+    [ "$installed" = "$CREW_VERSION" ] || exit 0
+    settings_only=1
   fi
 fi
 
-release_version "$CREW_VERSION" || fail "the release version in release.env isn't one"
-case "$CREW_TARGET" in linux-amd64 | linux-arm64) ;; *) fail "the target '$CREW_TARGET' isn't one" ;; esac
-# An Ignition for the other arch would verify, install and switch to
-# binaries that can't run here.
-mine=$(box_target)
-[ "$CREW_TARGET" = "$mine" ] || fail "the release is for $CREW_TARGET, and this box is $mine"
+if [ -z "$settings_only" ]; then
+  release_version "$CREW_VERSION" || fail "the release version in release.env isn't one"
+  case "$CREW_TARGET" in linux-amd64 | linux-arm64) ;; *) fail "the target '$CREW_TARGET' isn't one" ;; esac
+  # An Ignition for the other arch would verify, install and switch to
+  # binaries that can't run here.
+  mine=$(box_target)
+  [ "$CREW_TARGET" = "$mine" ] || fail "the release is for $CREW_TARGET, and this box is $mine"
+fi
 [ -d "$agent" ] || fail "$agent isn't there (crew-quota.service makes it)"
 
 root=""
@@ -124,16 +143,107 @@ get() {
   done
 }
 
+# put_back: while agent/current is still on the release the move started
+# from, root/current goes back to it too, if root has it, so the box
+# starts on a pair that runs together. After a move that failed, and
+# before one starts, in case a power cut stopped an earlier one between
+# the two links.
+put_back() {
+  [ -n "$from" ] || return 0
+  exact_link "$agent/current" && [ "$link" = "$from" ] || return 0
+  if exact_link "$root_dir/current" && [ "$link" = "$from" ]; then return 0; fi
+  root_release "$root_dir" "$from" || return 0
+  relink "$root_dir" current "$from"
+  echo "root's half is back on $from"
+}
+
+# Root's directory for the downloads and its half, on the data disk (not
+# /tmp, which is memory) and out of the agent's reach; and the one it
+# puts the agent's half together in, inside agent/ (enter_stage). Either
+# left behind by a run a power cut stopped goes.
+tmp="$root_dir/.install.$$"
+stage="$agent/.install.$$"
+cleanup() {
+  _status=$?
+  cd /
+  if [ "$_status" -ne 0 ]; then put_back || true; fi
+  rm -rf "$tmp" "$stage" || true
+}
 mkdir -p "$root_dir"
 if [ -n "$root" ]; then chown root:root "$root_dir"; fi
 chmod 0755 "$root_dir"
-
-# On the data disk, not /tmp, which is memory, and in root's directory,
-# out of the agent's reach.
-tmp="$root_dir/.install.$$"
-rm -rf "$tmp"
+rm -rf "$root_dir"/.install.*
 mkdir -m 0700 "$tmp"
-trap 'rm -rf "$tmp"' EXIT
+trap cleanup EXIT
+
+# enter_stage: what goes into agent/ is put together in a directory of
+# root's inside it, so it moves into place by a rename inside agent/'s
+# quota project (quota.sh), not a copy across projects that a full quota
+# could stop half way. The agent owns agent/ and could swap the
+# directory's name for a link, so the shell works inside it: from here
+# on root writes only there, through the working directory, and renames
+# out of it into "..".
+enter_stage() {
+  rm -rf "$agent"/.install.*
+  mkdir -m 0700 "$stage"
+  cd "$stage"
+  if [ "$(pwd -P)" != "$(cd "$agent" && pwd -P)/${stage##*/}" ] ||
+    [ -z "$(find . -maxdepth 0 -type d -user "$(id -u)")" ]; then
+    fail "$stage isn't root's own directory"
+  fi
+}
+
+# settings: the agent's settings (§21.2), as ./env.new, when they change.
+# systemd reads them as root; the agent never needs to. root reads the
+# old ones only from a plain file, never through a link. A first install
+# (or a join token) writes them whole. Otherwise they're the box's, and
+# only the driver is this script's to set: Cloud Hypervisor, on every
+# Linux box (a Firecracker box's say firecracker).
+settings() {
+  tidy=""
+  umask 077
+  if [ -n "$CREW_JOIN_TOKEN" ] || [ -L "$agent/env" ] || [ ! -f "$agent/env" ] || [ ! -s "$agent/env" ]; then
+    if [ -n "$settings_only" ]; then return 0; fi
+    {
+      echo "CREW_URL=$CREW_AGENT_SOCKET_URL"
+      echo "CREW_BOX_NAME=$CREW_BOX_NAME"
+      echo "CREW_DATA_DIR=$data"
+      echo "CREW_DRIVER=cloud-hypervisor"
+      echo "CREW_CACHE_MGMT_URL=http://127.0.0.1:7780"
+      echo "CREW_RELEASE_PUBLIC_KEY=$CREW_RELEASE_PUBLIC_KEY"
+      if [ "${CREW_DEV:-}" = 1 ]; then echo "CREW_DEV=1"; fi
+      if [ -n "$CREW_JOIN_TOKEN" ]; then echo "CREW_JOIN_TOKEN=$CREW_JOIN_TOKEN"; fi
+    } > env.new
+  else
+    awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
+      { print }
+      END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' "$agent/env" > env.new
+    if cmp -s env.new "$agent/env"; then rm -f env.new; else tidy=1; fi
+  fi
+  umask 022
+  if [ -f env.new ]; then
+    if [ -n "$root" ]; then chown root:root env.new; fi
+    chmod 0600 env.new
+  fi
+}
+
+# put_settings: renames ./env.new over agent/env, where systemd reads it.
+put_settings() {
+  [ -f env.new ] || return 0
+  mv -f env.new ../env || return 1
+  if [ -n "$tidy" ]; then say "set CREW_DRIVER=cloud-hypervisor in the agent's settings"; fi
+}
+
+if [ -n "$settings_only" ]; then
+  enter_stage
+  settings
+  put_settings
+  exit 0
+fi
+
+# Part way through the links, a power cut stopped an earlier move: start
+# from the pair the box had.
+put_back
 
 # fetch <name> <url> <sha256> <signature>
 fetch() {
@@ -146,74 +256,52 @@ fetch() {
 fetch agent "$CREW_AGENT_URL" "$CREW_AGENT_SHA256" "$CREW_AGENT_SIG"
 fetch cache "$CREW_CACHE_URL" "$CREW_CACHE_SHA256" "$CREW_CACHE_SIG"
 
-dest="$agent/$CREW_VERSION"
-new="$tmp/release"
-mkdir -p "$new/cache"
-tar -xzf "$tmp/agent.tar.gz" -C "$new" --no-same-owner
-tar -xzf "$tmp/cache.tar.gz" -C "$new/cache" --no-same-owner
+enter_stage
+mkdir -p release/cache
+tar -xzf "$tmp/agent.tar.gz" -C release --no-same-owner
+tar -xzf "$tmp/cache.tar.gz" -C release/cache --no-same-owner
 
 # What the agent tarball holds (native/crew-vmctl's README): the agent,
 # crew-vmctl, Cloud Hypervisor, the ruleset and the units; the cache's,
 # crew_cache. The root half is copied out of the agent's release: the
 # binaries root runs, the ruleset, and the units pointed at root/current
 # (lib.sh's root_half, which root-install.sh uses too).
-[ -x "$new/cache/bin/crew_cache" ] || fail "the release has no cache/bin/crew_cache"
+[ -x release/cache/bin/crew_cache ] || fail "the release has no cache/bin/crew_cache"
 priv="$tmp/root"
-root_half "$new" "$priv" || fail "$why"
+root_half release "$priv" || fail "$why"
 
 # Both root's and read-only: crew_cache runs as crewcache from agent/,
 # and the agent from agent/ as itself.
-for d in "$new" "$priv"; do
+for d in release "$priv"; do
   if [ -n "$root" ]; then chown -R root:root "$d"; fi
   chmod -R go-w "$d"
   chmod 0755 "$d"
 done
+settings
+
 record_version_floor "$root_dir" "$CREW_VERSION" "$etc" || fail "release is below the root version floor"
-rm -rf "$dest" "${root_dir:?}/${CREW_VERSION:?}"
+rm -rf "${root_dir:?}/${CREW_VERSION:?}"
 mv "$priv" "$root_dir/$CREW_VERSION"
-mv "$new" "$dest"
+rm -rf "../$CREW_VERSION"
+mv release "../$CREW_VERSION"
+# Both halves on the disk, names and contents, before a link points at
+# them.
+sync
+
 relink "$root_dir" current "$CREW_VERSION"
 # Nothing to roll back to, after an upgrade as after a first install: the
 # release it replaced may not run as the box is set up now (a Firecracker
-# release, with the driver below), and no update of the agent's is in
-# flight.
+# release), and no update of the agent's is in flight.
 rm -f "$root_dir/previous" "$agent/previous" "$agent/update-pending" "$agent/crashes"
-
-# The agent's settings (§21.2). systemd reads them as root; the agent
-# never needs to. Written in root's directory and renamed into agent/,
-# which is the agent's: nothing it put there is written through, and
-# root reads them only from a plain file, never through a link. A first
-# install (or a join token) writes them whole. Otherwise they're the
-# box's, and only the driver is this script's to set: Cloud Hypervisor,
-# on every Linux box (a Firecracker box's say firecracker).
-umask 077
-if [ -n "$CREW_JOIN_TOKEN" ] || [ -L "$agent/env" ] || [ ! -f "$agent/env" ] || [ ! -s "$agent/env" ]; then
-  {
-    echo "CREW_URL=$CREW_AGENT_SOCKET_URL"
-    echo "CREW_BOX_NAME=$CREW_BOX_NAME"
-    echo "CREW_DATA_DIR=$data"
-    echo "CREW_DRIVER=cloud-hypervisor"
-    echo "CREW_CACHE_MGMT_URL=http://127.0.0.1:7780"
-    echo "CREW_RELEASE_PUBLIC_KEY=$CREW_RELEASE_PUBLIC_KEY"
-    if [ "${CREW_DEV:-}" = 1 ]; then echo "CREW_DEV=1"; fi
-    if [ -n "$CREW_JOIN_TOKEN" ]; then echo "CREW_JOIN_TOKEN=$CREW_JOIN_TOKEN"; fi
-  } > "$tmp/env"
-else
-  awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
-    { print }
-    END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' "$agent/env" > "$tmp/env"
-  if cmp -s "$tmp/env" "$agent/env"; then
-    rm -f "$tmp/env"
-  else
-    say "set CREW_DRIVER=cloud-hypervisor in the agent's settings"
-  fi
-fi
-if [ -f "$tmp/env" ]; then
-  if [ -n "$root" ]; then chown root:root "$tmp/env"; fi
-  chmod 0600 "$tmp/env"
-  mv -f "$tmp/env" "$agent/env"
-fi
-
-# current is also the completion marker on a retry.
+# A first install's settings come before current, which marks it done.
+# A move's come after: the agent it moves from may not read them (a
+# Firecracker release knows no cloud-hypervisor driver), and the one it
+# moves to reads firecracker as cloud-hypervisor (CrewAgent.Config), so
+# they're set once the box is on it, or by the next boot.
+if [ -z "$from" ]; then put_settings; fi
+sync
 relink "$agent" current "$CREW_VERSION"
+if [ -n "$from" ] && ! put_settings; then
+  say "couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
+fi
 say "installed the agent $CREW_VERSION"
