@@ -119,6 +119,133 @@ func TestCloudJobConfig(t *testing.T) {
 	}
 }
 
+// cloudBody is everything Cloud Hypervisor's vm.create is sent for the
+// fixture VM (vmJSON: 4 vCPUs, 8 GiB, lease 3) with every limit a size
+// can have: 800 Mbit/s and 3000 IOPS of disk, 1000 Mbit/s of network.
+// Any change to what a VM gets shows here.
+const cloudBody = `{
+  "console": {
+    "mode": "Off"
+  },
+  "cpus": {
+    "boot_vcpus": 4,
+    "max_vcpus": 4
+  },
+  "disks": [
+    {
+      "direct": true,
+      "image_type": "Raw",
+      "path": "/srv/crew/jail/firecracker/` + vmID + `/root/rootfs.ext4",
+      "rate_limiter_config": {
+        "bandwidth": {
+          "size": 100000000,
+          "refill_time": 1000
+        },
+        "ops": {
+          "size": 3000,
+          "refill_time": 1000
+        }
+      }
+    }
+  ],
+  "landlock_enable": true,
+  "landlock_rules": [
+    {
+      "access": "r",
+      "path": "/sys/class/net/crewt3/tun_flags"
+    }
+  ],
+  "memory": {
+    "size": 8799649792,
+    "thp": false
+  },
+  "net": [
+    {
+      "mac": "02:c2:0a:c8:00:0e",
+      "offload_csum": true,
+      "offload_tso": true,
+      "offload_ufo": true,
+      "rate_limiter_config": {
+        "bandwidth": {
+          "size": 125000000,
+          "refill_time": 1000
+        }
+      },
+      "tap": "crewt3"
+    }
+  ],
+  "payload": {
+    "cmdline": "console=ttyS0 panic=1 quiet loglevel=4 root=/dev/vda rw crew.vm=` + vmID + `",
+    "kernel": "/srv/crew/jail/firecracker/` + vmID + `/root/kernel"
+  },
+  "serial": {
+    "mode": "Tty"
+  }
+}`
+
+func TestCloudConfigBody(t *testing.T) {
+	vm, err := ParseVM(vmJSON(future()), vmID, testNet(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := agentFC()
+	drv(fc)["rate_limiter"] = map[string]any{
+		"bandwidth": map[string]any{"size": 100000000, "refill_time": 1000},
+		"ops":       map[string]any{"size": 3000, "refill_time": 1000},
+	}
+	checked, err := ChrootConfig(encode(t, fc), vm, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c fcConfig
+	if err = json.Unmarshal(checked, &c); err != nil {
+		t.Fatal(err)
+	}
+	body, err := cloudConfig(c, paths.Chroot(vmID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err = json.Indent(&got, body, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != cloudBody {
+		t.Fatalf("Cloud Hypervisor is sent:\n%s\nnot:\n%s", got.String(), cloudBody)
+	}
+	// 8391 MiB to boot, rounded up to 8392 (cloudMemoryMiB).
+	if int64(cloudMemoryMiB(BootMiB(8192)))<<20 != 8799649792 {
+		t.Fatal("the pinned memory isn't the size's boot memory rounded to 2 MiB")
+	}
+
+	// A size without limits: no rate limiters, and nothing else changes.
+	fc = agentFC()
+	delete(drv(fc), "rate_limiter")
+	delete(nic(fc), "rx_rate_limiter")
+	delete(nic(fc), "tx_rate_limiter")
+	if checked, err = ChrootConfig(encode(t, fc), vm, paths); err != nil {
+		t.Fatal(err)
+	}
+	c = fcConfig{}
+	if err = json.Unmarshal(checked, &c); err != nil {
+		t.Fatal(err)
+	}
+	if body, err = cloudConfig(c, paths.Chroot(vmID)); err != nil {
+		t.Fatal(err)
+	}
+	var want, unlimited map[string]any
+	if err = json.Unmarshal([]byte(cloudBody), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["disks"].([]any)[0].(map[string]any)["rate_limiter_config"] = nil
+	want["net"].([]any)[0].(map[string]any)["rate_limiter_config"] = nil
+	if err = json.Unmarshal(body, &unlimited); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(unlimited, want) {
+		t.Fatalf("without limits Cloud Hypervisor is sent:\n%s", body)
+	}
+}
+
 // The unit starts crew-vmctl as root with only what dropping to the lease
 // takes, and crew-vmctl drops itself: Flatcar has no setpriv.
 func TestCloudUnitDropsToTheLease(t *testing.T) {
