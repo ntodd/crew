@@ -136,7 +136,6 @@ Each release, bump what's due. Every bump is reviewed (next section).
 | Bump | Pinned in | How |
 |---|---|---|
 | `actions/runner` | `images/guest/versions.env`: `RUNNER_VERSION` and `RUNNER_SHA256_*` | The new release's tarballs' SHA-256s, from GitHub's release |
-| Firecracker and its jailer | `native/crew-vmctl/firecracker.env` | Version and SHA-256 per arch; `fetch-firecracker.sh` checks them |
 | Cloud Hypervisor | x86-64: Foreman's manifest, at the commit in `packaging/release/fetch-cloud-hypervisor.sh`. aarch64: `packaging/release/cloud-hypervisor-aarch64.sha256` | Move the Foreman commit to the one that pins the new version, and put the same version's `cloud-hypervisor-static-aarch64` SHA-256, from GitHub's release, in the aarch64 file. The fetch fails if the two versions differ |
 | The kernel's point release | `images/guest/versions.env`: `KERNEL_VERSION`, `KERNEL_SHA256` | Then `make -C images/guest kernel-config` and review the config diff; the tarball's `.sign` must be by a key in `kernel/keys/` |
 | The Ubuntu snapshot and base digest | `images/guest/packages.lock` | `make -C images/guest lock ARCH=arm64`, then review the diff, every package that moved |

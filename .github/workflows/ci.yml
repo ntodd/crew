@@ -390,7 +390,7 @@ jobs:
       - run: packaging/macos/test-install.sh
         working-directory: .
 
-  # crew-vmctl (§10.8) and the Firecracker boxes' packet filter (§14.2),
+  # crew-vmctl (§10.8) and the Linux boxes' packet filter (§14.2),
   # on both arches: the kernel checks etc/nft.conf (with $UPLINK filled
   # in, as crew-net does) and etc/connlimit.rules, and crew-vmctl's tests
   # run on Linux, where its root-only code builds.

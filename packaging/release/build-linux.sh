@@ -2,8 +2,7 @@
 # Builds a Linux box's agent and cache tarballs (spec §20.1 items 3 and 4):
 #
 #   crew-agent-<version>-<target>.tar.gz   the crew_agent release (bin/crew_agent),
-#                                          crew-vmctl, the pinned firecracker,
-#                                          jailer and cloud-hypervisor,
+#                                          crew-vmctl, the pinned cloud-hypervisor,
 #                                          etc/nft.conf, etc/connlimit.rules
 #                                          and etc/systemd/
 #   crew-cache-<version>-<target>.tar.gz   the crew_cache release (bin/crew_cache)
@@ -60,14 +59,9 @@ done
 # crew-vmctl, static, from the vendored module.
 make -C "$root/native" crew-vmctl VERSION="$version" >/dev/null
 
-# Firecracker and its jailer, and Cloud Hypervisor, pinned and checked
-# (they run on the box, never here).
-"$root/native/crew-vmctl/fetch-firecracker.sh" "$work/firecracker" "$arch"
-
 agent="$work/crew_agent"
 install -m 0755 "$root/native/crew-vmctl/bin/linux-$goarch/crew-vmctl" "$agent/bin/crew-vmctl"
-install -m 0755 "$work/firecracker/firecracker" "$agent/bin/firecracker"
-install -m 0755 "$work/firecracker/jailer" "$agent/bin/jailer"
+# Cloud Hypervisor, pinned and checked (it runs on the box, never here).
 "$root/packaging/release/fetch-cloud-hypervisor.sh" "$agent/bin/cloud-hypervisor" "$arch"
 mkdir -p "$agent/etc/systemd"
 install -m 0644 "$root/native/crew-vmctl/etc/nft.conf" "$root/native/crew-vmctl/etc/connlimit.rules" "$agent/etc/"
