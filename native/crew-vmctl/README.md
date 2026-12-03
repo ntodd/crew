@@ -27,9 +27,9 @@ make test vet     # unit tests; the verbs' logic runs against a fake host
 - The Linux-only parts (`vmctl/*_linux.go`) build only for Linux; on
   macOS the verbs' logic still builds and its tests run.
 - CI's `vmctl` job checks `etc/nft.conf` and `etc/connlimit.rules` with
-  the kernel and runs the tests on amd64 and arm64, and as root the two
-  that drop to a lease's ids for real and clean up a jail Firecracker's
-  jailer left.
+  the kernel and runs the tests on amd64 and arm64, and as root the three
+  that drop to a lease's ids for real, lay out a VM's jail with its
+  owners and modes, and clean up a jail Firecracker's jailer left.
 - Cloud Hypervisor is pinned in `packaging/release/`
   (`fetch-cloud-hypervisor.sh`; `docs/releasing.md` has the bump).
 - The real-VM tests are the agent's `:kvm` suite, run on a Linux host
@@ -54,9 +54,9 @@ the box's Ignition installs them into `/etc/systemd/system`. Every unit
 runs `/srv/crew/root/current/bin/crew-vmctl`, and VMs run
 `cloud-hypervisor` from the same `bin/`: `root/<version>/` is installed
 by root from the release, and `root/current` links to the one in use,
-all root's. Not `agent/current/bin` as §11.3 has it: the agent can write
-`agent/` (it updates itself there). The `root` prefix is a constant
-under the data directory, not a setting.
+all root's. Never `agent/current/bin`: the agent can write `agent/` (it
+updates itself there). The `root` prefix is a constant under the data
+directory, not a setting.
 
 crew-vmctl's settings come from its units, never from the agent:
 `--data-dir` (default `/srv/crew`) and `CREW_VM_NET` (default
@@ -245,7 +245,7 @@ event monitor reports the reset, and exits 0. Otherwise it exits with
 the VMM's status, or 128 plus the signal that ended it; 1 for a failure
 of its own.
 
-Where it differs from §11.3, and why:
+Three of the unit's rules, which §11.3 states too, and why:
 
 - **The console and stderr are in the jail directory,** not
   `vms/<vm_id>/`. systemd (root) opens them, following symlinks; the
@@ -263,7 +263,11 @@ Where it differs from §11.3, and why:
   create a file there.
 - **The unit sees nothing of the data directory** but its two binaries
   and its own jail directory, whose `root/` is read-only but for the
-  clone, and no device but `/dev/kvm` and `/dev/net/tun`.
+  clone. Of the devices it can open `/dev/kvm` and `/dev/net/tun`, which
+  it allows, and the standard pseudo-devices `DevicePolicy=closed` admits
+  besides (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and
+  `/dev/urandom`); within that, `cloud-run`'s Landlock rules leave the
+  VMM `/dev/kvm`, `/dev/net/tun` and `/dev/urandom`.
 
 The exit record:
 
