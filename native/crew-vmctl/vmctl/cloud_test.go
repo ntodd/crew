@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,7 +105,7 @@ func TestCloudJobConfig(t *testing.T) {
 	if want := "MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M"; !strings.Contains(argv, want) {
 		t.Errorf("missing %q in %s", want, argv)
 	}
-	for _, want := range []string{"--reuid=200003", "--regid=200003", "--bounding-set=-all", "--groups=kvm", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID, "cloud-run " + vmID} {
+	for _, want := range []string{"--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %s", want, argv)
 		}
@@ -115,6 +116,56 @@ func TestCloudJobConfig(t *testing.T) {
 	checked.NetworkInterfaces[0].RxRateLimiter = nil
 	if _, err := cloudConfig(checked, p.Chroot(vmID)); err == nil {
 		t.Fatal("accepted unequal receive and transmit limits")
+	}
+}
+
+// The unit starts crew-vmctl as root with only what dropping to the lease
+// takes, and crew-vmctl drops itself: Flatcar has no setpriv.
+func TestCloudUnitDropsToTheLease(t *testing.T) {
+	p := Paths{Data: "/srv/crew"}
+	now := time.Now()
+	n, err := ParseVMNet("10.200.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm, err := ParseVM(vmJSON(now.Unix()+3600), vmID, n, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := cloudUnit(vm, p, now)
+	i := slices.Index(argv, "--")
+	if i < 0 {
+		t.Fatalf("no command in %q", argv)
+	}
+	if got, want := argv[i+1:], []string{p.Vmctl(), "cloud-run-as", "200003", "200003", vmID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the unit runs %q, not %q", got, want)
+	}
+	for _, want := range []string{"NoNewPrivileges=yes", "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP"} {
+		if !slices.Contains(argv[:i], want) {
+			t.Errorf("missing %q in %q", want, argv[:i])
+		}
+	}
+	if strings.Contains(strings.Join(argv, " "), "setpriv") {
+		t.Errorf("the unit still needs setpriv: %q", argv)
+	}
+}
+
+// cloud-run-as takes only a lease's ids, written as cloudUnit writes them.
+func TestLeaseIDs(t *testing.T) {
+	first, last := strconv.Itoa(UIDBase+1), strconv.Itoa(UIDBase+MaxLeases-1)
+	for _, ok := range [][2]string{{"200003", "200003"}, {first, last}, {last, first}} {
+		c, err := leaseIDs(ok[0], ok[1])
+		if err != nil || strconv.Itoa(c.uid) != ok[0] || strconv.Itoa(c.gid) != ok[1] {
+			t.Errorf("%q: %+v, %v", ok, c, err)
+		}
+	}
+	for _, bad := range []string{"0", "-0", "1000", "-200003", strconv.Itoa(UIDBase), strconv.Itoa(UIDBase + MaxLeases),
+		"4294967295", "+200003", "0200003", " 200003", "200003 ", "", "2e5", "0x30d43"} {
+		for _, ids := range [][2]string{{bad, "200003"}, {"200003", bad}} {
+			if c, err := leaseIDs(ids[0], ids[1]); err == nil {
+				t.Errorf("%q: took %+v for a lease's ids", ids, c)
+			}
+		}
 	}
 }
 

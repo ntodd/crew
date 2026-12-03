@@ -63,11 +63,11 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 	} {
 		args = append(args, "-p", prop)
 	}
-	// systemd requires User= to resolve through NSS. Lease IDs deliberately
-	// have no passwd entries. Drop all capabilities before any job code runs.
-	return append(args, "--", "/usr/bin/setpriv", "--reuid="+strconv.Itoa(vm.Lease.UID),
-		"--regid="+strconv.Itoa(vm.Lease.GID), "--groups=kvm", "--bounding-set=-all",
-		"--inh-caps=-all", "--ambient-caps=-all", p.Vmctl(), "cloud-run", vm.ID)
+	// systemd requires User= to resolve through NSS, and lease IDs
+	// deliberately have no passwd entries. crew-vmctl drops to the lease
+	// itself, with only the capabilities that takes, before any job code
+	// runs (RunCloudAs).
+	return append(args, "--", p.Vmctl(), "cloud-run-as", strconv.Itoa(vm.Lease.UID), strconv.Itoa(vm.Lease.GID), vm.ID)
 }
 
 func cloudConfig(c fcConfig, dir string) ([]byte, error) {

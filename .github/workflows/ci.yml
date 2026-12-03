@@ -416,5 +416,10 @@ jobs:
       - run: sudo nft -c -D UPLINK=eth0 -f crew-vmctl/etc/nft.conf
       - run: sudo iptables-nft-restore --test crew-vmctl/etc/connlimit.rules
       - run: go vet ./crew-vmctl/...
-      - run: go test ./crew-vmctl/...
+      - run: go test -skip '^TestBecomeLease$' ./crew-vmctl/...
+      # A Cloud Hypervisor VM's unit drops to the lease's ids itself: this
+      # one drops for real, so it runs as root.
+      - run: |
+          go test -c -o "$RUNNER_TEMP/vmctl.test" ./crew-vmctl/vmctl
+          sudo CI=true "$RUNNER_TEMP/vmctl.test" -test.run '^TestBecomeLease$' -test.v
 

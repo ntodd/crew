@@ -11,6 +11,11 @@ import (
 // index (§11.3), unique among live VMs because leases are.
 const UIDBase = 200000
 
+// MaxLeases is the most leases a VM network can have, lease 0 included: a
+// /16's (ParseVMNet). Whatever CREW_VM_NET is, a VM's uid and gid are
+// over UIDBase and under UIDBase + MaxLeases.
+const MaxLeases = 1 << (32 - 16 - 2)
+
 // VMNet is the range VM links come from (§14.1, CREW_VM_NET): one /30
 // per lease, .1 the gateway on the tap and .2 the guest. Lease n is the
 // n-th /30; lease 0 is never used.
