@@ -150,6 +150,28 @@ func TestCloudUnitDropsToTheLease(t *testing.T) {
 	}
 }
 
+// On arm64 Cloud Hypervisor reads the host's CPU cache topology into the
+// guest's device tree, and panics on a file there it can't read.
+func TestCloudRulesReadTheCPUCachesOnArm64(t *testing.T) {
+	p := Paths{Data: "/srv/crew"}
+	dir := p.Chroot(vmID)
+	defer func(path string) { cpuCaches = path }(cpuCaches)
+	cpuCaches = t.TempDir()
+	caches := pathRule{cpuCaches, fsRead}
+	if !slices.Contains(cloudRules(p, dir, "crewt3", "arm64"), caches) {
+		t.Error("an arm64 VMM can't read the CPU caches")
+	}
+	if slices.Contains(cloudRules(p, dir, "crewt3", "amd64"), caches) {
+		t.Error("an x86-64 VMM can read the CPU caches, which it never does")
+	}
+	// A kernel without them leaves nothing to read, and a rule for a
+	// missing path would refuse the start.
+	cpuCaches = filepath.Join(cpuCaches, "missing")
+	if got, want := cloudRules(p, dir, "crewt3", "arm64"), cloudRules(p, dir, "crewt3", "amd64"); !reflect.DeepEqual(got, want) {
+		t.Errorf("without CPU caches an arm64 VMM gets %v, not %v", got, want)
+	}
+}
+
 // cloud-run-as takes only a lease's ids, written as cloudUnit writes them.
 func TestLeaseIDs(t *testing.T) {
 	first, last := strconv.Itoa(UIDBase+1), strconv.Itoa(UIDBase+MaxLeases-1)
@@ -231,6 +253,9 @@ func TestCloudLauncher(t *testing.T) {
 	defer func(stdout *os.File) { os.Stdout = stdout }(os.Stdout)
 	os.Stdout = console
 	// The stand-in VMM is a shell script, which the job's rules would refuse.
+	// The same rules on every host: no arm64 kernel's CPU caches.
+	defer func(path string) { cpuCaches = path }(cpuCaches)
+	cpuCaches = filepath.Join(folder, "no-caches")
 	var rules []pathRule
 	defer func(real func([]pathRule) error) { confine = real }(confine)
 	confine = func(r []pathRule) error { rules = r; return nil }

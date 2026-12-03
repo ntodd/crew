@@ -78,7 +78,10 @@ departs.
 - **Landlock, from the VMM's first instruction.** `crew-vmctl cloud-run`
   confines the thread that starts the VMM, so every VMM thread can read,
   write or execute only its binary, the kernel, the clone, `/dev/kvm`,
-  `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`. Cloud
+  `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`, and on arm64
+  read the host's CPU cache topology
+  (`/sys/devices/system/cpu/cpu0/cache`), which Cloud Hypervisor copies
+  into the guest's device tree. Cloud
   Hypervisor's own `landlock_enable` is on as well, but covers only the
   threads that run the guest. Landlock doesn't restrict sockets: the
   unit's `RestrictAddressFamilies=AF_UNIX` does.

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -148,7 +149,7 @@ func RunCloud(p Paths, id, notify string) error {
 	cmd.ExtraFiles = []*os.File{fd, monitor}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	err = startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName))
+	err = startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName, runtime.GOARCH))
 	monitor.Close()
 	if err != nil {
 		fd.Close()
