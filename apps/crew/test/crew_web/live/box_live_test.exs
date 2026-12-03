@@ -165,6 +165,32 @@ defmodule CrewWeb.BoxLiveTest do
     refute has_element?(view, "#needs-approval")
   end
 
+  test "a Cloud Hypervisor box's VMM overhead says it grows with the VM", %{conn: conn} do
+    box = box_fixture(name: "debian01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "48 MiB + 0.5% of boot size VMM overhead a VM")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "48 + 0.5% of boot size")
+    # The per-VM maximum is a boot size: the guest reserve is in it.
+    assert has_element?(view, "#capabilities", "Most memory a VM boots with (MiB)")
+  end
+
+  test "a Firecracker box's VMM overhead is flat", %{conn: conn} do
+    box = box_fixture(name: "flatcar01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "firecracker", vmm_overhead_mib: 64)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "64 MiB VMM overhead a VM")
+    refute has_element?(view, "#needs-approval", "+ 0.5% of boot size")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "64")
+    refute has_element?(view, "#capabilities", "+ 0.5% of boot size")
+  end
+
   test "accepting a report that changed meanwhile accepts nothing", %{conn: conn} do
     box = box_fixture(name: "racy", capabilities: nil, pinned_capabilities: nil)
     {:ok, box} = Boxes.report_capabilities(box, capabilities())
@@ -182,6 +208,22 @@ defmodule CrewWeb.BoxLiveTest do
     view |> element("#revoke-box") |> render_click()
     assert_redirect(view, ~p"/boxes")
     assert Boxes.get!(box.id).revoked_at
+  end
+
+  test "a native worker's revoke panel shows the command to re-enroll its host", %{conn: conn} do
+    native = box_fixture(type: "linux-native", name: "build01")
+    {:ok, view, _} = live(conn, ~p"/boxes/#{native.id}")
+    assert has_element?(view, "#danger", "add a box with a new name")
+
+    assert has_element?(
+             view,
+             "#danger #reenroll-command",
+             "sudo crew-worker-enroll --reenroll build01 #{Crew.Config.base_url()} NEW_NAME"
+           )
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box_fixture().id}")
+    refute has_element?(view, "#reenroll-command")
+    refute has_element?(view, "#danger", "--reenroll")
   end
 
   test "the box page updates live when metrics arrive", %{conn: conn} do
@@ -215,7 +257,13 @@ defmodule CrewWeb.BoxLiveTest do
 
     [vm] =
       Crew.VMs.create_placements([
-        %{class: {repo.id, ["crew-m"]}, box: box, size: size, image_id: nil}
+        %{
+          class: {repo.id, ["crew-m"]},
+          box: box,
+          size: size,
+          image_id: nil,
+          vmm_overhead_mib: Crew.VMCase.overhead_mib(box, size)
+        }
       ])
 
     Phoenix.PubSub.broadcast(Crew.PubSub, "box:#{box.id}", {:box_changed, box.id})
@@ -228,6 +276,31 @@ defmodule CrewWeb.BoxLiveTest do
   end
 
   describe "adding a box" do
+    test "enrolls a native Linux box without Flatcar provisioning", %{conn: conn} do
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      view |> form("#add-box", %{"box" => %{"box_type" => "linux-native"}}) |> render_change()
+      refute has_element?(view, "#flatcar-fields")
+
+      html =
+        view
+        |> form("#add-box", %{"box" => %{"box_name" => "debian01", "box_type" => "linux-native"}})
+        |> render_submit()
+
+      assert has_element?(view, "#join-command", "sudo crew-worker-enroll")
+      refute has_element?(view, "#ignition-download")
+      [token] = Regex.run(~r/cj_[A-Za-z0-9_-]+/, html)
+      {public, _} = CrewProtocol.Auth.generate_keypair()
+
+      assert {:ok,
+              %{
+                type: "linux-native",
+                reserve_vcpus: 0,
+                reserve_memory_mib: 0,
+                cpu_overcommit: 1.0
+              }} =
+               Boxes.enroll(token, %{"public_key" => Base.encode64(public)})
+    end
+
     test "makes a join token and shows the mac-vz steps", %{conn: conn} do
       {:ok, view, _} = live(conn, ~p"/boxes/new")
 

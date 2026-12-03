@@ -58,6 +58,30 @@ departs.
   are reconciled. `pair-del` and `tap-del` refuse a lease another VM's
   jail still holds.
 
+**Cloud Hypervisor boxes (`linux-native`):**
+
+- KVM and Cloud Hypervisor, with no jailer. crew-vmctl starts each VM in
+  a transient unit in `crew-jobs.slice`, as the lease's uid and gid with
+  no capabilities, `ProtectSystem=strict`, an empty read-only `/srv/crew`
+  with only the VMM, the VM's kernel and its clone bound in, and
+  `/dev/kvm` and `/dev/net/tun` as its only devices. Cloud Hypervisor's
+  seccomp filters are on.
+- **Landlock, from the VMM's first instruction.** `crew-vmctl cloud-run`
+  confines the thread that starts the VMM, so every VMM thread can read,
+  write or execute only its binary, the kernel, the clone, `/dev/kvm`,
+  `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`. Cloud
+  Hypervisor's own `landlock_enable` is on as well, but covers only the
+  threads that run the guest. Landlock doesn't restrict sockets: the
+  unit's `RestrictAddressFamilies=AF_UNIX` does.
+- **The guest's token isn't in `ps`.** The VM is configured over an API
+  socket the VMM inherits, and the socket's path is removed once the VM
+  boots.
+- **A guest that reboots or panics ends its VM.** Cloud Hypervisor would
+  boot it again on its used disk; `cloud-run` watches the VMM's events
+  and kills it when the guest resets, as a Firecracker VM exits.
+- The agent, crew-vmctl's checks, what root runs and cleanup are as on
+  Firecracker boxes.
+
 **vz boxes (`mac-vz`):**
 
 - Apple's hypervisor, with `crew-vz` running as `_crewvm` under a

@@ -343,6 +343,10 @@ defmodule Crew.Boxes do
   racing for one token, exactly one gets it (the others wait on the
   row, then match nothing). Anything that fails after the claim rolls it
   back, so a bad key doesn't spend the token.
+
+  A native worker's agent sends the `box_name` it was enrolled as. A
+  token for another name is refused (`:wrong_box`) before it's claimed,
+  so it stays good for its own box. Without a `box_name` nothing changes.
   """
   def enroll(raw_token, attrs) when is_binary(raw_token) do
     now = DateTime.utc_now()
@@ -350,6 +354,7 @@ defmodule Crew.Boxes do
     Repo.transact(fn ->
       # The key first: a bad one says nothing about the token.
       with {:ok, public_key} <- decode_key(attrs["public_key"]),
+           :ok <- check_box_name(raw_token, attrs["box_name"]),
            :ok <- lock_name(raw_token),
            {:ok, token} <- claim_token(raw_token, now),
            {:ok, box} <- upsert_enrolled_box(token, public_key, attrs) do
@@ -362,12 +367,23 @@ defmodule Crew.Boxes do
         {:ok, changed(box)}
       else
         {:error, :bad_key} -> {:error, :bad_key}
+        {:error, :wrong_box} -> {:error, :wrong_box}
         _ -> {:error, :invalid_token}
       end
     end)
   end
 
   def enroll(_, _), do: {:error, :invalid_token}
+
+  # An unknown token is left to claim_token/2, which refuses it as invalid.
+  defp check_box_name(raw, name) when is_binary(name) do
+    case Repo.get_by(JoinToken, token_hash: hash(raw)) do
+      %JoinToken{box_name: other} when other != name -> {:error, :wrong_box}
+      _ -> :ok
+    end
+  end
+
+  defp check_box_name(_raw, _name), do: :ok
 
   # Every token for the name the token's for, locked in one order before
   # any is claimed: enrollments for one name then go one after another,
@@ -676,7 +692,8 @@ defmodule Crew.Boxes do
     if get_by_name(token.box_name) do
       {:error, :taken}
     else
-      %Box{name: token.box_name}
+      token
+      |> new_worker()
       |> Ecto.Changeset.change(
         type: token.box_type,
         public_key: public_key,
@@ -689,6 +706,13 @@ defmodule Crew.Boxes do
       |> Repo.insert()
     end
   end
+
+  # A native worker advertises the operator's job slice, with host and
+  # Foreman headroom already excluded.
+  defp new_worker(%{box_type: "linux-native", box_name: name}),
+    do: %Box{name: name, reserve_vcpus: 0, reserve_memory_mib: 0, cpu_overcommit: 1.0}
+
+  defp new_worker(token), do: %Box{name: token.box_name}
 
   # At most 255 code points, as the column holds; nothing that isn't text
   # a column takes (Postgres refuses a NUL).

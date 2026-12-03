@@ -47,7 +47,9 @@ defmodule CrewAgent.Application do
         CrewAgent.GuestAPI,
         {DynamicSupervisor, name: CrewAgent.GuestAPI.Sockets, strategy: :one_for_one},
         null_supervisor(config),
-        if(config.driver == "firecracker", do: CrewAgent.Driver.Firecracker.Monitor),
+        if(config.driver in ["firecracker", "cloud-hypervisor"],
+          do: CrewAgent.Driver.Firecracker.Monitor
+        ),
         CrewAgent.DiskWatchdog,
         CrewAgent.VMs,
         CrewAgent.Ops,

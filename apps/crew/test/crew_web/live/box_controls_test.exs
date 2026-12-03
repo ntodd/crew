@@ -92,7 +92,13 @@ defmodule CrewWeb.BoxControlsTest do
 
     [vm] =
       Crew.VMs.create_placements([
-        %{class: {repo.id, ["crew-m"]}, box: box, size: size, image_id: nil}
+        %{
+          class: {repo.id, ["crew-m"]},
+          box: box,
+          size: size,
+          image_id: nil,
+          vmm_overhead_mib: Crew.VMCase.overhead_mib(box, size)
+        }
       ])
 
     {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")

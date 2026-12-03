@@ -13,6 +13,9 @@ defmodule CrewAgent.Config do
             join_token: nil,
             box_name: nil,
             driver: "null",
+            # A native worker's job budget (CREW_WORKER_VCPUS and
+            # CREW_WORKER_MEMORY_MIB); nil advertises the whole host.
+            worker: %{vcpus: nil, memory_mib: nil},
             data_dir: "/srv/crew",
             service_ip: "10.199.0.1",
             vm_net: "10.200.0.0/16",
@@ -22,8 +25,7 @@ defmodule CrewAgent.Config do
             guest_api_port: 7777,
             vzd_socket: nil,
             vmctl_socket: "/run/crew/vmctl.sock",
-            vz_host_reserve_vcpus: 2,
-            vz_host_reserve_mib: 8192,
+            vz_host_reserve: %{vcpus: 2, mib: 8192},
             vz_vm_area_gib: 400,
             # A mac-vz box's cache VM (§15.6, CrewAgent.CacheVM): its address
             # (CREW_VZ_CACHE_ADDR), or its MAC (CREW_VZ_CACHE_MAC) to look
@@ -97,7 +99,9 @@ defmodule CrewAgent.Config do
 
   @doc "The driver module for the configured driver."
   def driver_module(%__MODULE__{driver: "vz"}), do: CrewAgent.Driver.VZ
-  def driver_module(%__MODULE__{driver: "firecracker"}), do: CrewAgent.Driver.Firecracker
+
+  def driver_module(%__MODULE__{driver: driver})
+      when driver in ["firecracker", "cloud-hypervisor"], do: CrewAgent.Driver.Firecracker
 
   def driver_module(%__MODULE__{driver: "null"}) do
     # Compiled only in dev and test (§11.5); a release refuses it.

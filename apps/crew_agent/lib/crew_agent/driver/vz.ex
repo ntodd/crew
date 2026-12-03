@@ -33,8 +33,8 @@ defmodule CrewAgent.Driver.VZ do
     with {:ok, cores} <- sysctl_int("hw.physicalcpu"),
          {:ok, bytes} <- sysctl_int("hw.memsize") do
       mem_mib = div(bytes, 1024 * 1024)
-      memory = max(mem_mib - config.vz_host_reserve_mib - host_vm_memory(config), 0)
-      vcpus = max(cores - config.vz_host_reserve_vcpus, 1)
+      memory = max(mem_mib - config.vz_host_reserve.mib - host_vm_memory(config), 0)
+      vcpus = max(cores - config.vz_host_reserve.vcpus, 1)
       virtualized = sysctl_int("kern.hv_vmm_present") == {:ok, 1}
 
       {:ok,

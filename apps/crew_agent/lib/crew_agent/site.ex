@@ -107,7 +107,7 @@ defmodule CrewAgent.Site do
   def record_egress(config, ip) do
     changed = egress() != ip
 
-    if config.driver in ["vz", "firecracker"] and changed do
+    if config.driver in ["vz", "firecracker", "cloud-hypervisor"] and changed do
       dir = Config.agent_dir(config)
       File.mkdir_p!(dir)
       :ok = CrewAgent.SafeFS.write_atomic(egress_file(config), ip <> "\n", 0o644)
@@ -115,7 +115,7 @@ defmodule CrewAgent.Site do
 
     :persistent_term.put({__MODULE__, :egress}, ip)
 
-    if config.driver == "firecracker" and changed do
+    if config.driver in ["firecracker", "cloud-hypervisor"] and changed do
       with {:error, why} <- Firecracker.refresh_site4() do
         Logger.warning("site4 wasn't refilled with the new egress address: #{why}")
       end
@@ -129,7 +129,7 @@ defmodule CrewAgent.Site do
   so site4 can be held to it before the echo service answers again.
   """
   def load_egress(config) do
-    with true <- config.driver in ["firecracker", "vz"],
+    with true <- config.driver in ["firecracker", "cloud-hypervisor", "vz"],
          {:ok, body} <- File.read(egress_file(config)),
          ip when is_binary(ip) <- parse_egress(body) do
       :persistent_term.put({__MODULE__, :egress}, ip)

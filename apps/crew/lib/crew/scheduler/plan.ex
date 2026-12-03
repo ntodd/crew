@@ -26,7 +26,8 @@ defmodule Crew.Scheduler.Plan do
      one, those its VMs use and the newest other is sent `image.remove`.
 
   Actions:
-  - `{:place, %{job_id, class, repo_id, box_id, size_id, image_id, spare}}`
+  - `{:place, %{job_id, class, repo_id, box_id, size_id, image_id, spare,
+    vmm_overhead_mib}}`
   - `{:reasons, job_id, blocked_reason | nil, wait_reason | nil}`
   - `{:reap, vm_id, :excess | :idle_max | :draining}`
   - `{:excess_since, class, ms | nil}`
@@ -174,11 +175,17 @@ defmodule Crew.Scheduler.Plan do
   # Existing VMs and this pass's placements, as allocations.
   defp all_vms(snap), do: snap.vms ++ snap.placements
 
-  # What a VM costs a box beyond its size: the VMM, and what its guest
-  # kernel keeps, which it boots with on top (CrewProtocol.GuestMemory).
-  @doc false
+  @doc """
+  What a VM costs a box in the snapshot beyond its size (§8.3): the
+  driver's `vmm_overhead_mib`, what the guest kernel keeps, which it
+  boots with on top, and on Cloud Hypervisor the host's page tables,
+  which grow with the VM (`CrewProtocol.GuestMemory`). A placement
+  carries it, and its VM row stores it.
+  """
   def overhead_mib(box, memory_mib),
-    do: box.caps.vmm_overhead_mib + GuestMemory.reserve_mib(memory_mib)
+    do:
+      box.caps.vmm_overhead_mib + GuestMemory.reserve_mib(memory_mib) +
+        GuestMemory.page_tables_mib(box.caps.driver, memory_mib)
 
   # What a VM holds of its box's memory.
   defp vm_memory(box, vm),
@@ -414,6 +421,8 @@ defmodule Crew.Scheduler.Plan do
         case best_box(snap, unit, pass.kept) do
           {:ok, box, image_id} ->
             size = size(snap, unit)
+            # Stored on the VM, so later passes count what this one did.
+            overhead = overhead_mib(box, size.memory_mib)
 
             placed = %{
               job_id: unit.id,
@@ -422,7 +431,8 @@ defmodule Crew.Scheduler.Plan do
               box_id: box.id,
               size_id: unit.size_id,
               image_id: image_id,
-              spare: spare?(unit)
+              spare: spare?(unit),
+              vmm_overhead_mib: overhead
             }
 
             vm = %{
@@ -434,7 +444,7 @@ defmodule Crew.Scheduler.Plan do
               vcpus: size.vcpus,
               memory_mib: size.memory_mib,
               disk_gib: size.disk_gib,
-              vmm_overhead_mib: overhead_mib(box, size.memory_mib),
+              vmm_overhead_mib: overhead,
               state: "requested",
               job_id: nil
             }

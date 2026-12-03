@@ -9,6 +9,7 @@ defmodule CrewAgent.Driver.FirecrackerTest do
   alias CrewAgent.{Config, FakeVmctl}
   alias CrewAgent.Driver.Firecracker
   alias CrewAgent.Driver.Firecracker.Monitor
+  alias CrewProtocol.GuestMemory
 
   setup do
     base = Config.get()
@@ -400,6 +401,52 @@ defmodule CrewAgent.Driver.FirecrackerTest do
       assert "kvm" in caps.features and "tun" in caps.features and "cgroup2" in caps.features
       assert "systemd" in caps.features and "rate_limits" in caps.features
       assert {:ok, _} = CrewProtocol.Event.new("box.capabilities", caps)
+    end
+
+    # The control plane adds the page tables per VM
+    # (CrewProtocol.GuestMemory.page_tables_mib/2).
+    test "on Cloud Hypervisor, a fixed 48 MiB, and the largest VM the budget holds with page tables",
+         ctx do
+      vmctl(ctx, healthy())
+
+      caps_for = fn budget ->
+        Config.put(%{
+          ctx.config
+          | driver: "cloud-hypervisor",
+            worker: %{vcpus: nil, memory_mib: budget}
+        })
+
+        {:ok, caps} = Firecracker.capabilities()
+        caps
+      end
+
+      # 15,873 + 48 + 79 = 16,000.
+      caps = caps_for.(16_000)
+      assert caps.vmm_overhead_mib == 48
+      assert caps.max_memory_mib_per_vm == 15_873
+
+      # A size boots on the box exactly when it fits the whole budget as
+      # placement counts it.
+      for budget <- [2048, 8192, 12_345, 16_000] do
+        caps = caps_for.(budget)
+        assert caps.memory_mib == budget
+        assert {:ok, _} = CrewProtocol.Event.new("box.capabilities", caps)
+
+        verdicts =
+          for size <- div(budget * 9, 10)..budget do
+            boot = GuestMemory.boot_mib(size)
+            boots? = boot <= caps.max_memory_mib_per_vm
+
+            fits? =
+              boot + caps.vmm_overhead_mib +
+                GuestMemory.page_tables_mib("cloud-hypervisor", size) <= budget
+
+            assert boots? == fits?, "#{size} MiB on a #{budget} MiB budget"
+            boots?
+          end
+
+        assert true in verdicts and false in verdicts
+      end
     end
 
     test "say what's missing", ctx do

@@ -37,4 +37,22 @@ defmodule CrewAgent.DiskWatchdogTest do
     DiskWatchdog.check_clones(config, fn _ -> {0, 0} end)
     refute_received {:kill_disk, _}
   end
+
+  @tag :tmp_dir
+  test "a Cloud Hypervisor box's clones are watched too", %{tmp_dir: tmp} do
+    base = Config.get()
+    config = %{base | driver: "cloud-hypervisor", data_dir: tmp}
+    Config.put(config)
+    on_exit(fn -> Config.put(base) end)
+
+    id = CrewProtocol.uuid7()
+    dir = Config.vm_dir(config, id)
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "rootfs.ext4"), :crypto.strong_rand_bytes(4096))
+    {:ok, _} = Registry.register(CrewAgent.Registry, {:vm, id}, nil)
+
+    {_, pid} = start_supervised({DiskWatchdog, name: nil, disk: fn _ -> {100, 4} end})
+    send(pid, :check)
+    assert_receive {:kill_disk, ^id}
+  end
 end
