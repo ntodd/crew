@@ -369,7 +369,7 @@ func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 	if err := createAt(vfd, "lease", 0o644, []byte(strconv.Itoa(vm.Lease.Index)+"\n"), 0, 0); err != nil {
 		return err
 	}
-	for _, name := range []string{"console.log", "fc.stderr"} {
+	for _, name := range []string{"console.log", "vmm.stderr"} {
 		if err := createAt(vfd, name, 0o640, nil, j.Owner.UID, j.Owner.GID); err != nil {
 			return err
 		}
@@ -436,7 +436,8 @@ func checkFile(fd, owner int, dev uint64, clone bool) error {
 }
 
 // RemoveJail moves the console and stderr into vms/<vm_id>/ (when it's
-// still there), then removes the jail directory.
+// still there), then removes the jail directory. fc.stderr is the
+// stderr of a VM an earlier release started, or of Firecracker's jailer.
 func (h *LinuxSys) RemoveJail(vmID string) error {
 	dir := h.Paths.JailDir(vmID)
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
@@ -446,7 +447,7 @@ func (h *LinuxSys) RemoveJail(vmID string) error {
 		defer unix.Close(vfd)
 		if jfd, err := unix.Open(dir, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0); err == nil {
 			defer unix.Close(jfd)
-			for _, name := range []string{"console.log", "fc.stderr"} {
+			for _, name := range []string{"console.log", "vmm.stderr", "fc.stderr"} {
 				_ = unix.Renameat(jfd, name, vfd, name)
 			}
 		}

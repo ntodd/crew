@@ -99,7 +99,7 @@ range's capacity less one (16,383 for a /16). `force` is a boolean.
 | `nft-verify` | | Compares the loaded rules with the shipped ones (below): `nft_mismatch` on any difference. Then checks that `site4` holds everything crew-net puts there (more is fine): `site4_not_ready` if not. Answers `site4: {egress, prefixes}`, the egress address in it if crew-vmctl knows one. It only looks. |
 | `site4` | | Refills `site4` now, as crew-net's timer does. The agent asks when it learns a new egress address. |
 | `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. Refused (`bad_request`) on a shared host, whose reboots are its operator's. |
-| `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log` and `fc.stderr` into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started, and for a jail Firecracker's jailer left on a box reprovisioned onto Cloud Hypervisor. |
+| `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log` and `vmm.stderr` (or an earlier release's `fc.stderr`) into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started, and for a jail Firecracker's jailer left on a box reprovisioned onto Cloud Hypervisor. |
 | `restart-cache` | | `systemctl restart --no-block crew-cache.service` (§20.2). |
 | `info` | | crew-vmctl's version, Cloud Hypervisor's (`cloud-hypervisor --version`, as `cloud-hypervisor`) and systemd's, for `driver_version` and the systemd ≥ 252 check; and `can_reboot`, false on a shared host, where `reboot` is refused, so the agent offers `box.restart` only where it's true. |
 
@@ -167,7 +167,7 @@ stays so.
 | `root/kernel` | A hard link to the VM's copy of the kernel |
 | `root/vm-config.json` | Cloud Hypervisor's configuration, the body of its `vm.create`, built by `start` (below). 0400, the VM's: its command line holds the guest's token. |
 | `lease` | The lease index, for `cleanup` and `list` |
-| `console.log`, `fc.stderr` | Empty, 0640, owned by the agent, which caps the console (§11.3) |
+| `console.log`, `vmm.stderr` | Empty, 0640, owned by the agent, which caps the console (§11.3). `vmm.stderr` gets Cloud Hypervisor's and `cloud-run`'s stderr. |
 | `exited.json` | The exit record, once the unit ends |
 
 ## The unit
@@ -188,7 +188,7 @@ systemd-run --unit=crew-vm-<vm_id> --collect --slice=crew-jobs.slice \
   -p "BindPaths=<jail> <jail>/root/rootfs.ext4" \
   -p RestrictAddressFamilies=AF_UNIX -p RestrictNamespaces=yes -p ProtectProc=invisible \
   -p StandardOutput=append:<jail>/console.log \
-  -p StandardError=append:<jail>/fc.stderr \
+  -p StandardError=append:<jail>/vmm.stderr \
   -p "ExecStopPost=<bin>/crew-vmctl exited <vm_id>" \
   -- <bin>/crew-vmctl cloud-run-as <200000 + lease> <200000 + lease> <vm_id>
 ```

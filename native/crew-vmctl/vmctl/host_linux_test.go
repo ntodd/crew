@@ -148,7 +148,7 @@ func TestPrepareJail(t *testing.T) {
 		filepath.Join(root, "kernel"):      {0o444, agent.UID, agent.GID, "kernel"},
 		filepath.Join(jail, "lease"):       {0o644, 0, 0, "3\n"},
 		filepath.Join(jail, "console.log"): {0o640, agent.UID, agent.GID, ""},
-		h.Paths.Stderr(vmID):               {0o640, agent.UID, agent.GID, ""},
+		filepath.Join(jail, "vmm.stderr"):  {0o640, agent.UID, agent.GID, ""},
 	} {
 		fi, err := os.Lstat(path)
 		if err != nil {
@@ -171,6 +171,21 @@ func TestPrepareJail(t *testing.T) {
 	}
 	if want := []string{"kernel", "rootfs.ext4", VMConfigFile}; !reflect.DeepEqual(names, want) {
 		t.Errorf("root/ holds %q, not %q", names, want)
+	}
+
+	// cleanup moves what the guest and the VMM wrote into vms/<vm_id>/.
+	for _, name := range []string{"console.log", "vmm.stderr"} {
+		if err = os.WriteFile(filepath.Join(jail, name), []byte(name), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = h.RemoveJail(vmID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"console.log", "vmm.stderr"} {
+		if got, err := os.ReadFile(filepath.Join(vms, name)); err != nil || string(got) != name {
+			t.Errorf("vms/<vm_id>/%s: %q, %v", name, got, err)
+		}
 	}
 }
 

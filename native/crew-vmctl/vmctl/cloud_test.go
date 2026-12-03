@@ -38,6 +38,9 @@ func TestCloudUnit(t *testing.T) {
 	if !strings.Contains(argv, "StandardOutput=append:"+p.Console(vmID)) {
 		t.Errorf("the serial console must reach console.log through the unit's appending stdout: %s", argv)
 	}
+	if !strings.Contains(argv, "StandardError=append:"+p.JailDir(vmID)+"/vmm.stderr") {
+		t.Errorf("the VMM's stderr must go to vmm.stderr in the jail: %s", argv)
+	}
 	// What placement counts, and 64 MiB to spare. The control plane adds the
 	// same numbers up: 48 from the agent and GuestMemory.page_tables_mib's
 	// 10, 41, 83 and 167.
