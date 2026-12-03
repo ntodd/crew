@@ -10,7 +10,7 @@ the build.
 |---|---|
 | S2 | Resolved before the build, by ntodd/foreman#132 (spec §24). |
 | S8 | **Mirrors (Design A).** dockerd 29.9.2 with the containerd image store (`driver-type=io.containerd.snapshotter.v1`, the default for a fresh daemon) reads `/etc/docker/certs.d/<registry>/hosts.toml` for any registry, not `/etc/containerd/certs.d` (moby#47380, since 28.0). `e2e/s8/run.sh` pulls `ghcr.io/actions/actions-runner`, `docker.io/library/alpine` and `public.ecr.aws/docker/library/busybox` through crew_cache at 10.199.0.1 from a dind daemon with crew-guest's files: the first pulls are misses, the second all hits, and a repo off the allowlist (a 404 from the cache) falls back to the registry. Mirrors get `capabilities = ["pull", "resolve"]` explicitly, since without them containerd sends pushes to the first host too. |
-| S10 | **Partly, on Flatcar rather than a hosted runner.** jailer `exec`s Firecracker: the unit's main PID is the VMM (systemd logs `Sent signal SIGKILL to main process … (firecracker)`), so no `PIDFile=` is needed. `--no-api` covers start, a guest power-off, a forced stop and a deadline kill. Whether GitHub-hosted Ubuntu runners have `/dev/kvm` is still open. Run on the M3's Flatcar 4757.2.3 arm64 VM (nested virtualization) by `native/crew-vmctl/kvm/run.sh`. |
+| S10 | **Partly, on Flatcar rather than a hosted runner.** jailer `exec`s Firecracker: the unit's main PID is the VMM (systemd logs `Sent signal SIGKILL to main process … (firecracker)`), so no `PIDFile=` is needed. `--no-api` covers start, a guest power-off, a forced stop and a deadline kill. Whether GitHub-hosted Ubuntu runners have `/dev/kvm` is still open. Run on the M3's Flatcar 4757.2.3 arm64 VM (nested virtualization) by `native/crew-vmctl/kvm/run.sh`. Linux boxes have since moved to Cloud Hypervisor, with no jailer and no `--no-api` (spec §11.3): only the `/dev/kvm` question still stands. |
 
 The other spikes are recorded here as they run.
 
@@ -55,7 +55,7 @@ The other spikes are recorded here as they run.
   `vms/<vm_id>/guest.sock`, pinned to that VM, and count as their own
   source for the bad-token limit (a socket has no peer address; when
   they shared one, one guest guessing tokens dropped every VM's guest
-  API for a minute); the null driver and Firecracker share one TCP
+  API for a minute); the null driver and Cloud Hypervisor share one TCP
   listener.
 - **The inventory** lists every live VM, then the most recently exited,
   within the protocol's 1,000; exited VMs' directories go after an hour.
@@ -91,7 +91,8 @@ The other spikes are recorded here as they run.
   and its guest sees the size (§11.6 item 2). Placement counts that
   reserve with `vmm_overhead_mib`, and a box's `max_memory_mib_per_vm`
   is checked against what the VM boots with. crew-vmctl has the same
-  formula (`vmctl.BootMiB`) and refuses an `fc.json` that differs.
+  formula (`vmctl.BootMiB`) and gives a Cloud Hypervisor guest that
+  much, rounded up to 2 MiB, from the size in `vm.json`.
 - **Timers** are recomputed from the stored timestamps when servers
   start at boot; a VM still `requested` at boot has its runner deleted
   and fails as `cp_restart`, or goes `busy` when the delete answers 422.
@@ -160,7 +161,12 @@ The other spikes are recorded here as they run.
   run's plists and env without root. Spike S3 (launchd as `_crewvm`, with
   nobody logged in, after a reboot) still needs a real install.
 
-## Firecracker driver notes
+## Linux driver notes
+
+Every Linux box runs its VMs under Cloud Hypervisor
+(`CrewAgent.Driver.CloudHypervisor`, spec §11.3). Flatcar boxes ran
+Firecracker and its jailer through Crew 0.3.2; the notes below say where
+that history still shows.
 
 - **crew-vmctl** (`native/crew-vmctl`, Go, standard library and the
   already-vendored `x/sys/unix`) is the root helper and crew-net. Its
@@ -177,9 +183,7 @@ The other spikes are recorded here as they run.
   directory are opened with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`;
   the clone must be a regular file with one link, owned by the connecting
   uid, and is hard-linked into the jail through the descriptor that was
-  checked (`AT_EMPTY_PATH`). `agent/env` is parsed for `CREW_UPLINK` and
-  `CREW_EXTRA_BLOCKED` only, never given to systemd as an
-  `EnvironmentFile`.
+  checked (`AT_EMPTY_PATH`). crew-vmctl reads nothing from `agent/env`.
 - **Each VM has its own kernel,** `vms/<id>/kernel`, a reflink of the
   image's (a copy where reflinks don't work; ~50 MB), and that's what
   crew-vmctl hard-links into the jail. The image's own can't be: §12.4's
@@ -187,29 +191,77 @@ The other spikes are recorded here as they run.
   projects, and XFS refuses hard links between projects (EXDEV). A real
   Flatcar box failed every start on it; the `:kvm` runner now sets up the
   same projects, and failed the same way before the fix.
-- **`fc.json`:** the agent writes it in Firecracker's own format with host
-  paths and the size's rate limiters (a bucket of one second's worth,
-  refilled each second; `*_mbps` limits are Mbit/s). crew-vmctl decodes
-  it against the part of the schema Crew uses, so a vsock, an initrd or
-  a second drive is refused, holds every value to `vm.json` and fixed
-  bounds, and writes the chroot's copy from what it checked, with chroot
-  paths and its own logger (`/fc.log`, `Warning`) and metrics.
-- **Where it differs from §11.3's unit, and why:**
+- **`launch.json` is all the agent hands over:** the kernel command line
+  and the size's limits (`disk_iops`, `disk_bandwidth_mbps`,
+  `net_bandwidth_mbps`), at most 8 KiB, decoded strictly, the command
+  line 1 to 2048 bytes of printable ASCII. crew-vmctl builds Cloud
+  Hypervisor's configuration from `vm.json`, the lease and its own paths,
+  and turns the limits into buckets itself, so the agent can't choose a
+  refill time or a burst. It replaced `fc.json`, which was in
+  Firecracker's schema and so carried what crew-vmctl already knew, only
+  to have each value checked against `vm.json` and the lease. A start
+  from an agent of the release before, which writes only `fc.json`, is
+  refused as `invalid_config` before anything is touched.
+- **The jail keeps Firecracker's path,** `jail/firecracker/<id>/`, so the
+  agent and boxes' data disks find jails where they always were. Its
+  `root/` holds the hard links to the clone and kernel and
+  `vm-config.json` (0400, the VM's, since the command line holds the
+  token). crew-vmctl's `cleanup` takes a jail jailer left, on a box
+  reprovisioned from Firecracker, like its own.
+- **The drop to the lease is crew-vmctl's own** (`cloud-run-as`).
+  systemd's `User=` needs a passwd entry, which lease ids deliberately
+  lack, and Flatcar has no `setpriv`. The unit starts it as root with
+  only `CAP_SETUID`, `CAP_SETGID` and `CAP_SETPCAP`; on one locked thread
+  it sets `no_new_privs`, empties the bounding and ambient sets, takes
+  `/dev/kvm`'s group as its only supplementary group, sets the lease's
+  gid and uid, clears the rest, checks all of it, and execs `cloud-run`.
+  CI runs the test that drops for real as root.
+- **Landlock covers the whole VMM.** `cloud-run` confines the thread
+  that starts Cloud Hypervisor, so every VMM thread is held to its
+  binary, the kernel, the clone, `/dev/kvm`, `/dev/net/tun`,
+  `/dev/urandom` and the tap's `tun_flags`. Cloud Hypervisor's own
+  `landlock_enable` covers only the threads that run the guest. On arm64
+  Cloud Hypervisor also copies the host's CPU cache topology into the
+  guest's device tree, reading every file under
+  `/sys/devices/system/cpu/cpu0/cache` and panicking on one it can't
+  read, so that directory is readable there when the kernel has it.
+- **The guest's memory is rounded up to 2 MiB** (`cloudMemoryMiB`). Most
+  sizes boot with an odd number of MiB, and an arm64 guest under nested
+  KVM took 14 s to its first guest API request at 2,133 MiB, against
+  1.9 s at 2,134. The extra MiB is inside what placement counts and the
+  unit's `MemoryMax`.
+- **Direct I/O, offloads on, huge pages off.** The guest has its own page
+  cache, and a second copy on the host would be charged to the job's
+  unit. Cloud Hypervisor leaves checksum and segmentation offloads off
+  unless asked, and without them a job moves about a tenth of the
+  traffic for nine times the CPU. Concurrent short-lived jobs can stall
+  on host compaction when the VMM asks for huge pages.
+- **A guest reset ends the VM.** Firecracker x86 exited when the guest
+  rebooted (`reboot=k`); Cloud Hypervisor boots it again, on a used disk
+  with a token the agent has taken back. `cloud-run` reads the VMM's
+  event monitor and kills it on the reset.
+- **Why the unit is as it is** (spec §11.3):
   - the console and stderr go to `jail/firecracker/<id>/`, not
     `vms/<id>/`. systemd opens them as root and follows symlinks, and the
     agent owns `vms/`, so a compromised agent could have had the guest's
     console appended to any file. The agent owns the two files, so it
     still caps the console, and `crew-agent.service` needs
     `/srv/crew/jail` in `ReadWritePaths` for that (the directories stay
-    root's). `cleanup` moves them into `vms/<id>/`.
+    root's). `cleanup` moves them into `vms/<id>/`, and an `fc.stderr`
+    left by a VM of an earlier release too.
   - `ExecStopPost` runs `crew-vmctl exited`, which records
     `SERVICE_RESULT`, `EXIT_CODE` and `EXIT_STATUS` before `--collect`
     drops the unit. That's how a deadline kill (`timeout`) is told from a
     power-off or a crash after the agent was down.
-  - a forced stop is `systemctl kill --kill-whom=main --signal=SIGKILL`.
-    Killing the whole unit goes through `cgroup.kill`, which on a real
-    host also killed the `ExecStopPost` forked into the cgroup a moment
-    later, and the exit record with it.
+  - a forced stop is `systemctl kill --kill-whom=main --signal=SIGKILL`,
+    which kills `cloud-run`; systemd then stops the rest of the unit, the
+    VMM with it. Killing the whole unit goes through `cgroup.kill`, which
+    on a real host also killed the `ExecStopPost` forked into the cgroup
+    a moment later, and the exit record with it.
+  - the serial port is the VMM's stdout, which systemd opens with
+    `O_APPEND`. Given a path, Cloud Hypervisor opens the file without
+    `O_APPEND` and keeps its own offset, so the console cap would leave a
+    hole of NULs behind every truncation.
 - **The packet filter** differs from §14.2's text in three places:
   - **pings are accepted to `10.199.0.1` only.** §14.2's
     `iifname "crewt*" icmp type { echo-request } … accept` takes an echo
@@ -236,10 +288,16 @@ The other spikes are recorded here as they run.
   so what crew-net loads and what's verified are one copy. In mangle it
   holds only Crew's part to the reference: `CREW-*` chains exactly, the
   jumps first in their chains, and the built-in chains' policies.
+- **The shared-host marker** (`/etc/crew-box/native-worker`) used to
+  choose the VMM as well: Cloud Hypervisor on a native worker, Firecracker
+  elsewhere. Now it only marks a host Crew doesn't own: crew-net accepts
+  the host's own forwarded traffic in Crew's forward chain and leaves the
+  host's mangle policies alone, `nft-verify` checks that variant, and
+  `reboot` is refused.
 - **crew-net is crew-vmctl:** `net-up` at boot (crew0, the filter loaded
   once, pairs for taps that exist, site4), `site4` every 10 minutes. The
   egress address reaches it as `agent/egress4`, which `CrewAgent.Site`
-  writes on Firecracker boxes.
+  writes on Linux boxes.
 - **A cleanup that fails isn't forgotten** (`CrewAgent.VMs.Cleanup`).
   `driver.cleanup/1` may now return an error (the behaviour's spec said
   `:ok` only). When it does, `vm.exited` says `cleanup: "error"`,
@@ -257,7 +315,9 @@ The other spikes are recorded here as they run.
   holds (`list`: units, and jails with the lease each recorded) for VMs
   with no live or pending record here, holding each such orphan's lease
   until its cleanup works; the jail is the record, so a failed cleanup
-  or a failed `list` is simply tried again.
+  or a failed `list` is simply tried again. After a reprovision from
+  Firecracker, the same path finishes the VMs the reboot ended and takes
+  their jails.
 - **A lease is one jail's,** on crew-vmctl's side too: `tap-add` refuses
   a lease any VM's jail records (`lease_in_use`), and `cleanup` leaves a
   pair and tap another jail records, so a mistake in the agent's
@@ -291,19 +351,20 @@ The other spikes are recorded here as they run.
   `/usr/share/baselayout` copies, or an `/etc/subuid`/`/etc/subgid`
   range.
 - **`alive?` and `stats`** read the unit's cgroup
-  (`/sys/fs/cgroup/system.slice/crew-vm-<id>.service`): alive while it
-  exists, which is until systemd is done with the unit, exit record
-  included; CPU from `cpu.stat` deltas, memory from `memory.current`.
-  Neither needs a root call.
+  (`/sys/fs/cgroup/crew.slice/crew-jobs.slice/crew-vm-<id>.service`):
+  alive while it exists, which is until systemd is done with the unit,
+  exit record included; CPU from `cpu.stat` deltas, memory from
+  `memory.current`. Neither needs a root call.
 - **The console cap** runs in the agent every second: past 8 MiB the file
   keeps its first 4 MiB, a fixed-width marker counting what was dropped
   and a rolling last 4 MiB, rewritten in place (systemd appends with
   `O_APPEND`). Output written between reading the tail and truncating is
   lost.
-- **arm64 guests boot with `console=ttyS0`,** not §13.3's `ttyAMA0`:
-  Firecracker's serial port is an 8250 UART on arm64 too, and with
-  `ttyAMA0` the kernel found no console for init. Firecracker adds
-  `pci=off` itself on arm64, which the kernel doesn't know there.
+- **arm64 guests boot with `console=ttyAMA0`:** Cloud Hypervisor's serial
+  port there is a PL011, and `net.ifnames=0` keeps its PCI NIC `eth0`.
+  Under Firecracker they booted with `console=ttyS0`, not §13.3's
+  `ttyAMA0` as it then read: Firecracker's serial port is an 8250 UART on
+  arm64 too, and with `ttyAMA0` the kernel found no console for init.
 - **Requirements** are reported as features (`kvm`, `tun`, `cgroup2`,
   `xfs_reflink`, `systemd` for 252 or newer, plus `rate_limits`);
   `firewall_ok` is the last `nft-verify`, at start and every 60 s. When
@@ -311,25 +372,30 @@ The other spikes are recorded here as they run.
   at once rather than at its next minute: a box that joined while the
   egress address was still being learned showed "Firewall not verified"
   for up to a minute after it was.
-  `driver_version` is Firecracker's and crew-vmctl's, from crew-vmctl's
-  `info` verb, which also gives systemd's version.
-- **`box.restart`** goes through `crew-vmctl reboot` on Firecracker
-  boxes, and `box.reboot` reports `can_restart: true` there.
-- **Firecracker 1.17.0** is pinned in `native/crew-vmctl/firecracker.env`
-  by its release tarballs' SHA-256s (the newest release; 6.18 guests
-  need 1.16.1 or newer).
-- **Measured** on the M3's Flatcar VM (arm64, nested): crew-guest fetches
-  its payload about 1.9 s after `vm.start`; a forced stop's `vm.exited`
-  comes about 1.2 s after `vm.stop`, mostly the agent's 1 s poll.
+  `driver_version` is `cloud-hypervisor <version>, crew-vmctl <version>`,
+  from crew-vmctl's `info` verb, which also gives systemd's version and
+  `can_reboot`.
+- **`box.restart`** goes through `crew-vmctl reboot` where `info` says
+  `can_reboot` (a Flatcar box), and `box.reboot` reports `can_restart`
+  from it. A native worker's shared host refuses both.
+- **Cloud Hypervisor v54.1** is pinned for both arches: x86_64 by
+  Foreman's manifest at the commit `fetch-cloud-hypervisor.sh` names,
+  aarch64 by `packaging/release/cloud-hypervisor-aarch64.sha256`, and the
+  fetch fails if they name different versions. Firecracker 1.17.0 was
+  pinned in `native/crew-vmctl/firecracker.env` through 0.3.2.
+- **Measured** on the M3's Flatcar VM (arm64, nested), under Firecracker:
+  crew-guest fetched its payload about 1.9 s after `vm.start`; a forced
+  stop's `vm.exited` came about 1.2 s after `vm.stop`, mostly the agent's
+  1 s poll.
 - **What root runs comes from `root/current/bin`,** not §11.3's
-  `agent/current/bin`: the agent can write `/srv/crew/agent` (it updates
-  itself there, §20.2), so a compromised agent could have replaced
-  crew-vmctl, jailer or Firecracker. The box's Ignition installs a
-  release's root-run files into a root-owned `/srv/crew/root/<version>`
-  with a `current` link, and refuses units that name `agent/`; the
-  units, crew-vmctl's paths (a constant, not a setting) and a test say
-  `root/current/bin`. How an agent update reaches `root/` is the
-  updater's (§20.2), still to build.
+  `agent/current/bin` as the spec first had it: the agent can write
+  `/srv/crew/agent` (it updates itself there, §20.2), so a compromised
+  agent could have replaced crew-vmctl or the VMM. The box's Ignition
+  installs a release's root-run files into a root-owned
+  `/srv/crew/root/<version>` with a `current` link, and refuses units
+  that name `agent/`; the units, crew-vmctl's paths (a constant, not a
+  setting) and a test say `root/current/bin`. An agent update reaches
+  `root/` through `crew-root-install` (see "Update notes").
 - **Tested on a real VM by the conformance suite** (see "Conformance
   results"): a graceful stop through the guest API, the network matrix
   of items 4 and 5, and the console cap against a guest that floods its
@@ -749,10 +815,12 @@ The other spikes are recorded here as they run.
   Boxes download from the GitHub release; with `CREW_DEV=1` and the file
   here, from `/agent/releases/:version/:target/:file`.
 - **What the agent tarball must hold:** `bin/crew_agent` (an Elixir
-  release, `start`), `bin/crew-vmctl`, `bin/jailer`, `bin/firecracker`,
+  release, `start`), `bin/crew-vmctl`, `bin/cloud-hypervisor`,
   `etc/nft.conf`, `etc/connlimit.rules`, and crew-vmctl's five units in
   `etc/systemd/` (`native/crew-vmctl/etc/systemd`); the cache's,
   `bin/crew_cache`. The install refuses a release without any of them.
+  Releases up to 0.3.2 carried `bin/jailer` and `bin/firecracker`
+  instead, and only linux-amd64's had `bin/cloud-hypervisor`.
 - **On the data disk:** `/srv/crew/agent/<version>/` is the agent
   tarball and `<version>/cache/` the cache's, both root's and read-only;
   `agent/current` points at the version, `agent/env` is root's 0600.
@@ -765,7 +833,7 @@ The other spikes are recorded here as they run.
   the agent owns `agent/` (to update itself, §20.2), so it could rename
   `current` to a release of its own. `crew-agent-install` stages the
   tarballs in `root/` (root's 0755, as `/srv/crew` is), checks them, and
-  copies `bin/crew-vmctl`, `bin/jailer`, `bin/firecracker`, the ruleset
+  copies `bin/crew-vmctl`, `bin/cloud-hypervisor`, the ruleset
   and the units there, with the units' `agent/current/bin/` rewritten to
   `root/current/bin/` (a unit still naming `agent/` refuses the
   release). `crew-root-units` copies the units into `/etc/systemd/system`
@@ -775,11 +843,40 @@ The other spikes are recorded here as they run.
   the boot's transaction. A rollback moves `root/current` with
   `agent/current`. An update's root half gets to `root/` through
   `crew-root-install` (see "Update notes").
-- **What's still the agent's to change:** crew-vmctl's `Paths.bin`
-  names `agent/current/bin` for jailer, Firecracker and the VM unit's
-  `ExecStopPost=crew-vmctl exited`, so root (systemd-run, jailer before
-  it drops to the VM's uid) still runs those from `agent/`. The copies
-  are in `root/current/bin` for when it points there.
+- **Every boot but the first runs `crew-agent-upgrade`,** which runs
+  `agent-install.sh` again. With an agent installed, the script installs
+  the Ignition's release only when it's newer than both the agent's
+  `current` and root's version floor, and otherwise prints the installed
+  version and exits. So a reprovision moves a box onto the release its
+  Ignition brings, which the old OS disk's scripts couldn't have
+  installed (they look for Firecracker and jailer in a release),
+  and `release.env`, which stays on the OS disk while the box updates
+  itself past it, never takes the box back. After a move it removes
+  `previous` (the old release can't run on the box as it's now set
+  up), `update-pending` and `crashes`, and sets
+  `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the
+  rest. Downloads are retried for up to five minutes, since the network
+  may still be coming up; a failed upgrade leaves the box on what it has
+  and the next boot tries again. `FlatcarInstallTest` runs the script
+  against a Firecracker box's data disk.
+- **The reprovision Ignition carries a release** (`release.env`), the
+  newest this control plane has for the arch, when it has one, and the
+  box page names the version. It also offers `flatcar-reset` to reprovision
+  a `linux-metal` box, or a `linux-vm` built by hand, in place over SSH.
+  A launcher's VM is reimaged instead, since the launcher's own Ignition
+  would win.
+- **`crew-jobs.slice`** is the Ignition's: `MemorySwapMax=0` and no
+  CPU or memory limit, since placement keeps a Flatcar box's reserve for
+  the host. A native worker's, which `crew-worker-enroll` writes, caps
+  both at the operator's budget.
+- **Boxes still on Firecracker** (`Box.firecracker?/1`: what the agent
+  reports, or before a report the driver it was accepted with) get no
+  agent updates, and a pin is refused: their agent refuses a release
+  without Firecracker, and their OS disk's scripts would install
+  Firecracker's root half. Deployment lists them under **Boxes to
+  reprovision**, and each box page says so and offers its Ignition. Once
+  a reprovisioned box reports `cloud-hypervisor`, the changed driver
+  waits for an admin's approval like any other.
 - **crew-net's shipped units have an ordering cycle:** `crew-net.service`
   (default dependencies, so after `basic.target`) is `Before=` the socket,
   which (also with defaults) is before `sockets.target` and so before
@@ -1147,7 +1244,7 @@ plane, `CrewAgent.Updater` on the agent, `crew-root-install` and
   and `installed_at`. A tarball may hold only plain relative files and
   directories: no `..`, nothing absolute, no links of any kind (so
   `build-darwin.sh` refuses a release with links). It must hold what the
-  box runs: on Linux the agent, crew-vmctl, jailer, Firecracker, the
+  box runs: on Linux the agent, crew-vmctl, Cloud Hypervisor, the
   ruleset, the five units and crew_cache; on a Mac the agent, crew-vz,
   crew-launch and the sandbox profile.
 - **The waits** come after the release is unpacked beside the current
@@ -1177,7 +1274,7 @@ plane, `CrewAgent.Updater` on the agent, `crew-root-install` and
     of the install and the process's start) restarted with each one; now
     the start after the 5 minutes, or the watchdog every 30 s, rolls it
     back. A host reboot (another boot id) starts the 5 minutes again. On
-    a Mac the agent switches back itself and exits 1. On a Firecracker
+    a Mac the agent switches back itself and exits 1. On a Linux
     box root's half has to move too, so it exits 75, which
     `crew-agent.service` doesn't restart (`RestartPreventExitStatus=75`):
     the unit fails, and the rollback unit runs.
@@ -1354,7 +1451,8 @@ instead: its Ignition booted on this Mac, and `CREW_CONFORMANCE_CACHE_MAC`
 set the agent up as `--cache-vm` does. All 8 tests passed; item 4's
 pulls went through it (`public.ecr.aws` 9 misses, then 9 hits).
 
-**firecracker,** on a Flatcar box (an XFS `/srv/crew`):
+**cloud-hypervisor,** on a Linux host with KVM, x86_64 or aarch64 (an
+XFS `/srv/crew` that isn't a real box's):
 
 ```sh
 sudo CREW_REAL_IMAGE_DIR=/srv/crew/conformance-image \
@@ -1364,7 +1462,12 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/conformance-image \
 
 `--conformance` runs the suite instead of `:kvm`, with crew_cache up
 on 10.199.0.1 (`cache.sh`), and takes it all down after;
-`CREW_CONFORMANCE_ONLY=<name>` runs one test.
+`CREW_CONFORMANCE_ONLY=<name>` runs one test. The host is set up as a
+Flatcar box by default; `--shared-host` sets it up as a native worker's
+shared host for the run (a disposable host only). Until Linux boxes
+moved to Cloud Hypervisor the same command ran `firecracker`, and
+`--cloud-hypervisor` chose a native worker; that flag is now the same
+as `--conformance`.
 
 **Targets:** each must-not-reach target was checked open from the host
 first (a refusal only means something against an open port): the
@@ -1377,7 +1480,12 @@ blocked resolvers, IPv6 (re-enabled by root in the guest: multicast,
 link-local and global), spoofed sources (another VM's lease and an
 unused one) and 2100 connections at once.
 
-### Results (2026-11-04)
+### Results under Firecracker (2026-11-04)
+
+These runs are the record from before Linux boxes moved to Cloud
+Hypervisor: the `firecracker` column is Firecracker 1.17.0 under its
+jailer, the setup Flatcar boxes ran through Crew 0.3.2. The findings
+and gaps after the table come from these runs.
 
 Both suites ran again in full on 2026-11-05, after the memory fix
 below: every item passes on both drivers (8 of 8 tests each).
@@ -1449,3 +1557,7 @@ a job, Docker started. The real runner can't listen without GitHub.
 - **x86_64** (item 7 asks for both): no x86_64 host here.
 - **Spoofed packets are dropped before conntrack:** the guest sees
   nothing come back; where they were dropped isn't inspected.
+
+### Results under Cloud Hypervisor
+
+<!-- Cloud Hypervisor conformance results go here, from the hardware run. -->
