@@ -14,8 +14,8 @@
 #   /srv/crew/agent/current -> <version>
 #   /srv/crew/agent/env                 the agent's settings (0600)
 #   /srv/crew/root/<version>/           what root runs: bin/crew-vmctl,
-#                                       bin/jailer, bin/firecracker, etc/
-#                                       (the ruleset and crew-vmctl's units)
+#                                       bin/cloud-hypervisor, etc/ (the
+#                                       ruleset and crew-vmctl's units)
 #   /srv/crew/root/current -> <version>
 #
 # The agent owns agent/ (it updates itself, §20.2), so root never runs
@@ -92,10 +92,10 @@ tar -xzf "$tmp/agent.tar.gz" -C "$new" --no-same-owner
 tar -xzf "$tmp/cache.tar.gz" -C "$new/cache" --no-same-owner
 
 # What the agent tarball holds (native/crew-vmctl's README): the agent,
-# crew-vmctl, Firecracker's jailer and VMM, the ruleset and the units;
-# the cache's, crew_cache. The root half is copied out of the agent's
-# release: the binaries root runs, the ruleset, and the units pointed at
-# root/current (lib.sh's root_half, which root-install.sh uses too).
+# crew-vmctl, Cloud Hypervisor, the ruleset and the units; the cache's,
+# crew_cache. The root half is copied out of the agent's release: the
+# binaries root runs, the ruleset, and the units pointed at root/current
+# (lib.sh's root_half, which root-install.sh uses too).
 [ -x "$new/cache/bin/crew_cache" ] || fail "the release has no cache/bin/crew_cache"
 priv="$tmp/root"
 root_half "$new" "$priv" || fail "$why"
@@ -123,11 +123,7 @@ if [ ! -s "$agent/env" ] || [ -n "$CREW_JOIN_TOKEN" ]; then
     echo "CREW_URL=$CREW_AGENT_SOCKET_URL"
     echo "CREW_BOX_NAME=$CREW_BOX_NAME"
     echo "CREW_DATA_DIR=$data"
-    if [ "$CREW_BOX_TYPE" = linux-native ]; then
-      echo "CREW_DRIVER=cloud-hypervisor"
-    else
-      echo "CREW_DRIVER=firecracker"
-    fi
+    echo "CREW_DRIVER=cloud-hypervisor"
     echo "CREW_CACHE_MGMT_URL=http://127.0.0.1:7780"
     echo "CREW_RELEASE_PUBLIC_KEY=$CREW_RELEASE_PUBLIC_KEY"
     if [ "${CREW_DEV:-}" = 1 ]; then echo "CREW_DEV=1"; fi

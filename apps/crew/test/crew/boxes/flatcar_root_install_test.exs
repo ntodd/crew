@@ -140,8 +140,11 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     new = Path.join(ctx.data, "root/0.4.0")
     assert File.read!(Path.join(new, "bin/crew-vmctl")) =~ "crew-vmctl 0.4.0"
 
-    for f <- ~w(bin/jailer bin/firecracker etc/nft.conf etc/connlimit.rules),
+    for f <- ~w(bin/cloud-hypervisor etc/nft.conf etc/connlimit.rules),
         do: assert(File.exists?(Path.join(new, f)), f)
+
+    # Every Linux box runs Cloud Hypervisor; the release's Firecracker stays in agent/.
+    for f <- ~w(bin/jailer bin/firecracker), do: refute(File.exists?(Path.join(new, f)), f)
 
     for unit <- vmctl_units() do
       text = File.read!(Path.join([new, "etc/systemd", unit]))

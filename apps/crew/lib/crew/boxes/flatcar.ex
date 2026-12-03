@@ -936,9 +936,9 @@ defmodule Crew.Boxes.Flatcar do
 
   # An agent update's root half (§10.8, §20.2): the agent stages the
   # tarballs and a request in agent/update/, and root installs crew-vmctl,
-  # Firecracker, the ruleset and the units from them, checked against its
-  # own copy of the release key. PathExists, so a request made before a
-  # reboot is still acted on; the script takes it, so it can't loop.
+  # Cloud Hypervisor, the ruleset and the units from them, checked against
+  # its own copy of the release key. PathExists, so a request made before
+  # a reboot is still acted on; the script takes it, so it can't loop.
   # Not ordered after crew-quota: a path unit comes before paths.target,
   # and so before basic.target, which crew-quota comes after. The service
   # it starts is.

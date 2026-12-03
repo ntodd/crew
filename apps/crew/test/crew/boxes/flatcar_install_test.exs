@@ -98,7 +98,9 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     assert env =~ "CREW_JOIN_TOKEN=cj_install-test-token\n"
     assert env =~ "CREW_BOX_NAME=m3max\n"
     assert env =~ "CREW_DATA_DIR=#{ctx.data}\n"
-    assert env =~ "CREW_DRIVER=firecracker\n"
+    # Every Linux box runs Cloud Hypervisor, Flatcar's too.
+    assert env =~ "CREW_DRIVER=cloud-hypervisor\n"
+    refute env =~ "firecracker"
     # The box cache (crew-cache.service) is managed on loopback (§15.8).
     assert env =~ "CREW_CACHE_MGMT_URL=http://127.0.0.1:7780\n"
     assert env =~ "CREW_RELEASE_PUBLIC_KEY=#{Base.encode64(ctx.key.public)}\n"
@@ -120,12 +122,16 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     root = Path.join(ctx.data, "root")
     assert {:ok, "0.3.0"} = File.read_link(Path.join(root, "current"))
 
-    for f <- ~w(bin/crew-vmctl bin/jailer bin/firecracker) do
+    for f <- ~w(bin/crew-vmctl bin/cloud-hypervisor) do
       assert File.read!(Path.join([root, "0.3.0", f])) ==
                File.read!(Path.join([ctx.data, "agent/0.3.0", f]))
 
       assert Bitwise.band(File.stat!(Path.join([root, "0.3.0", f])).mode, 0o022) == 0, f
     end
+
+    # The release still carries Firecracker; root runs only the VMM it uses.
+    assert File.exists?(Path.join(ctx.data, "agent/0.3.0/bin/firecracker"))
+    assert Enum.sort(File.ls!(Path.join(root, "0.3.0/bin"))) == ["cloud-hypervisor", "crew-vmctl"]
 
     assert File.read!(Path.join(root, "0.3.0/etc/nft.conf")) =~ "table inet crew"
     assert File.exists?(Path.join(root, "0.3.0/etc/connlimit.rules"))
@@ -141,6 +147,25 @@ defmodule Crew.Boxes.FlatcarInstallTest do
         assert line =~ ~r{=/srv/crew/root/current/bin/crew-vmctl }, "#{unit}: #{line}"
       end
     end
+  end
+
+  # A release from before Cloud Hypervisor: Flatcar boxes no longer run
+  # Firecracker, whatever the box's marker files say.
+  test "refuses a release without Cloud Hypervisor", ctx do
+    entries =
+      Enum.reject(agent_entries("0.3.0"), fn {path, _} -> path == "bin/cloud-hypervisor" end)
+
+    bytes = tarball(entries)
+    File.write!(ctx.files["agent"].path, bytes)
+    sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+    sig = CrewProtocol.Auth.sign_release("0.3.0", "linux-arm64", sha, ctx.key.private)
+    files = ctx.files |> put_in(["agent", :sha256], sha) |> put_in(["agent", :signature], sig)
+    etc = render_etc(ctx.root, ctx.key, release(files))
+
+    assert {out, 1} = install(etc, ctx.data)
+    assert out =~ "the release has no bin/cloud-hypervisor"
+    refute File.exists?(Path.join(ctx.data, "agent/current"))
+    refute File.exists?(Path.join(ctx.data, "root/current"))
   end
 
   test "refuses a release without crew-vmctl's units", ctx do

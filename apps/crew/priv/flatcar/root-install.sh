@@ -9,8 +9,8 @@
 # tarballs into a directory of its own, checks each against the SHA-256
 # the request names and its ed25519 signature against the release key
 # the Ignition wrote (/etc/crew-box/release-key.pem), and then, as the
-# first install does (lib.sh's root_half), puts crew-vmctl, jailer,
-# Firecracker, the ruleset and crew-vmctl's units in root/<version>. It
+# first install does (lib.sh's root_half), puts crew-vmctl, Cloud
+# Hypervisor, the ruleset and crew-vmctl's units in root/<version>. It
 # moves root/current, puts the units in place (root-units.sh), and loads
 # the packet filter again if the ruleset changed. The agent then moves
 # its own current, restarts crew-cache and exits.

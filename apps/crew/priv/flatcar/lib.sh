@@ -123,17 +123,14 @@ check_release() {
 root_units="crew-vmctl.socket crew-vmctl@.service crew-net.service crew-net-site4.service crew-net-site4.timer"
 
 # root_half <release> <out>: what root runs, copied out of an unpacked
-# agent tarball: crew-vmctl, jailer and Firecracker, the ruleset, and
-# crew-vmctl's units pointed at /srv/crew/root/current. Fails, saying why
-# in $why, when the release lacks any of it or a unit would run anything
-# from the agent's directory.
+# agent tarball: crew-vmctl and Cloud Hypervisor (every Linux box's VMM;
+# the Firecracker and jailer a release may still carry stay behind), the
+# ruleset, and crew-vmctl's units pointed at /srv/crew/root/current.
+# Fails, saying why in $why, when the release lacks any of it or a unit
+# would run anything from the agent's directory.
 # shellcheck disable=SC2034 # $why is for the scripts that source this
 root_half() {
-  if [ -f "${CREW_BOX_ETC:-/etc/crew-box}/native-worker" ]; then
-    bins="crew-vmctl cloud-hypervisor"
-  else
-    bins="crew-vmctl jailer firecracker"
-  fi
+  bins="crew-vmctl cloud-hypervisor"
   for b in crew_agent $bins; do
     if [ ! -x "$1/bin/$b" ]; then
       why="the release has no bin/$b"
