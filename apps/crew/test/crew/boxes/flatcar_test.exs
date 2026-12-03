@@ -659,6 +659,45 @@ defmodule Crew.Boxes.FlatcarTest do
       assert release =~ ~s(CREW_DEV="1")
     end
 
+    # Nothing else installs at boot: crew-agent-install is crew-provision's,
+    # and skips an installed agent. A reprovision's release is installed
+    # here, before anything runs the agent's or root's half, if it's newer
+    # than the data disk's (agent-install.sh decides).
+    for {name, config} <- [
+          provision: quote(do: ignition()),
+          reprovision: quote(do: reprovision(release: @opts.release, url: @opts.url))
+        ] do
+      test "moves an installed agent to a newer release at boot (#{name})" do
+        config = unquote(config)
+        assert unit(config, "crew-agent-upgrade.service")["enabled"]
+        upgrade = body(config, "crew-agent-upgrade.service")
+
+        for line <- [
+              "Type=oneshot",
+              "RemainAfterExit=yes",
+              "ExecStart=/bin/sh /etc/crew-box/agent-install.sh",
+              "RequiresMountsFor=/srv/crew",
+              "After=network-online.target crew-quota.service tailscaled.service",
+              "ConditionPathExists=/etc/crew-box/release.env",
+              "ConditionPathExists=/srv/crew/agent/current",
+              # A first boot's install is crew-provision's.
+              "ConditionPathExists=!/etc/crew-box/provision.env",
+              "WantedBy=multi-user.target"
+            ] do
+          assert upgrade =~ line, line
+        end
+
+        [before] = Regex.run(~r/^Before=(.*)$/m, upgrade, capture: :all_but_first)
+
+        for u <- ~w(crew-root-units.service crew-net.service crew-agent.service
+                    crew-cache.service crew-root-install.service),
+            do: assert(u in String.split(before), u)
+
+        # A socket comes before basic.target, which this comes after.
+        refute upgrade =~ "crew-vmctl.socket"
+      end
+    end
+
     test "needs a release and a release key" do
       assert {:error, :no_release} = Flatcar.ignition(%{@opts | release: nil})
       assert {:error, :no_release_key} = Flatcar.ignition(%{@opts | release_key: nil})

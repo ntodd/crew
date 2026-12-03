@@ -1,8 +1,17 @@
 #!/bin/sh
 # Installs the Crew agent and crew_cache on a Flatcar box's data disk
-# (docs/crew_spec.md §12.2, §20.2), from crew-agent-install.service,
-# which crew-provision starts. Idempotent: with agent/current in place it
-# does nothing, so a reprovisioned OS disk keeps the installed agent.
+# (docs/crew_spec.md §12.2, §20.2): the first install from
+# crew-agent-install.service, which crew-provision starts, and on every
+# other boot from crew-agent-upgrade.service, before anything runs the
+# agent or root's half. A native worker's crew-worker-enroll runs it too.
+#
+# With an agent installed, it installs the release in release.env only
+# when that's newer than everything the data disk has had, and otherwise
+# does nothing. That's how a reprovision (a new OS disk, whose Ignition
+# brings a release) moves a box onto a release its old OS disk's scripts
+# couldn't install, a Firecracker box onto Cloud Hypervisor; and since
+# release.env stays on the OS disk while the box updates itself, it
+# never takes a box back.
 #
 # The tarballs come from the URLs in the Ignition (the GitHub release's;
 # the control plane's in development). Each must match its SHA-256 and
@@ -47,11 +56,25 @@ CREW_JOIN_TOKEN=""
 if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
 
 agent="$data/agent"
+root_dir="$data/root"
+
+# Newer than the agent's current release and than root's floor (lib.sh),
+# which stays at the newest release root installed when an admin allows
+# a downgrade: one the box has never had.
+from=""
 if [ -e "$agent/current" ]; then
   installed=$(readlink "$agent/current" || true)
-  release_version "$installed" || installed="not a release"
-  say "the agent is installed ($installed)"
-  exit 0
+  floor=$(version_floor "$root_dir" 2>/dev/null) || floor=$installed
+  if release_version "$installed" && release_version "$floor" && release_version "$CREW_VERSION" &&
+    version_before "$installed" "$CREW_VERSION" && version_before "$floor" "$CREW_VERSION"; then
+    from=$installed
+  else
+    release_version "$installed" || installed="not a release"
+    # The journal's alone: this runs at every boot, and a launcher
+    # following the consoles takes "crew-box: the agent ..." as the end.
+    echo "the agent is installed ($installed)"
+    exit 0
+  fi
 fi
 
 release_version "$CREW_VERSION" || fail "the release version in release.env isn't one"
@@ -61,7 +84,15 @@ case "$CREW_TARGET" in linux-amd64 | linux-arm64) ;; *) fail "the target '$CREW_
 root=""
 if [ "$(id -u)" -eq 0 ]; then root=1; fi
 
-root_dir="$data/root"
+# At boot the network may still be coming up, and in development the
+# URLs are the control plane's, over the tailnet: an upgrade waits for
+# them a while (and a box whose upgrade fails starts on what it has).
+retry="--retry 5 --retry-delay 2"
+if [ -n "$from" ]; then
+  say "moving the agent from $from to $CREW_VERSION"
+  retry="--connect-timeout 20 --retry 20 --retry-delay 5 --retry-max-time 300 --retry-all-errors"
+fi
+
 mkdir -p "$root_dir"
 if [ -n "$root" ]; then chown root:root "$root_dir"; fi
 chmod 0755 "$root_dir"
@@ -76,7 +107,8 @@ trap 'rm -rf "$tmp"' EXIT
 # fetch <name> <url> <sha256> <signature>
 fetch() {
   say "downloading the $1 $CREW_VERSION ($CREW_TARGET)"
-  curl -fsSL --retry 5 --retry-delay 2 -o "$tmp/$1.tar.gz" "$2" </dev/null ||
+  # shellcheck disable=SC2086 # $retry is curl's options
+  curl -fsSL $retry -o "$tmp/$1.tar.gz" "$2" </dev/null ||
     fail "couldn't download the $1 from $2"
   check_release "$1" "$tmp/$1.tar.gz" "$CREW_VERSION" "$CREW_TARGET" "$3" "$4" \
     "$etc/release-key.pem" "$tmp" || fail "$why ($CREW_RELEASE_KEY_FINGERPRINT)"
@@ -112,13 +144,21 @@ rm -rf "$dest" "${root_dir:?}/${CREW_VERSION:?}"
 mv "$priv" "$root_dir/$CREW_VERSION"
 mv "$new" "$dest"
 relink "$root_dir" current "$CREW_VERSION"
-rm -f "$root_dir/previous" "$agent/previous" "$agent/update-pending"
+# Nothing to roll back to, after an upgrade as after a first install: the
+# release it replaced may not run as the box is set up now (a Firecracker
+# release, with the driver below), and no update of the agent's is in
+# flight.
+rm -f "$root_dir/previous" "$agent/previous" "$agent/update-pending" "$agent/crashes"
 
 # The agent's settings (§21.2). systemd reads them as root; the agent
 # never needs to. Written in root's directory and renamed into agent/,
-# which is the agent's: nothing it put there is written through.
-if [ ! -s "$agent/env" ] || [ -n "$CREW_JOIN_TOKEN" ]; then
-  umask 077
+# which is the agent's: nothing it put there is written through, and
+# root reads them only from a plain file, never through a link. A first
+# install (or a join token) writes them whole. Otherwise they're the
+# box's, and only the driver is this script's to set: Cloud Hypervisor,
+# on every Linux box (a Firecracker box's say firecracker).
+umask 077
+if [ -n "$CREW_JOIN_TOKEN" ] || [ -L "$agent/env" ] || [ ! -f "$agent/env" ] || [ ! -s "$agent/env" ]; then
   {
     echo "CREW_URL=$CREW_AGENT_SOCKET_URL"
     echo "CREW_BOX_NAME=$CREW_BOX_NAME"
@@ -129,6 +169,17 @@ if [ ! -s "$agent/env" ] || [ -n "$CREW_JOIN_TOKEN" ]; then
     if [ "${CREW_DEV:-}" = 1 ]; then echo "CREW_DEV=1"; fi
     if [ -n "$CREW_JOIN_TOKEN" ]; then echo "CREW_JOIN_TOKEN=$CREW_JOIN_TOKEN"; fi
   } > "$tmp/env"
+else
+  awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
+    { print }
+    END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' "$agent/env" > "$tmp/env"
+  if cmp -s "$tmp/env" "$agent/env"; then
+    rm -f "$tmp/env"
+  else
+    say "set CREW_DRIVER=cloud-hypervisor in the agent's settings"
+  fi
+fi
+if [ -f "$tmp/env" ]; then
   if [ -n "$root" ]; then chown root:root "$tmp/env"; fi
   chmod 0600 "$tmp/env"
   mv -f "$tmp/env" "$agent/env"

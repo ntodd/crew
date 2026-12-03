@@ -56,17 +56,25 @@ version_before() {
   }'
 }
 
+# version_floor <root dir>: prints the newest release root has installed,
+# below which it installs nothing without an administrator's say-so
+# (record_version_floor). Boxes from before the floor start at the
+# version their root-owned current link names. Fails when root has
+# installed nothing.
+version_floor() {
+  if [ -f "$1/version-floor" ]; then
+    cat "$1/version-floor"
+  elif [ -L "$1/current" ]; then
+    readlink "$1/current"
+  else
+    return 1
+  fi
+}
+
 # Called only after verifying both release archives, before changing root/current.
-# Existing boxes start at the version their root-owned current link names.
 record_version_floor() {
   _floor_file="$1/version-floor"
-  if [ -f "$_floor_file" ]; then
-    _floor=$(cat "$_floor_file")
-  elif [ -L "$1/current" ]; then
-    _floor=$(readlink "$1/current")
-  else
-    _floor=$2
-  fi
+  _floor=$(version_floor "$1") || _floor=$2
   release_version "$_floor" || return 1
   if version_before "$2" "$_floor"; then
     [ "$(cat "$3/allow-downgrade" 2>/dev/null)" = "$2" ] || return 1

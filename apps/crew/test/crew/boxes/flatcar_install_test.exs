@@ -247,6 +247,160 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     assert out =~ "the agent's signature doesn't verify"
   end
 
+  # A reprovision's Ignition brings a release (release.env), and the box
+  # moves to it at boot (crew-agent-upgrade) when it's newer than anything
+  # the data disk has had: how a Firecracker box, whose old OS disk can't
+  # install a release without Firecracker, gets onto Cloud Hypervisor.
+  # release.env stays on the OS disk and this runs at every boot, so it
+  # never takes a box back.
+  describe "a reprovision's release" do
+    @old_settings "CREW_URL=wss://crew.tail1234.ts.net/agent/websocket\n" <>
+                    "CREW_BOX_NAME=m3max\n" <>
+                    "CREW_DRIVER=firecracker\n" <>
+                    "CREW_CACHE_MGMT_URL=http://127.0.0.1:7780\n" <>
+                    "CREW_LOG_LEVEL=debug\n"
+
+    # A box an older release's scripts installed: the agent and root's half
+    # at `version`, root running jailer and Firecracker, the settings
+    # saying so, and an update that never joined.
+    defp firecracker_box(ctx, version) do
+      files =
+        write_release(Path.join(ctx.root, "rel-#{version}"), ctx.key, version, "linux-arm64")
+
+      etc = render_etc(ctx.root, ctx.key, release(files, %{version: version}))
+      assert {_, 0} = install(etc, ctx.data)
+
+      bin = Path.join(ctx.data, "root/#{version}/bin")
+      File.rm!(Path.join(bin, "cloud-hypervisor"))
+      for b <- ~w(jailer firecracker), do: File.write!(Path.join(bin, b), "#!/bin/sh\n")
+
+      agent = Path.join(ctx.data, "agent")
+      File.write!(Path.join(agent, "env"), @old_settings)
+      File.ln_s!("0.1.0", Path.join(agent, "previous"))
+      File.ln_s!("0.1.0", Path.join(ctx.data, "root/previous"))
+      File.write!(Path.join(agent, "update-pending"), ~s({"version":"#{version}"}))
+      agent
+    end
+
+    defp reprovision_etc(ctx, files \\ nil) do
+      render_etc(ctx.root, ctx.key, release(files || ctx.files), %{
+        mode: :reprovision,
+        join_token: nil
+      })
+    end
+
+    test "moves a Firecracker box onto a newer release, and onto Cloud Hypervisor", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = reprovision_etc(ctx)
+      refute File.exists?(Path.join(etc, "provision.env"))
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: moving the agent from 0.2.0 to 0.3.0"
+      assert out =~ "crew-box: installed the agent 0.3.0"
+
+      root = Path.join(ctx.data, "root")
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      assert File.read_link!(Path.join(root, "current")) == "0.3.0"
+
+      assert Enum.sort(File.ls!(Path.join(root, "0.3.0/bin"))) == [
+               "cloud-hypervisor",
+               "crew-vmctl"
+             ]
+
+      assert File.read!(Path.join(root, "version-floor")) == "0.3.0\n"
+
+      # The box's settings, with only the driver changed.
+      assert File.read!(Path.join(agent, "env")) ==
+               String.replace(@old_settings, "=firecracker", "=cloud-hypervisor")
+
+      assert Bitwise.band(File.stat!(Path.join(agent, "env")).mode, 0o777) == 0o600
+
+      # Nothing to roll back to, as after a first install: the release it
+      # left can't run as this box is set up now.
+      for link <- [Path.join(agent, "previous"), Path.join(root, "previous")],
+          do: assert({:error, _} = File.read_link(link))
+
+      refute File.exists?(Path.join(agent, "update-pending"))
+      # The release it left stays until an update prunes it.
+      assert File.dir?(Path.join(agent, "0.2.0"))
+      assert File.dir?(Path.join(root, "0.2.0"))
+
+      # The next boot finds it installed, and says so only in the journal.
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "the agent is installed (0.3.0)"
+      refute out =~ "crew-box:"
+    end
+
+    test "adds the driver to settings that lack it", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      settings = String.replace(@old_settings, "CREW_DRIVER=firecracker\n", "")
+      File.write!(Path.join(agent, "env"), settings)
+
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert File.read!(Path.join(agent, "env")) == settings <> "CREW_DRIVER=cloud-hypervisor\n"
+    end
+
+    # The agent owns agent/: root writes its own file there, and never
+    # copies what a link the agent left points at.
+    test "replaces settings the agent swapped for a link, reading nothing through it", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      secret = Path.join(ctx.root, "root-only.env")
+      File.write!(secret, "CREW_SECRET=root-only\n")
+      File.rm!(Path.join(agent, "env"))
+      File.ln_s!(secret, Path.join(agent, "env"))
+
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data)
+      env = Path.join(agent, "env")
+      assert {:error, :einval} = File.read_link(env)
+      refute File.read!(env) =~ "root-only"
+      assert File.read!(env) =~ "CREW_DRIVER=cloud-hypervisor\n"
+      assert File.read!(secret) == "CREW_SECRET=root-only\n"
+    end
+
+    for {label, version} <- [{"the same release", "0.3.0"}, {"a newer one", "0.4.0"}] do
+      test "leaves a box on #{label} as it is", ctx do
+        files =
+          write_release(Path.join(ctx.root, "rel"), ctx.key, unquote(version), "linux-arm64")
+
+        etc = render_etc(ctx.root, ctx.key, release(files, %{version: unquote(version)}))
+        assert {_, 0} = install(etc, ctx.data)
+        env = File.read!(Path.join(ctx.data, "agent/env"))
+
+        assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+        assert out =~ "the agent is installed (#{unquote(version)})"
+        refute out =~ "downloading"
+        assert File.read_link!(Path.join(ctx.data, "agent/current")) == unquote(version)
+        assert File.read_link!(Path.join(ctx.data, "root/current")) == unquote(version)
+        assert File.read!(Path.join(ctx.data, "agent/env")) == env
+      end
+    end
+
+    # An admin took the box back to 0.2.0 (allow-downgrade), from 0.3.5:
+    # root's floor is still 0.3.5, and a release below it isn't one the
+    # box has never had.
+    test "doesn't undo a downgrade an admin allowed", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      File.write!(Path.join(ctx.data, "root/version-floor"), "0.3.5\n")
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert out =~ "the agent is installed (0.2.0)"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+    end
+
+    test "a release that doesn't check out leaves the box on the one it has", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      files = put_in(ctx.files, ["agent", :sha256], String.duplicate("0", 64))
+
+      assert {out, 1} = install(reprovision_etc(ctx, files), ctx.data)
+      assert out =~ "the agent doesn't match its SHA-256"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+      refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
+    end
+  end
+
   # crew-format-data's script, with blkid, blockdev, wipefs, mkfs.xfs and
   # udevadm stubbed. blkid finds a crew-data disk with STUB_LABELLED and
   # probes STUB_PROBE's lines on any device; blockdev's size is STUB_SIZE.

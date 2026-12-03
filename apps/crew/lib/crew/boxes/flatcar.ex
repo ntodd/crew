@@ -23,6 +23,9 @@ defmodule Crew.Boxes.Flatcar do
     plane, the agent's install from the release (checked against its
     SHA-256s and the release key the Ignition embeds), the enrollment,
     and then the secrets deleted.
+  - **Every other boot** (`crew-agent-upgrade`): the Ignition's release,
+    if it's newer than anything the data disk has had, before the agent
+    starts.
   - **The agent** (`_crewagent`) and **crew_cache** (`crewcache`) as
     §10.8 has them.
   - **crew-net and crew-vmctl** (crew0, the ruleset, site4, the root
@@ -656,10 +659,12 @@ defmodule Crew.Boxes.Flatcar do
       end
   end
 
-  # The release agent-install.sh installs, in a first boot's Ignition and
-  # in a reprovision's, which is how a box gets onto a release its old OS
-  # disk's scripts can't install (a Firecracker box onto Cloud
-  # Hypervisor). Nothing in it is secret.
+  # The release agent-install.sh installs: on a first boot, from
+  # crew-provision; on any other, from crew-agent-upgrade, only when it's
+  # newer than anything the data disk has had. So a reprovision moves the
+  # box onto it (a Firecracker box onto Cloud Hypervisor), and the file,
+  # which stays on the OS disk, never takes a box back. Nothing in it is
+  # secret.
   defp release_file(opts) do
     release = opts.release
     key = opts.release_key
@@ -829,6 +834,7 @@ defmodule Crew.Boxes.Flatcar do
       unit("crew-format-data.service", format, enabled: false),
       unit("crew-quota.service", quota()),
       unit("crew-agent-install.service", agent_install(), enabled: false),
+      unit("crew-agent-upgrade.service", agent_upgrade()),
       unit("crew-root-units.service", root_units()),
       unit("crew-root-install.path", root_install_path()),
       unit("crew-root-install.service", root_install(), enabled: false),
@@ -1009,6 +1015,41 @@ defmodule Crew.Boxes.Flatcar do
     ExecStart=/bin/sh /etc/crew-box/agent-install.sh
     StandardOutput=journal
     StandardError=journal
+    """
+  end
+
+  # Every boot but a first (crew-provision's, with its own install): the
+  # release in release.env, if it's newer than anything the data disk has
+  # had (agent-install.sh decides), before anything runs the agent's or
+  # root's half. So a reprovision moves the box onto the release its
+  # Ignition brings, which its old OS disk's scripts may not have been
+  # able to install (a Firecracker box onto Cloud Hypervisor). One that
+  # fails leaves the box on the release it has, and the next boot tries
+  # again. Not before crew-vmctl.socket: a socket comes before
+  # basic.target, which this comes after; the agent, its only client, is
+  # ordered after this.
+  defp agent_upgrade do
+    """
+    [Unit]
+    Description=Move the Crew agent to a newer release the OS disk brings
+    RequiresMountsFor=/srv/crew
+    Wants=network-online.target
+    After=network-online.target crew-quota.service tailscaled.service
+    Before=crew-root-units.service crew-net.service crew-agent.service crew-cache.service crew-root-install.service
+    ConditionPathExists=/etc/crew-box/release.env
+    ConditionPathExists=/srv/crew/agent/current
+    ConditionPathExists=!/etc/crew-box/provision.env
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/sh /etc/crew-box/agent-install.sh
+    TimeoutStartSec=30min
+    StandardOutput=journal
+    StandardError=journal
+
+    [Install]
+    WantedBy=multi-user.target
     """
   end
 
