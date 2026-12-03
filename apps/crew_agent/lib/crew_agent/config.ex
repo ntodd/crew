@@ -99,6 +99,24 @@ defmodule CrewAgent.Config do
 
   def check_url(_config), do: {:error, "CREW_URL isn't set"}
 
+  @doc ~S"""
+  The guests' architecture, "x64" or "arm64": this machine's. Tests set
+  another with the application environment's `:guest_arch`.
+  """
+  def guest_arch do
+    case Application.get_env(:crew_agent, :guest_arch) do
+      arch when arch in ["x64", "arm64"] ->
+        arch
+
+      _ ->
+        if :erlang.system_info(:system_architecture)
+           |> to_string()
+           |> String.starts_with?("aarch64"),
+           do: "arm64",
+           else: "x64"
+    end
+  end
+
   def agent_dir(%__MODULE__{data_dir: d}), do: Path.join(d, "agent")
   def vms_dir(%__MODULE__{data_dir: d}), do: Path.join(d, "vms")
   def images_dir(%__MODULE__{data_dir: d}), do: Path.join(d, "images")

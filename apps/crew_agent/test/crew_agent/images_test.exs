@@ -9,7 +9,7 @@ defmodule CrewAgent.ImagesTest do
   import Bitwise
   import CrewAgent.TestEvents
 
-  alias CrewAgent.{Config, Identity, Images}
+  alias CrewAgent.{Config, ElfFixtures, Identity, Images}
   alias CrewProtocol.Auth
 
   defmodule Files do
@@ -287,6 +287,87 @@ defmodule CrewAgent.ImagesTest do
     end
   end
 
+  # Cloud Hypervisor boots an x86-64 kernel only at its PVH entry (Xen's
+  # PHYS32_ENTRY ELF note), which guest images up to 0.3.2 don't have:
+  # a box that ran them under Firecracker still has them on disk.
+  describe "on an x86-64 Cloud Hypervisor box, a kernel without a PVH entry" do
+    setup ctx do
+      Application.put_env(:crew_agent, :guest_arch, "x64")
+      on_exit(fn -> Application.delete_env(:crew_agent, :guest_arch) end)
+      %{x64: %{ctx.config | driver: "cloud-hypervisor"}}
+    end
+
+    defp laid_out(config, kernel) do
+      id = CrewProtocol.uuid7()
+      d = Images.dir(config, id)
+      File.mkdir_p!(d)
+      File.write!(Path.join(d, "kernel"), kernel)
+      for f <- ["rootfs.ext4", "ready"], do: File.write!(Path.join(d, f), "")
+      id
+    end
+
+    test "isn't ready, and the inventory says so", ctx do
+      old = laid_out(ctx.x64, ElfFixtures.kernel(pvh: false))
+      new = laid_out(ctx.x64, ElfFixtures.kernel(pvh: true))
+
+      refute Images.ready?(ctx.x64, old)
+      assert Images.ready?(ctx.x64, new)
+
+      assert Enum.sort(Images.inventory(ctx.x64)) ==
+               Enum.sort([%{id: old, state: "failed"}, %{id: new, state: "ready"}])
+
+      assert {:error, why} = Images.usable(ctx.x64, old)
+      assert why =~ "no PVH entry"
+      assert why =~ "0.3.2"
+      assert why =~ "default"
+      assert Images.usable(ctx.x64, new) == :ok
+      assert Images.unusable(ctx.x64) == [{old, why}]
+    end
+
+    test "preparing it again reports why it failed, and downloads nothing", ctx do
+      old = laid_out(ctx.x64, ElfFixtures.kernel(pvh: false))
+
+      assert {:error, "image_unusable", message} =
+               Images.prepare(%{id: old}, ctx.x64, @fast)
+
+      assert message =~ "no PVH entry"
+      assert [%{state: "failed", error: ^message}] = image_events(old)
+      # Kept: it's the box's, and an image.remove takes it.
+      assert File.exists?(Images.kernel(ctx.x64, old))
+      refute_received {:request, _, _, _}
+    end
+
+    test "stops a prepare at the kernel, before the root filesystem", ctx do
+      f = fixture(ctx, kernel: ElfFixtures.kernel(pvh: false), arch: "x64")
+
+      assert {:error, "image_unusable", message} = Images.prepare(f.image, ctx.x64, @fast)
+      assert message =~ "no PVH entry"
+      assert_failed(ctx, f, "no PVH entry", ctx.x64)
+      assert_received {:request, "kernel", _, _}
+      refute_received {:request, "rootfs", _, _}
+    end
+
+    test "a kernel with one prepares as before", ctx do
+      f = fixture(ctx, kernel: ElfFixtures.kernel(pvh: true), arch: "x64")
+
+      assert :ok = Images.prepare(f.image, ctx.x64, @fast)
+      assert Images.ready?(ctx.x64, f.image.id)
+      assert List.last(image_events(f.image.id)).state == "ready"
+    end
+
+    # Cloud Hypervisor boots arm64's Image, which has no ELF notes.
+    test "an arm64 box takes any kernel", ctx do
+      Application.put_env(:crew_agent, :guest_arch, "arm64")
+      old = laid_out(ctx.x64, "an arm64 Image")
+      assert Images.ready?(ctx.x64, old)
+      assert Images.unusable(ctx.x64) == []
+
+      f = fixture(ctx, kernel: "an arm64 Image")
+      assert :ok = Images.prepare(f.image, ctx.x64, @fast)
+      assert Images.ready?(ctx.x64, f.image.id)
+    end
+  end
+
   test "a prepare sweeps other images' abandoned temp dirs, not a live one", ctx do
     stale = Images.tmp_dir(ctx.config, CrewProtocol.uuid7())
     live = Images.tmp_dir(ctx.config, CrewProtocol.uuid7())
@@ -375,7 +456,8 @@ defmodule CrewAgent.ImagesTest do
   # -- fixtures --------------------------------------------------------------------
 
   defp fixture(ctx, opts \\ []) do
-    kernel = :crypto.strong_rand_bytes(96 * 1024)
+    kernel = Keyword.get_lazy(opts, :kernel, fn -> :crypto.strong_rand_bytes(96 * 1024) end)
+    arch = Keyword.get(opts, :arch, "arm64")
 
     # Compressible, like a filesystem: random blocks among empty ones.
     ext4 =
@@ -390,7 +472,7 @@ defmodule CrewAgent.ImagesTest do
       Map.merge(
         %{
           "version" => "0.1.0-dev",
-          "arch" => "arm64",
+          "arch" => arch,
           "kernel_sha256" => sha(kernel),
           "kernel_size" => byte_size(kernel),
           "rootfs_sha256" => sha(zst),
@@ -415,7 +497,7 @@ defmodule CrewAgent.ImagesTest do
       command_image(%{
         "id" => CrewProtocol.uuid7(),
         "version" => "0.1.0-dev",
-        "arch" => "arm64",
+        "arch" => arch,
         "kernel" => ref(ctx, "kernel", sha(kernel), byte_size(kernel)),
         "rootfs" => ref(ctx, "rootfs", sha(zst), byte_size(zst)),
         "manifest" => Base.encode64(manifest),
@@ -459,13 +541,14 @@ defmodule CrewAgent.ImagesTest do
     |> Enum.map(& &1.payload)
   end
 
-  defp assert_failed(ctx, f, error) do
+  defp assert_failed(ctx, f, error, config \\ nil) do
+    config = config || ctx.config
     last = f.image.id |> image_events() |> List.last()
     assert %{state: "failed"} = last
     assert last.error =~ error
-    refute Images.ready?(ctx.config, f.image.id)
-    refute File.exists?(Images.dir(ctx.config, f.image.id))
-    refute File.exists?(Images.tmp_dir(ctx.config, f.image.id))
+    refute Images.ready?(config, f.image.id)
+    refute File.exists?(Images.dir(config, f.image.id))
+    refute File.exists?(Images.tmp_dir(config, f.image.id))
   end
 
   defp write_identity(config, agent_id) do

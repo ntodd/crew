@@ -38,7 +38,10 @@ defmodule CrewAgent.FirecrackerCleanupTest do
     image_id = CrewProtocol.uuid7()
     image = Path.join([data, "images", image_id])
     File.mkdir_p!(image)
-    for f <- ["kernel", "rootfs.ext4", "ready"], do: File.write!(Path.join(image, f), "")
+    # A kernel with a PVH entry, which an x86-64 box needs to call the
+    # image ready (CrewAgent.Images.usable/2).
+    File.write!(Path.join(image, "kernel"), CrewAgent.ElfFixtures.kernel())
+    for f <- ["rootfs.ext4", "ready"], do: File.write!(Path.join(image, f), "")
 
     {:ok, jails} = Agent.start_link(fn -> [] end)
     # crew-vmctl's cleanup fails until the test says otherwise.
