@@ -159,6 +159,31 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     assert File.dir?(Path.join(ctx.data, "root/0.3.0"))
   end
 
+  # As agent-install.sh does: the release's files on the disk before
+  # root/current names them, so a power cut can't leave it naming files
+  # that were never written.
+  test "syncs root's half before root/current moves to it", ctx do
+    stage(ctx, "0.4.0")
+    order = Path.join(ctx.root, "order.log")
+
+    for {name, real} <- [
+          {"sync", System.find_executable("true")},
+          {"ln", System.find_executable("ln")}
+        ] do
+      File.write!(Path.join(ctx.bin, name), """
+      #!/bin/sh
+      echo "#{name} $*" >> "#{order}"
+      exec #{real} "$@"
+      """)
+
+      File.chmod!(Path.join(ctx.bin, name), 0o755)
+    end
+
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    log = File.read!(order)
+    assert log =~ ~r/^sync.*\nln -sfn 0\.4\.0 /m
+  end
+
   test "refuses tarballs signed by another key, and leaves root as it was", ctx do
     stage(ctx, "0.4.0", key: Crew.ImageFixtures.keypair())
     assert {_out, 1} = sh(ctx, "root-install.sh")

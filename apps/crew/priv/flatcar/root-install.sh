@@ -143,6 +143,8 @@ chmod 0755 "$priv"
 record_version_floor "$root_dir" "$version" "$etc" || refuse "release is below the root version floor"
 rm -rf "${root_dir:?}/$version"
 mv "$priv" "$root_dir/$version"
+# On the disk, names and contents, before root/current names them.
+sync
 relink "$root_dir" current "$version"
 
 # The units first (crew-vmctl's socket and service, crew-net's), then
