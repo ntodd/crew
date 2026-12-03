@@ -367,6 +367,24 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       refute out =~ "crew-box:"
     end
 
+    # A move sets them after agent/current, so one that stopped in
+    # between leaves them to the next boot, which finds the agent on the
+    # release.env's release.
+    test "sets the driver a move that stopped after agent/current left", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      assert {_, 0} = install(reprovision_etc(ctx), ctx.data)
+      File.write!(Path.join(agent, "env"), @old_settings)
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert out =~ "the agent is installed (0.3.0)"
+      refute out =~ "downloading"
+
+      assert File.read!(Path.join(agent, "env")) ==
+               String.replace(@old_settings, "=firecracker", "=cloud-hypervisor")
+
+      assert Enum.sort(File.ls!(agent)) == ["0.2.0", "0.3.0", "current", "env"]
+    end
+
     test "adds the driver to settings that lack it", ctx do
       agent = firecracker_box(ctx, "0.2.0")
       settings = String.replace(@old_settings, "CREW_DRIVER=firecracker\n", "")
