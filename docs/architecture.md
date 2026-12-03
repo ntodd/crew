@@ -852,23 +852,46 @@ that history still shows.
   `crew-root-install` (see "Update notes").
 - **Every boot but the first runs `crew-agent-upgrade`,** which runs
   `agent-install.sh` again. With an agent installed, the script installs
-  the Ignition's release only when it's newer than both the agent's
-  `current` and root's version floor, and otherwise prints the installed
+  the Ignition's release only when it's newer than the agent's `current`
+  and not below root's version floor, and otherwise prints the installed
   version and exits. So a reprovision moves a box onto the release its
   Ignition brings, which the old OS disk's scripts couldn't have
   installed (they look for Firecracker and jailer in a release),
   and `release.env`, which stays on the OS disk while the box updates
-  itself past it, never takes the box back. After a move it removes
-  `previous` (the old release can't run on the box as it's now set
-  up), `update-pending` and `crashes`, and sets
-  `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the
-  rest. Downloads are retried for up to five minutes, since the network
-  may still be coming up; a failed upgrade leaves the box on what it has
-  and the next boot tries again. `FlatcarInstallTest` runs the script
-  against a Firecracker box's data disk.
-- **The reprovision Ignition carries a release** (`release.env`), the
-  newest this control plane has for the arch, when it has one, and the
-  box page names the version. It also offers `flatcar-reset` to reprovision
+  itself past it, never takes the box back. A release at the floor
+  moves: the floor is recorded before anything moves, so a move that
+  stopped part way is the same release at the next boot.
+- **A move changes the box over in an order that leaves a pair that
+  runs together.** Both halves go in place beside the ones the box runs
+  and are synced first: root's from its own directory in `root/`, the
+  agent's put together in a root-owned directory inside `agent/`, so it
+  moves into place by a rename within `agent/`'s quota project rather
+  than a copy that a full quota could stop half way (the shell works
+  from inside that directory, since the agent could swap its name for
+  a link). Then `root/current` moves, as `crew-root-install` moves it,
+  then `previous` (the old release can't run on the box as it's now set
+  up), `update-pending` and `crashes` go, and `agent/current` moves last,
+  which marks the move done. A move that fails before that puts
+  `root/current` back on the agent's release, so the box starts on the
+  pair it had, and `crew-box-status` says on the consoles that the move
+  failed, ahead of the agent starting; the next boot tries the same
+  release again. One a power cut stops is finished, or put back, by the
+  next boot's run, before anything runs the agent or root's half. The
+  move sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`,
+  leaving the rest, once `agent/current` has moved (a Firecracker agent
+  doesn't know the driver; the new one reads `firecracker` as it), or at
+  the next boot if it stopped in between. root reads the old settings
+  from a hard link of its own and renames the new ones onto the name,
+  never through a link the agent left. Downloads are retried for up to
+  five minutes while the network comes up, and a 404 isn't retried.
+  `FlatcarInstallTest` runs the script against a Firecracker box's data
+  disk, and stops a move after each step that changes it, by a power
+  cut and by the step failing.
+- **The reprovision Ignition carries a release** (`release.env`), when
+  this control plane has one for the arch, and the box page names the
+  version: for a box still on Firecracker the newest, and for one
+  already on Cloud Hypervisor the release it follows
+  (`Crew.Agents.Updates.target_version/1`, its pin or the newest). It also offers `flatcar-reset` to reprovision
   a `linux-metal` box, or a `linux-vm` built by hand, in place over SSH.
   A launcher's VM is reimaged instead, since the launcher's own Ignition
   would win.
@@ -926,7 +949,11 @@ that history still shows.
   `agent/env` and deletes `provision.env` and `/oem/config.ign`. Later
   boots (and a reprovisioned one) start the installed agent directly,
   and `crew-box-status` prints `crew-box: agent started`, which
-  `crew-box reimage` waits for.
+  `crew-box reimage` waits for. When `crew-agent-upgrade` failed it
+  first prints that the agent couldn't move to the Ignition's release
+  and where to look; that line begins `crew-box: the agent`, where
+  every launcher's reimage stops, and this release's linux-vm.sh then
+  exits with an error.
 - **The join token** stays good through any number of Ignition fetches
   until the agent enrolls with it. A Tailscale key minted with the OAuth
   client (`Crew.Tailscale`, `tag:crew-box`, expiring with the token) is

@@ -250,15 +250,28 @@ capabilities.
 Repeat for each box. A box leaves **Boxes to reprovision** once it
 reports Cloud Hypervisor.
 
-If the box comes back still on Firecracker, its upgrade didn't happen:
-it runs the release it had, on the new OS disk, and its page still says
-it needs reprovisioning. On the box, `sudo journalctl -u crew-agent-upgrade`
-says why, such as a download from GitHub that failed (it's retried for
-about five minutes) or a release that doesn't match its checksum or
-signature. The upgrade runs at every boot, so fix the cause and reboot
-the box (`sudo systemctl reboot`) to try again. If the Ignition brought
-no release, download it again once the control plane has one, and
-reprovision again.
+If the box comes back still on Firecracker, its move didn't happen: it
+runs the release it had, on the new OS disk, and its page still says it
+needs reprovisioning. Its console says so ahead of the agent starting:
+
+```
+crew-box: the agent couldn't move to VERSION and is still on OLD; the next boot tries again (journalctl -u crew-agent-upgrade)
+crew-box: agent started (OLD)
+```
+
+`crew-box reimage` stops at the first of those lines. A launcher from
+this release then exits with an error; an older one prints the line and
+says the box was reimaged. On the box,
+`sudo journalctl -u crew-agent-upgrade` says why, such as a download
+from GitHub that failed (a network that's still coming up is retried
+for up to five minutes, a 404 isn't) or a release that doesn't match its
+checksum or signature. A move that fails part way puts root's half back
+on the release the agent is on, so the box runs the pair it had, and one
+a power cut stops is finished, or put back, at the next boot before the
+agent starts. The move runs at every boot and tries the same release
+again, so fix the cause and reboot the box (`sudo systemctl reboot`). If
+the Ignition brought no release, download it again once the control
+plane has one, and reprovision again.
 
 There's no way back to Firecracker for a box that has moved. Rolling
 back would mean reinstalling the previous release's reprovision

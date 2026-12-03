@@ -2141,7 +2141,7 @@ runs):
 | `crew-net.service` | `crew-vmctl net-up`, from `/srv/crew/root/current/bin`: creates the `crew0` dummy interface with `10.199.0.1/32`, then loads the release's ruleset (§14.2) once at boot, and `site4`. It's never reloaded on a timer. |
 | `crew-provision.service` | Oneshot, `Restart=on-failure`, runs `/bin/sh /etc/crew-box/provision.sh` (copy Foreman's `provision.sh`): joins the tailnet with the key file and deletes it, waits for `${CREW_URL}/healthz`, then starts `crew-agent-install.service`. After enrollment it deletes `/etc/crew-box/provision.env` and `/oem/config.ign`, and prints `crew-box: enrolled`. |
 | `crew-agent-install.service` | Oneshot, idempotent, `RequiresMountsFor=/srv/crew`. If `/srv/crew/agent/current` is missing, it runs `agent-install.sh`: downloads the agent and cache tarballs from the GitHub release URLs in `release.env`, checks their SHA-256 **and** their ed25519 signatures against the release key embedded in the Ignition, installs them, and writes `/srv/crew/agent/env` (0600). |
-| `crew-agent-upgrade.service` | Oneshot, on every boot but the first (it needs `release.env` and an installed agent, and no `provision.env`), ordered before the agent, crew-net, crew-cache and root's units. Runs the same `agent-install.sh`, which installs the Ignition's release only when it's newer than both the installed agent and root's version floor (`root/version-floor`, §20.2), so never a downgrade, and then sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the rest of it alone. A download is retried for up to five minutes. One that fails leaves the box on the release it has, and the next boot tries again. |
+| `crew-agent-upgrade.service` | Oneshot, on every boot but the first (it needs `release.env` and an installed agent, and no `provision.env`), ordered before the agent, crew-net, crew-cache and root's units. Runs the same `agent-install.sh`, which installs the Ignition's release only when it's newer than the installed agent and not below root's version floor (`root/version-floor`, §20.2), so never a downgrade. The floor is recorded before anything moves, so a move that stopped part way is the same release at the next boot. Both halves go in place and are synced, then `root/current` moves and `agent/current` last; then it sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the rest of it alone (the next boot does, if the move stopped first). A download is retried for up to five minutes while the network comes up, and a 404 isn't. A move that fails puts `root/current` back on the agent's release, so the box starts on the pair it had; `crew-box-status` says so on the consoles, and the next boot tries the same release again. One a power cut stops is finished, or put back, by the next boot's run before the agent starts. |
 | `crew-agent.service`, `crew-agent-rollback.service` | Copy Foreman's, as `_crewagent` (§10.8) |
 | `crew-vmctl.socket`, `crew-vmctl@.service` | §10.8 |
 | `crew-jobs.slice` | Where crew-vmctl starts every VM's unit (§11.3). `MemorySwapMax=0` and no CPU or memory limit: placement keeps the host's reserve (§8.3). |
@@ -2200,11 +2200,14 @@ OS disk.
 **Reprovision Ignition:** the box page offers a version with no join token
 and no Tailscale key, for OS-disk replacement. It mounts the existing data
 disk and starts the installed agent.
-- It brings the newest release this control plane has for the arch
-  (`release.env`), if it has one, and the box page names it.
+- It brings a release this control plane has for the arch
+  (`release.env`), if it has one, and the box page names it: for a box
+  still on Firecracker the newest, and for one already on Cloud
+  Hypervisor the release it follows (its pin, or the newest; §20.2).
   `crew-agent-upgrade` moves the box onto it at boot when it's newer than
-  what the data disk has had. It never takes a box back: `release.env`
-  stays on the OS disk while the box updates itself past it.
+  the agent's and not below root's version floor. It never takes a box
+  back: `release.env` stays on the OS disk while the box updates itself
+  past it.
 - On a one-disk box, it carries the same `storage.disks` entry and no
   marker. Ignition adds partition 10 back at the same start without
   touching what's on it, and the box comes back with its data.
