@@ -22,21 +22,42 @@ type leaseCred struct{ uid, gid, kvm int }
 // ids deliberately lack, and Flatcar has no setpriv. It returns only on
 // failure.
 func RunCloudAs(p Paths, uid, gid, id, notify string) error {
-	c, err := leaseIDs(uid, gid)
+	x, err := cloudRunAs(p, uid, gid, id, notify, deviceGroup)
 	if err != nil {
 		return err
 	}
-	if !IsUUID(id) {
-		return fmt.Errorf("cloud-run-as: %q isn't a VM id", id)
+	return becomeLease(x.cred, x.path, x.argv, x.env)
+}
+
+// leaseExec is what cloud-run-as becomes: the ids it drops to, and the
+// program it execs with its arguments and environment.
+type leaseExec struct {
+	cred leaseCred
+	path string
+	argv []string
+	env  []string
+}
+
+// cloudRunAs checks cloud-run-as's arguments and works out what it
+// execs, changing nothing: cloud-run for the VM, as the lease, with
+// /dev/kvm's group (group is deviceGroup, but for tests) and systemd's
+// notify socket, through which cloud-run tells the unit the VM is up.
+func cloudRunAs(p Paths, uid, gid, id, notify string, group func(string) (int, error)) (leaseExec, error) {
+	c, err := leaseIDs(uid, gid)
+	if err != nil {
+		return leaseExec{}, err
 	}
-	if c.kvm, err = deviceGroup(kvmDevice); err != nil {
-		return err
+	if !IsUUID(id) {
+		return leaseExec{}, fmt.Errorf("cloud-run-as: %q isn't a VM id", id)
+	}
+	if c.kvm, err = group(kvmDevice); err != nil {
+		return leaseExec{}, err
 	}
 	env := []string{"PATH=" + SafePath}
 	if notify != "" {
 		env = append(env, "NOTIFY_SOCKET="+notify)
 	}
-	return becomeLease(c, p.Vmctl(), []string{p.Vmctl(), "--data-dir", p.Data, "cloud-run", id}, env)
+	return leaseExec{cred: c, path: p.Vmctl(), argv: []string{p.Vmctl(), "--data-dir", p.Data, "cloud-run", id}, env: env}, nil
 }
 
 // leaseIDs parses the uid and gid cloudUnit wrote: each a lease's, in
