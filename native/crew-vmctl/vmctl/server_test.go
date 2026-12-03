@@ -70,7 +70,7 @@ func TestVMIDsMustBeNobodys(t *testing.T) {
 		for _, verb := range []string{`{"verb":"start","vm_id":"` + vmID + `"}`, `{"verb":"tap-add","lease_index":3}`} {
 			sys := newFake()
 			sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-			sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+			sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 			sys.answer = showing("")
 			f(sys.root)
 			r := handle(t, server(t, sys, now), verb)
@@ -218,12 +218,7 @@ func TestStart(t *testing.T) {
 		sys := box.fakeSys
 		sys.exists[SharedHostMarker] = shared
 		sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		fc := agentFC()
-		drv(fc)["rate_limiter"] = map[string]any{
-			"bandwidth": map[string]any{"size": 100000000, "refill_time": 1000},
-			"ops":       map[string]any{"size": 3000, "refill_time": 1000},
-		}
-		sys.agent[vmID+"/fc.json"] = encode(t, fc)
+		sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 		s := server(t, sys, now)
 
 		resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
@@ -259,7 +254,7 @@ func TestStartRefusesWithoutAVerifiedFilter(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	setup := func(b *testBox) *fakeSys {
 		b.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		b.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		b.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 		return b.fakeSys
 	}
 
@@ -300,12 +295,24 @@ func TestStartRefusesBadFilesBeforeTouchingAnything(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	fc := agentFC()
-	drv(fc)["path_on_host"] = "/etc/shadow"
-	sys.agent[vmID+"/fc.json"] = encode(t, fc)
+	launch := agentLaunch()
+	launch["disks"] = []any{map[string]any{"path": "/etc/shadow"}}
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, launch)
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrInvalidConfig || len(sys.jails) != 0 || len(sys.cmds) != 0 {
 		t.Fatalf("%+v, cmds %q", resp, sys.cmds)
+	}
+
+	// An agent of the release before, still running for a moment after
+	// root's half of an update is in, writes fc.json. That start is
+	// refused, before anything is touched, and the agent cleans up as
+	// after any refused start.
+	old := newFake()
+	old.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
+	old.agent[vmID+"/fc.json"] = []byte(`{"boot-source":{"boot_args":"console=ttyS0"}}`)
+	resp = handle(t, server(t, old, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
+	if resp.OK || resp.Error != ErrInvalidConfig || !strings.Contains(resp.Detail, LaunchFile) || len(old.jails) != 0 || len(old.cmds) != 0 {
+		t.Fatalf("an old agent's start: %+v, cmds %q", resp, old.cmds)
 	}
 
 	missing := newFake()
@@ -319,7 +326,7 @@ func TestStartIsOnce(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 	sys.answer = showing("active")
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrAlreadyLaunch || len(sys.jails) != 0 {

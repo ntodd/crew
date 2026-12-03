@@ -78,20 +78,32 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 // cloud-run sends it as it is.
 const VMConfigFile = "vm-config.json"
 
+// rateLimiter and tokenBucket are Cloud Hypervisor's RateLimiterConfig
+// and TokenBucket: sizes in bytes or operations, refill times in ms.
+type rateLimiter struct {
+	Bandwidth *tokenBucket `json:"bandwidth,omitempty"`
+	Ops       *tokenBucket `json:"ops,omitempty"`
+}
+
+type tokenBucket struct {
+	Size       int64 `json:"size"`
+	RefillTime int64 `json:"refill_time"`
+}
+
 // cloudConfig is Cloud Hypervisor's configuration for vm: the size's
 // vCPUs and boot memory, the kernel and the clone in dir (the jail's
-// root/), the lease's tap and MAC, the kernel command line and the
-// disk's and network's rate limiters.
-func cloudConfig(vm VM, cmdline string, diskLimit, netLimit *rateLimiter, dir string) ([]byte, error) {
+// root/), the lease's tap and MAC, and from the agent's launch.json
+// only the kernel command line and the size's limits.
+func cloudConfig(vm VM, l Launch, dir string) ([]byte, error) {
 	// Direct I/O: the guest has its own page cache, and a second copy on the
 	// host would be charged to the job's unit and fill what it has to spare.
-	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "direct": true, "rate_limiter_config": diskLimit}
+	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "direct": true, "rate_limiter_config": l.Limits.disk()}
 	// Cloud Hypervisor leaves checksum and segmentation offloads off unless asked.
 	// Without them a job moves about a tenth of the traffic for nine times the CPU.
-	nic := map[string]any{"tap": vm.Lease.Tap, "mac": vm.Lease.MAC, "rate_limiter_config": netLimit,
+	nic := map[string]any{"tap": vm.Lease.Tap, "mac": vm.Lease.MAC, "rate_limiter_config": l.Limits.net(),
 		"offload_tso": true, "offload_ufo": true, "offload_csum": true}
 	return json.Marshal(map[string]any{
-		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": cmdline},
+		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": l.Cmdline},
 		"cpus":    map[string]int{"boot_vcpus": vm.VCPUs, "max_vcpus": vm.VCPUs},
 		// Concurrent short-lived jobs can stall on host compaction when the VMM requests huge pages.
 		"memory": map[string]any{"size": int64(cloudMemoryMiB(BootMiB(vm.MemoryMiB))) << 20, "thp": false},

@@ -130,12 +130,11 @@ func TestCloudConfigBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc := agentFC()
-	drv(fc)["rate_limiter"] = map[string]any{
-		"bandwidth": map[string]any{"size": 100000000, "refill_time": 1000},
-		"ops":       map[string]any{"size": 3000, "refill_time": 1000},
+	l, err := ParseLaunch(encode(t, agentLaunch()))
+	if err != nil {
+		t.Fatal(err)
 	}
-	body, err := CloudConfig(encode(t, fc), vm, paths)
+	body, err := cloudConfig(vm, l, paths.Chroot(vmID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,11 +151,7 @@ func TestCloudConfigBody(t *testing.T) {
 	}
 
 	// A size without limits: no rate limiters, and nothing else changes.
-	fc = agentFC()
-	delete(drv(fc), "rate_limiter")
-	delete(nic(fc), "rx_rate_limiter")
-	delete(nic(fc), "tx_rate_limiter")
-	if body, err = CloudConfig(encode(t, fc), vm, paths); err != nil {
+	if body, err = cloudConfig(vm, Launch{Cmdline: fixtureCmdline}, paths.Chroot(vmID)); err != nil {
 		t.Fatal(err)
 	}
 	var want, unlimited map[string]any
@@ -170,6 +165,26 @@ func TestCloudConfigBody(t *testing.T) {
 	}
 	if !reflect.DeepEqual(unlimited, want) {
 		t.Fatalf("without limits Cloud Hypervisor is sent:\n%s", body)
+	}
+
+	// Each limit is its own bucket, refilled every second.
+	l = Launch{Cmdline: fixtureCmdline, Limits: Limits{DiskIOPS: i64(3000)}}
+	if body, err = cloudConfig(vm, l, paths.Chroot(vmID)); err != nil {
+		t.Fatal(err)
+	}
+	var limited struct {
+		Disks []struct {
+			Limiter json.RawMessage `json:"rate_limiter_config"`
+		}
+		Net []struct {
+			Limiter json.RawMessage `json:"rate_limiter_config"`
+		}
+	}
+	if err = json.Unmarshal(body, &limited); err != nil {
+		t.Fatal(err)
+	}
+	if string(limited.Disks[0].Limiter) != `{"ops":{"size":3000,"refill_time":1000}}` || string(limited.Net[0].Limiter) != "null" {
+		t.Fatalf("IOPS alone: %s", body)
 	}
 }
 
@@ -533,7 +548,7 @@ func TestCloudConfigAlignsGuestMemory(t *testing.T) {
 	// What a size boots with (BootMiB: 2133, 8391, 33422), as the VMM is asked for it.
 	for size, want := range map[int]int{2048: 2134, 8192: 8392, 32768: 33422} {
 		vm := VM{ID: vmID, VCPUs: 2, MemoryMiB: size, Lease: Lease{Tap: "crewt1"}}
-		job, err := cloudConfig(vm, "console=ttyS0", nil, nil, "/jail")
+		job, err := cloudConfig(vm, Launch{Cmdline: "console=ttyS0"}, "/jail")
 		if err != nil {
 			t.Fatal(err)
 		}

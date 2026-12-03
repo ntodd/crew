@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// MaxFile is the largest vm.json or fc.json crew-vmctl reads.
+// MaxFile is the largest file of the agent's crew-vmctl reads.
 const MaxFile = 64 << 10
 
 // Bounds on what a VM may be given. Sizes are checked by the control
