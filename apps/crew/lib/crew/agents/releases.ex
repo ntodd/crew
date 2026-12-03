@@ -61,22 +61,33 @@ defmodule Crew.Agents.Releases do
   over prereleases unless there's nothing else.
   """
   def install_set(target) do
-    releases =
-      Repo.all(from r in Release, where: r.target == ^target)
-      |> Enum.filter(&File.regular?(&1.path))
-      |> Enum.group_by(& &1.version)
-
-    complete =
-      for {version, rows} <- releases,
-          agent = Enum.find(rows, &(&1.component == "agent")),
-          cache = Enum.find(rows, &(&1.component == "cache")),
-          into: %{},
-          do: {version, %{version: version, agent: agent, cache: cache}}
+    complete = install_sets(target)
 
     case complete |> Map.keys() |> highest() do
       nil -> {:error, :no_release}
       version -> {:ok, complete[version]}
     end
+  end
+
+  @doc "Release `version` for `target`, as `install_set/1` gives the newest."
+  def install_set(target, version) do
+    case install_sets(target) do
+      %{^version => set} -> {:ok, set}
+      _ -> {:error, :no_release}
+    end
+  end
+
+  defp install_sets(target) do
+    releases =
+      Repo.all(from r in Release, where: r.target == ^target)
+      |> Enum.filter(&File.regular?(&1.path))
+      |> Enum.group_by(& &1.version)
+
+    for {version, rows} <- releases,
+        agent = Enum.find(rows, &(&1.component == "agent")),
+        cache = Enum.find(rows, &(&1.component == "cache")),
+        into: %{},
+        do: {version, %{version: version, agent: agent, cache: cache}}
   end
 
   @doc "The release target for an agent's `os` and `arch` (its join's), e.g. `linux-arm64`."

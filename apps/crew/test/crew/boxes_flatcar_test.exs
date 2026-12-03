@@ -426,6 +426,48 @@ defmodule Crew.BoxesFlatcarTest do
       refute Enum.any?(config["storage"]["files"], &(&1["path"] == "/etc/crew-box/release.env"))
     end
 
+    # The box moves to the Ignition's release at boot when it's newer
+    # than the data disk's (agent-install.sh). A box on Cloud Hypervisor
+    # gets the release it follows (Crew.Agents.Updates.target_version/1),
+    # so a reprovision doesn't take a pinned box past its pin; a box
+    # still on Firecracker gets the newest, since its pin predates Cloud
+    # Hypervisor.
+    for {label, driver, pin, version} <- [
+          {"on Cloud Hypervisor, the release it's pinned to", "cloud-hypervisor", "0.3.0",
+           "0.3.0"},
+          {"on Cloud Hypervisor and unpinned, the newest", "cloud-hypervisor", nil, "0.4.0"},
+          {"on Cloud Hypervisor, pinned to a release the arch hasn't got, the newest",
+           "cloud-hypervisor", "0.2.9", "0.4.0"},
+          {"still on Firecracker, the newest whatever its pin", "firecracker", "0.3.0", "0.4.0"}
+        ] do
+      test "for a box #{label}", %{admin: admin, box: box, key: key} do
+        dir = tmp_dir("ignition-releases-newer")
+        write_release(dir, key, "0.4.0", "linux-arm64")
+        Crew.Agents.Releases.register_bundle(dir)
+
+        box =
+          box
+          |> Ecto.Changeset.change(
+            os: "linux",
+            arch: "arm64",
+            agent_version: "0.3.0",
+            driver: unquote(driver),
+            capabilities: %{"driver" => unquote(driver)},
+            desired_agent_version: unquote(pin)
+          )
+          |> Repo.update!()
+
+        assert {:ok, config} = Boxes.reprovision_ignition(admin, box, %{"arch" => "arm64"})
+        assert file(config, "/etc/crew-box/release.env") =~ ~s(CREW_VERSION="#{unquote(version)}")
+        assert Boxes.reprovision_version(box, "arm64") == unquote(version)
+
+        assert [%{metadata: %{"version" => unquote(version)}}] =
+                 Repo.all(
+                   from(e in Crew.Audit.Event, where: e.action == "box.reprovision_ignition")
+                 )
+      end
+    end
+
     test "takes another data disk and a break-glass key", %{admin: admin, box: box} do
       assert {:ok, config} =
                Boxes.reprovision_ignition(admin, box, %{

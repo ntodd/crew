@@ -610,10 +610,10 @@ defmodule Crew.Boxes do
   Tailscale key, for a new OS disk over the box's data. A `linux-metal`
   box keeps the layout it was added with; its OS disk and data disk are
   `params["os_disk"]` and `params["data_disk"]`, or the ones it was added
-  with. It brings the newest release for the arch, if this control plane
-  has one, which the box moves to at boot when it's newer than the data
-  disk's: how a Firecracker box gets onto Cloud Hypervisor. Admins only;
-  audited.
+  with. It brings a release for the arch, if this control plane has one
+  (`reprovision_version/2`), which the box moves to at boot when it's
+  newer than the data disk's: how a Firecracker box gets onto Cloud
+  Hypervisor. Admins only; audited.
   """
   def reprovision_ignition(%Scope{} = scope, %Box{} = box, params) do
     cond do
@@ -626,7 +626,7 @@ defmodule Crew.Boxes do
       true ->
         token = enrollment(box.id)
         disks = if box.type == "linux-metal", do: reprovision_disks(disks(box), params), else: %{}
-        release = reprovision_release(params["arch"])
+        release = reprovision_release(box, params["arch"])
 
         with {:ok, config} <-
                Flatcar.ignition(%{
@@ -656,12 +656,44 @@ defmodule Crew.Boxes do
     end
   end
 
-  defp reprovision_release(arch) do
-    with true <- arch in Flatcar.arches(),
-         {:ok, release} <- Releases.install_set(Flatcar.target(arch)) do
-      %{version: release.version, agent: artifact(release.agent), cache: artifact(release.cache)}
-    else
+  @doc """
+  The release a reprovision Ignition for `arch` brings the box, or nil
+  when this control plane has none for the arch. A box on Cloud
+  Hypervisor gets the release it follows
+  (`Crew.Agents.Updates.target_version/1`: its pin, or the newest), or
+  the newest when the arch hasn't got that one. A box still on
+  Firecracker gets the newest: a pin it has predates Cloud Hypervisor.
+  """
+  def reprovision_version(%Box{} = box, arch) do
+    case reprovision_set(box, arch) do
+      {:ok, release} -> release.version
       _ -> nil
+    end
+  end
+
+  defp reprovision_release(box, arch) do
+    case reprovision_set(box, arch) do
+      {:ok, release} ->
+        %{
+          version: release.version,
+          agent: artifact(release.agent),
+          cache: artifact(release.cache)
+        }
+
+      _ ->
+        nil
+    end
+  end
+
+  defp reprovision_set(box, arch) do
+    if arch in Flatcar.arches() do
+      target = Flatcar.target(arch)
+      follows = if not Box.firecracker?(box), do: Crew.Agents.Updates.target_version(box)
+
+      with {:error, _} <- Releases.install_set(target, follows),
+           do: Releases.install_set(target)
+    else
+      {:error, :no_release}
     end
   end
 

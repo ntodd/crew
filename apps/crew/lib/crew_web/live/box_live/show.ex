@@ -73,7 +73,8 @@ defmodule CrewWeb.BoxLive.Show do
   end
 
   defp assign_reprovision_arch(socket, arch) do
-    version = if socket.assigns.box.type in Flatcar.types(), do: reprovision_version(arch)
+    box = socket.assigns.box
+    version = if box.type in Flatcar.types(), do: Boxes.reprovision_version(box, arch)
     assign(socket, reprovision_arch: arch, reprovision_version: version)
   end
 
@@ -353,15 +354,6 @@ defmodule CrewWeb.BoxLive.Show do
   defp update_color(state) when state in [:pending, :updating, :restarting], do: "sky"
   defp update_color(state) when state in [:blocked, :missing, :reprovision], do: "amber"
   defp update_color(:none), do: "zinc"
-
-  # The release a reprovision Ignition for `arch` brings
-  # (Boxes.reprovision_ignition/3), if this control plane has one.
-  defp reprovision_version(arch) do
-    case Releases.install_set(Flatcar.target(arch)) do
-      {:ok, release} -> release.version
-      _ -> nil
-    end
-  end
 
   defp reprovision_file(box, arch), do: "crew-#{box.name}-#{arch}-reprovision.ign"
 
