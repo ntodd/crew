@@ -1,7 +1,7 @@
 defmodule CrewAgent.CloudHypervisorKVMTest do
   @moduledoc """
   Real Cloud Hypervisor VMs on a Linux host with KVM, as every box runs
-  them: the agent's own start path (image, clone, lease, fc.json) through
+  them: the agent's own start path (image, clone, lease, launch.json) through
   a real crew-vmctl socket and systemd unit, booting the guest image,
   whose crew-guest fetches its payload from the guest API on
   10.199.0.1:7777.
@@ -119,7 +119,7 @@ defmodule CrewAgent.CloudHypervisorKVMTest do
     dir = Config.vm_dir(ctx.config, vm_id)
     refute File.exists?(Path.join(dir, "rootfs.ext4"))
     refute File.exists?(Path.join(dir, "kernel"))
-    refute File.exists?(Path.join(dir, "fc.json"))
+    refute File.exists?(Path.join(dir, "launch.json"))
     assert File.exists?(Path.join(dir, "exited.json"))
     assert File.exists?(Path.join(dir, "console.log"))
   end

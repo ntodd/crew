@@ -121,7 +121,7 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
   end
 
   describe "start" do
-    test "verifies the filter, adds the tap and the pair, writes fc.json and starts the unit, in that order",
+    test "verifies the filter, adds the tap and the pair, writes launch.json and starts the unit, in that order",
          ctx do
       vmctl(ctx)
       spec = spec(ctx.config)
@@ -136,31 +136,15 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
              ] = FakeVmctl.requests()
 
       assert vm_id == spec.vm_id
-      fc = spec.vm_dir |> Path.join("fc.json") |> File.read!() |> Jason.decode!()
+      launch = spec.vm_dir |> Path.join("launch.json") |> File.read!() |> Jason.decode!()
 
-      # Host paths (§11.3); crew-vmctl checks every value
-      # (native/crew-vmctl).
-      assert fc == %{
-               "boot-source" => %{
-                 "kernel_image_path" => Path.join(spec.vm_dir, "kernel"),
-                 "boot_args" => spec.boot_args
-               },
-               "drives" => [
-                 %{
-                   "drive_id" => "rootfs",
-                   "path_on_host" => spec.clone,
-                   "is_root_device" => true,
-                   "is_read_only" => false
-                 }
-               ],
-               "machine-config" => %{"vcpu_count" => 4, "mem_size_mib" => 8192, "smt" => false},
-               "network-interfaces" => [
-                 %{"iface_id" => "eth0", "host_dev_name" => "crewt3", "guest_mac" => spec.net.mac}
-               ],
-               "entropy" => %{}
-             }
-
-      assert File.stat!(Path.join(spec.vm_dir, "fc.json")).mode |> Bitwise.band(0o777) == 0o640
+      # Only what crew-vmctl can't know: the rest of the VM comes from
+      # vm.json and the lease (native/crew-vmctl).
+      assert launch == %{"cmdline" => spec.boot_args, "limits" => %{}}
+      # The command line holds the guest's token.
+      launch_file = Path.join(spec.vm_dir, "launch.json")
+      assert File.stat!(launch_file).mode |> Bitwise.band(0o777) == 0o640
+      refute File.exists?(Path.join(spec.vm_dir, "fc.json"))
 
       # The kernel is the VM's own copy, beside the clone: images/ may be
       # another XFS project, which the jail can't hard-link from.
@@ -169,7 +153,7 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
       assert File.stat!(kernel).mode |> Bitwise.band(0o777) == 0o444
     end
 
-    test "the size's limits become rate limiters (§7.1): Mbit/s and IOPS, refilled each second",
+    test "the size's limits go to crew-vmctl as they are (§7.1), which makes them rate limiters",
          ctx do
       vmctl(ctx)
 
@@ -177,17 +161,16 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
         spec(ctx.config, %{disk_iops: 3000, disk_bandwidth_mbps: 800, net_bandwidth_mbps: 1000})
 
       assert :ok = CloudHypervisor.start(spec)
-      fc = spec.vm_dir |> Path.join("fc.json") |> File.read!() |> Jason.decode!()
-      [drive] = fc["drives"]
-      [nic] = fc["network-interfaces"]
+      launch = spec.vm_dir |> Path.join("launch.json") |> File.read!() |> Jason.decode!()
 
-      assert drive["rate_limiter"] == %{
-               "bandwidth" => %{"size" => 100_000_000, "refill_time" => 1000},
-               "ops" => %{"size" => 3000, "refill_time" => 1000}
-             }
+      assert launch["limits"] ==
+               %{"disk_iops" => 3000, "disk_bandwidth_mbps" => 800, "net_bandwidth_mbps" => 1000}
 
-      net = %{"bandwidth" => %{"size" => 125_000_000, "refill_time" => 1000}}
-      assert nic["rx_rate_limiter"] == net and nic["tx_rate_limiter"] == net
+      # A limit the size doesn't have isn't there, whichever way it's keyed.
+      spec = spec(ctx.config, %{"disk_iops" => nil, "net_bandwidth_mbps" => 1000})
+      assert :ok = CloudHypervisor.start(spec)
+      launch = spec.vm_dir |> Path.join("launch.json") |> File.read!() |> Jason.decode!()
+      assert launch["limits"] == %{"net_bandwidth_mbps" => 1000}
     end
 
     test "a pair that can't be added aborts the start (§11.2)", ctx do
@@ -206,13 +189,17 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
     test "a refused start is an error with crew-vmctl's code", ctx do
       vmctl(ctx, fn
         %{"verb" => "start"} ->
-          %{"ok" => false, "error" => "invalid_config", "detail" => "fc.json: smt must be false"}
+          %{
+            "ok" => false,
+            "error" => "invalid_config",
+            "detail" => "launch.json: cmdline must be printable ASCII"
+          }
 
         _ ->
           %{"ok" => true}
       end)
 
-      assert {:error, "invalid_config: fc.json: smt must be false"} =
+      assert {:error, "invalid_config: launch.json: cmdline must be printable ASCII"} =
                CloudHypervisor.start(spec(ctx.config))
     end
 
@@ -318,9 +305,11 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
     assert {:ok, %{code: 137, reason: nil}} = CloudHypervisor.exit_status("oom")
   end
 
-  test "cleanup asks crew-vmctl, drops the lease's pair and tap, and the token's file", ctx do
+  test "cleanup asks crew-vmctl, drops the lease's pair and tap, and the token's files", ctx do
     vmctl(ctx)
     spec = spec(ctx.config)
+    File.write!(Path.join(spec.vm_dir, "launch.json"), "{}")
+    # A VM the release before started, which wrote its token there.
     File.write!(Path.join(spec.vm_dir, "fc.json"), "{}")
     assert :ok = CloudHypervisor.cleanup(spec.vm_id)
 
@@ -333,6 +322,7 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
            ] = FakeVmctl.requests()
 
     assert vm_id == spec.vm_id
+    refute File.exists?(Path.join(spec.vm_dir, "launch.json"))
     refute File.exists?(Path.join(spec.vm_dir, "fc.json"))
   end
 
@@ -344,12 +334,12 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
 
   test "a cleanup that doesn't finish says so", ctx do
     spec = spec(ctx.config)
-    File.write!(Path.join(spec.vm_dir, "fc.json"), "{}")
+    File.write!(Path.join(spec.vm_dir, "launch.json"), "{}")
 
     # crew-vmctl can't be reached.
     assert {:error, "unreachable: " <> _} = CloudHypervisor.cleanup(spec.vm_id)
     # The token's file goes anyway.
-    refute File.exists?(Path.join(spec.vm_dir, "fc.json"))
+    refute File.exists?(Path.join(spec.vm_dir, "launch.json"))
 
     for failing <- ["cleanup", "pair-del", "tap-del"] do
       stop_supervised(FakeVmctl)

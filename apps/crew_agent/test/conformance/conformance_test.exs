@@ -696,7 +696,7 @@ defmodule CrewAgent.ConformanceTest do
     # Its unit: crew-vmctl's status above ("gone"), and run.sh lists
     # crew-vm-* units once the suite is done.
     dir = Config.vm_dir(Config.get(), vm.vm_id)
-    for f <- ~w(rootfs.ext4 kernel fc.json), do: refute(File.exists?(Path.join(dir, f)), f)
+    for f <- ~w(rootfs.ext4 kernel launch.json), do: refute(File.exists?(Path.join(dir, f)), f)
     swept(vm)
   end
 
@@ -734,7 +734,7 @@ defmodule CrewAgent.ConformanceTest do
     do: cmdline_token(read_json(ctx, vm.vm_id, "vz.json")["cmdline"])
 
   defp token(%{driver: "cloud-hypervisor"} = ctx, vm),
-    do: cmdline_token(read_json(ctx, vm.vm_id, "fc.json")["boot-source"]["boot_args"])
+    do: cmdline_token(read_json(ctx, vm.vm_id, "launch.json")["cmdline"])
 
   defp cmdline_token(cmdline),
     do: hd(Regex.run(~r/crew\.token=(\S+)/, cmdline, capture: :all_but_first))

@@ -203,17 +203,20 @@ defmodule CrewAgent.CloudHypervisorCleanupTest do
     |> Map.fetch!("lease_index")
   end
 
-  test "a VM boots with its size plus the guest kernel's reserve", ctx do
+  # crew-vmctl boots it with the size in vm.json plus the guest kernel's
+  # reserve (vmctl.BootMiB, CrewProtocol.GuestMemory.boot_mib/1): the
+  # agent hands over only the command line and the limits.
+  test "a VM's size reaches crew-vmctl in its record, not in launch.json", ctx do
     vm_id = start(ctx)
 
-    fc =
+    launch =
       ctx.config
       |> Config.vm_dir(vm_id)
-      |> Path.join("fc.json")
+      |> Path.join("launch.json")
       |> File.read!()
       |> Jason.decode!()
 
-    assert fc["machine-config"]["mem_size_mib"] == CrewProtocol.GuestMemory.boot_mib(1024)
+    assert Map.keys(launch) |> Enum.sort() == ["cmdline", "limits"]
 
     vm =
       ctx.config

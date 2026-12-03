@@ -8,8 +8,9 @@ defmodule CrewAgent.Driver.CloudHypervisor do
   (`native/crew-vmctl/README.md`, the contract this follows).
 
   What the agent does itself:
-  - writes `vms/<vm_id>/fc.json`, which crew-vmctl checks against
-    `vm.json` and rewrites into the jail;
+  - writes `vms/<vm_id>/launch.json`, the command line and the size's
+    limits, from which with `vm.json` and the lease crew-vmctl builds
+    Cloud Hypervisor's configuration;
   - reads the unit's cgroup for `alive?/1` and `stats/1`;
   - caps the console in the jail (`CrewAgent.Driver.CloudHypervisor.Monitor`);
   - checks §11.3's requirements, reported as features, and
@@ -227,8 +228,8 @@ defmodule CrewAgent.Driver.CloudHypervisor do
          :ok <- copy_kernel(config, spec),
          :ok <-
            SafeFS.write_atomic(
-             Path.join(spec.vm_dir, "fc.json"),
-             Jason.encode!(fc_json(spec)),
+             Path.join(spec.vm_dir, "launch.json"),
+             Jason.encode!(launch_json(spec)),
              0o640
            ),
          {:ok, _} <- vmctl_ok(%{"verb" => "start", "vm_id" => spec.vm_id}) do
@@ -279,72 +280,25 @@ defmodule CrewAgent.Driver.CloudHypervisor do
   end
 
   @doc """
-  `vms/<vm_id>/fc.json` (§11.3): the kernel, the clone, the machine and
-  the lease's tap, with host paths and the size's rate limiters.
-  crew-vmctl checks every value, and starts Cloud Hypervisor from it.
+  `vms/<vm_id>/launch.json` (§11.3): what crew-vmctl can't know itself,
+  the kernel command line and the size's limits (§7.1, per second,
+  bandwidths in Mbit/s). It takes the rest from `vm.json` and the lease,
+  checks both, and builds Cloud Hypervisor's configuration
+  (`native/crew-vmctl/README.md`).
   """
-  def fc_json(spec) do
-    lease = spec.net
+  def launch_json(spec) do
+    limits =
+      for key <- [:disk_iops, :disk_bandwidth_mbps, :net_bandwidth_mbps],
+          n = limit(spec.limits, key),
+          n != nil,
+          into: %{},
+          do: {to_string(key), n}
 
-    %{
-      "boot-source" => %{
-        "kernel_image_path" => vm_kernel(spec),
-        "boot_args" => spec.boot_args
-      },
-      "drives" => [
-        %{
-          "drive_id" => "rootfs",
-          "path_on_host" => spec.clone,
-          "is_root_device" => true,
-          "is_read_only" => false
-        }
-        |> put_limiter("rate_limiter", disk_limiter(spec.limits))
-      ],
-      "machine-config" => %{
-        "vcpu_count" => spec.vcpus,
-        "mem_size_mib" => spec.memory_mib,
-        "smt" => false
-      },
-      "network-interfaces" => [
-        %{
-          "iface_id" => "eth0",
-          "host_dev_name" => "crewt#{lease.index}",
-          "guest_mac" => lease.mac
-        }
-        |> put_limiter("rx_rate_limiter", net_limiter(spec.limits))
-        |> put_limiter("tx_rate_limiter", net_limiter(spec.limits))
-      ],
-      "entropy" => %{}
-    }
+    %{"cmdline" => spec.boot_args, "limits" => limits}
   end
-
-  # Limits (§7.1) are per second: a bucket holds a second's worth and
-  # refills in a second. Bandwidths are in Mbit/s.
-  defp bucket(nil, _), do: nil
-  defp bucket(n, per_unit), do: %{"size" => n * per_unit, "refill_time" => 1000}
-
-  defp limiter(buckets) do
-    case buckets |> Enum.reject(fn {_, b} -> is_nil(b) end) |> Map.new() do
-      empty when map_size(empty) == 0 -> nil
-      l -> l
-    end
-  end
-
-  defp disk_limiter(limits) do
-    limiter(%{
-      "bandwidth" => bucket(limit(limits, :disk_bandwidth_mbps), 125_000),
-      "ops" => bucket(limit(limits, :disk_iops), 1)
-    })
-  end
-
-  defp net_limiter(limits),
-    do: limiter(%{"bandwidth" => bucket(limit(limits, :net_bandwidth_mbps), 125_000)})
 
   defp limit(limits, key),
     do: Map.get(limits || %{}, key) || Map.get(limits || %{}, to_string(key))
-
-  defp put_limiter(map, _key, nil), do: map
-  defp put_limiter(map, key, limiter), do: Map.put(map, key, limiter)
 
   @impl true
   def stop(vm_id, force) do
@@ -422,7 +376,9 @@ defmodule CrewAgent.Driver.CloudHypervisor do
     config = Config.get()
     dir = Config.vm_dir(config, vm_id)
 
-    # fc.json has the guest's token in its boot args: it goes regardless.
+    # launch.json has the guest's token in its command line: it goes
+    # regardless. So does fc.json, where the release before wrote it.
+    File.rm(Path.join(dir, "launch.json"))
     File.rm(Path.join(dir, "fc.json"))
 
     if :ets.whereis(Monitor.stats_table()) != :undefined,
