@@ -88,84 +88,7 @@ func TestParseVMRefusesBadRecords(t *testing.T) {
 	}
 }
 
-func TestChrootConfig(t *testing.T) {
-	vm, err := ParseVM(vmJSON(future()), vmID, testNet(t), time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := ChrootConfig(encode(t, agentFC()), vm, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Paths are relative to the jail's root/.
-	want := `{
-  "boot-source": {
-    "kernel_image_path": "/kernel",
-    "boot_args": "console=ttyS0 panic=1 quiet loglevel=4 root=/dev/vda rw crew.vm=` + vmID + `"
-  },
-  "drives": [
-    {
-      "drive_id": "rootfs",
-      "path_on_host": "/rootfs.ext4",
-      "is_root_device": true,
-      "is_read_only": false,
-      "rate_limiter": {
-        "ops": {
-          "size": 3000,
-          "refill_time": 1000
-        }
-      }
-    }
-  ],
-  "machine-config": {
-    "vcpu_count": 4,
-    "mem_size_mib": 8391,
-    "smt": false
-  },
-  "network-interfaces": [
-    {
-      "iface_id": "eth0",
-      "host_dev_name": "crewt3",
-      "guest_mac": "02:c2:0a:c8:00:0e",
-      "rx_rate_limiter": {
-        "bandwidth": {
-          "size": 125000000,
-          "refill_time": 1000
-        }
-      },
-      "tx_rate_limiter": {
-        "bandwidth": {
-          "size": 125000000,
-          "refill_time": 1000
-        }
-      }
-    }
-  ],
-  "entropy": {}
-}
-`
-	if string(out) != want {
-		t.Fatalf("chroot fc.json:\n%s\nwant:\n%s", out, want)
-	}
-}
-
-func TestChrootConfigWithoutLimits(t *testing.T) {
-	vm, _ := ParseVM(vmJSON(future()), vmID, testNet(t), time.Now())
-	fc := agentFC()
-	delete(fc["drives"].([]any)[0].(map[string]any), "rate_limiter")
-	n := fc["network-interfaces"].([]any)[0].(map[string]any)
-	delete(n, "rx_rate_limiter")
-	delete(n, "tx_rate_limiter")
-	out, err := ChrootConfig(encode(t, fc), vm, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(out), "rate_limiter") {
-		t.Fatalf("no limits, no limiters:\n%s", out)
-	}
-}
-
-func TestChrootConfigRefusesWhatTheAgentMustNotChoose(t *testing.T) {
+func TestCloudConfigRefusesWhatTheAgentMustNotChoose(t *testing.T) {
 	vm, _ := ParseVM(vmJSON(future()), vmID, testNet(t), time.Now())
 	other := "0195f3a2-7c4e-7b1a-9f00-0123456789ac"
 	cases := map[string]func(fc map[string]any){
@@ -219,17 +142,22 @@ func TestChrootConfigRefusesWhatTheAgentMustNotChoose(t *testing.T) {
 		"burst huge":         func(fc map[string]any) { limiter(fc)["one_time_burst"] = int64(1) << 50 },
 		"limiter no buckets": func(fc map[string]any) { nic(fc)["rx_rate_limiter"] = map[string]any{} },
 		"unknown key":        func(fc map[string]any) { fc["cpu-config"] = "/etc/passwd" },
+		// Cloud Hypervisor has one limiter per interface, and none for entropy.
+		"rx and tx differ": func(fc map[string]any) { delete(nic(fc), "rx_rate_limiter") },
+		"entropy limited": func(fc map[string]any) {
+			fc["entropy"] = map[string]any{"rate_limiter": map[string]any{"ops": map[string]any{"size": 1, "refill_time": 1}}}
+		},
 	}
 	for name, mutate := range cases {
 		fc := agentFC()
 		mutate(fc)
-		if _, err := ChrootConfig(encode(t, fc), vm, paths); err == nil {
+		if _, err := CloudConfig(encode(t, fc), vm, paths); err == nil {
 			t.Errorf("%s: accepted", name)
 		} else if ErrorCode(err) != ErrInvalidConfig {
 			t.Errorf("%s: code %s (%v)", name, ErrorCode(err), err)
 		}
 	}
-	if _, err := ChrootConfig([]byte(`{}{}`), vm, paths); err == nil {
+	if _, err := CloudConfig([]byte(`{}{}`), vm, paths); err == nil {
 		t.Error("two objects: accepted")
 	}
 }

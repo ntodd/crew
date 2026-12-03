@@ -34,7 +34,7 @@ func (p Paths) Vmctl() string { return p.bin("crew-vmctl") }
 func (p Paths) JailBase() string { return filepath.Join(p.Data, "jail") }
 
 // JailDir is a VM's directory in the jail. Its root/ holds what the VMM
-// is given (the clone, the kernel and the checked fc.json), and beside
+// is given (the clone, the kernel and its configuration), and beside
 // it crew-vmctl keeps the files systemd and it write as root
 // (console.log, fc.stderr, exited.json, lease), where the agent can't
 // put a symlink in their way. The firecracker/ level is the layout

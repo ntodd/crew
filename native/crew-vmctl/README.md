@@ -123,8 +123,8 @@ The agent writes, in `vms/<vm_id>/`:
   The rest is the agent's and ignored.
 - `fc.json`: the VM's kernel, disk, machine and network with host paths,
   in the schema of Firecracker's config file (Crew's VMs ran under
-  Firecracker first; `cloud-run` turns it into Cloud Hypervisor's
-  configuration). It's decoded against the part of the schema Crew uses;
+  Firecracker first; `start` builds Cloud Hypervisor's configuration from
+  what it checked). It's decoded against the part of the schema Crew uses;
   anything else (`vsock`, `initrd_path`, `mmds-config`, `balloon`,
   `cpu-config`, `huge_pages`, `io_engine`, `logger`, `metrics`, a second
   drive or interface) is refused. Every value is checked:
@@ -136,9 +136,11 @@ The agent writes, in `vms/<vm_id>/`:
   - `machine-config` is the size's vCPUs and memory, `smt: false`;
   - `network-interfaces` is one: `eth0` on the lease's tap with the
     lease's MAC (`02:c2` and the guest address);
-  - `entropy` is there;
+  - `entropy` is there, unlimited: Cloud Hypervisor has no rate limiter
+    for it;
   - every rate limiter has a bucket; sizes are 1 to 2^40, refill times 1
-    to 60,000 ms.
+    to 60,000 ms; the receive and transmit limiters are the same, since
+    Cloud Hypervisor has one per interface.
 - `rootfs.ext4`: the clone. A regular file with one link, owned by the
   agent (the connecting uid), on the jail's filesystem.
 - `kernel`: the agent's copy of the image's kernel (a reflink where the
@@ -169,7 +171,7 @@ stays so.
 | `root/` | What the VMM is given, bound read-only into its unit |
 | `root/rootfs.ext4` | A hard link to the clone, which is given to the VM's uid and gid, 0600 |
 | `root/kernel` | A hard link to the VM's copy of the kernel |
-| `root/fc.json` | Rebuilt from the checked values, with the paths relative to `root/`. 0400, the VM's. |
+| `root/vm-config.json` | Cloud Hypervisor's configuration, the body of its `vm.create`, built by `start` (below). 0400, the VM's: its command line holds the guest's token. |
 | `lease` | The lease index, for `cleanup` and `list` |
 | `console.log`, `fc.stderr` | Empty, 0640, owned by the agent, which caps the console (§11.3) |
 | `exited.json` | The exit record, once the unit ends |
@@ -216,16 +218,9 @@ The unit's command runs in two steps:
    systemd's `User=` would need a passwd entry, which lease ids
    deliberately lack, and Flatcar has no `setpriv`.
 2. **`crew-vmctl cloud-run <vm_id>`**, as the lease, never as root. It
-   reads `root/fc.json` and builds Cloud Hypervisor's configuration: the
-   kernel and command line, boot and maximum vCPUs both the size's, the
-   boot memory without transparent huge pages, the clone with direct I/O
-   and its rate limiter, the tap with the lease's MAC, its rate limiter
-   and checksum and segmentation offloads on, a serial port on the VMM's
-   stdout (which the unit appends to `console.log`) and no virtio
-   console. Cloud Hypervisor has one rate limiter per interface and none
-   for entropy, so an `fc.json` whose receive and transmit limiters
-   differ, or that limits entropy, fails here, as the unit's failure.
-   It then starts `cloud-hypervisor --api-socket fd=3 --event-monitor
+   reads `root/vm-config.json`, which it sends as it is, and the tap of
+   the lease `start` recorded in the jail directory, for its Landlock
+   rules. It starts `cloud-hypervisor --api-socket fd=3 --event-monitor
    fd=4` from a thread Landlock confines to the files the VMM needs:
    itself, the kernel, the clone, `/dev/kvm`, `/dev/net/tun`,
    `/dev/urandom`, the tap's `tun_flags`, and on arm64 the host's CPU
@@ -234,6 +229,15 @@ The unit's command runs in two steps:
    guest's token, on the command line, is never in `ps`, the unit's
    properties or the journal. Once `vm.boot` has answered it tells
    systemd `READY=1`.
+
+`root/vm-config.json` gives the VM the kernel and command line, boot and
+maximum vCPUs both the size's, its boot memory rounded up to 2 MiB
+(`cloudMemoryMiB`) without transparent huge pages, the clone with direct
+I/O and its rate limiter, the tap with the lease's MAC, its rate limiter
+and checksum and segmentation offloads on, Cloud Hypervisor's own
+Landlock with the tap's `tun_flags`, a serial port on the VMM's stdout
+(which the unit appends to `console.log`) and no virtio console.
+`cloud_test.go` pins the whole of it for one VM (`cloudBody`).
 
 A guest that reboots, or panics (`panic=1` reboots it), ends its VM:
 Cloud Hypervisor would boot it again on its used disk, with a token the

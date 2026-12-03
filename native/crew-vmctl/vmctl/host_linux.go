@@ -319,9 +319,10 @@ func createAt(dfd int, name string, mode uint32, data []byte, uid, gid int) erro
 
 // PrepareJail lays out jail/firecracker/<vm_id>/ (README.md): root/ with
 // hard links to the clone (given to the VM's uid, 0600) and the kernel,
-// and the checked fc.json; beside it the lease and the console and
-// stderr files systemd appends to, owned by the agent so it can cap the
-// console.
+// and Cloud Hypervisor's configuration, the VM's uid's alone (0400): its
+// command line holds the guest's token. Beside root/, the lease and the
+// console and stderr files systemd appends to, owned by the agent so it
+// can cap the console.
 func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 	vm, uid, gid := j.VM, j.VM.Lease.UID, j.VM.Lease.GID
 	dfd, err := unix.Open(h.Paths.Data, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
@@ -409,7 +410,7 @@ func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 		return fmt.Errorf("linking the kernel into the jail: %w", err)
 	}
 
-	return createAt(cfd, "fc.json", 0o400, j.Config, uid, gid)
+	return createAt(cfd, VMConfigFile, 0o400, j.Config, uid, gid)
 }
 
 func checkFile(fd, owner int, dev uint64, clone bool) error {

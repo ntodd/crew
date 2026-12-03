@@ -86,7 +86,7 @@ func (n VMNet) Lease(index int) (Lease, error) {
 	guest := addr(2).As4()
 	return Lease{
 		Index:   index,
-		Tap:     "crewt" + strconv.Itoa(index),
+		Tap:     tapName(index),
 		UID:     UIDBase + index,
 		GID:     UIDBase + index,
 		Gateway: addr(1).String(),
@@ -94,3 +94,6 @@ func (n VMNet) Lease(index int) (Lease, error) {
 		MAC:     fmt.Sprintf("02:c2:%02x:%02x:%02x:%02x", guest[0], guest[1], guest[2], guest[3]),
 	}, nil
 }
+
+// tapName is lease index's tap: crewt<index>.
+func tapName(index int) string { return "crewt" + strconv.Itoa(index) }

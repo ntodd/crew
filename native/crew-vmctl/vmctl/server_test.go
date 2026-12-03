@@ -1,7 +1,9 @@
 package vmctl
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -216,7 +218,12 @@ func TestStart(t *testing.T) {
 		sys := box.fakeSys
 		sys.exists[SharedHostMarker] = shared
 		sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		fc := agentFC()
+		drv(fc)["rate_limiter"] = map[string]any{
+			"bandwidth": map[string]any{"size": 100000000, "refill_time": 1000},
+			"ops":       map[string]any{"size": 3000, "refill_time": 1000},
+		}
+		sys.agent[vmID+"/fc.json"] = encode(t, fc)
 		s := server(t, sys, now)
 
 		resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
@@ -227,9 +234,13 @@ func TestStart(t *testing.T) {
 			t.Fatalf("jails: %+v", sys.jails)
 		}
 		j := sys.jails[0]
-		want, _ := ChrootConfig(encode(t, agentFC()), j.VM, paths)
-		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || string(j.Config) != string(want) || j.Owner != agentPeer {
+		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || j.Owner != agentPeer {
 			t.Fatalf("jail: %+v", j)
+		}
+		// The jail gets Cloud Hypervisor's whole configuration, built here.
+		var config bytes.Buffer
+		if err := json.Indent(&config, j.Config, "", "  "); err != nil || config.String() != cloudBody {
+			t.Fatalf("the jail's configuration:\n%s\n%v", j.Config, err)
 		}
 		vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
 		if !sys.ranExactly(cloudUnit(vm, paths, now)...) {

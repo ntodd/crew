@@ -12,9 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -73,33 +73,32 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 	return append(args, "--", p.Vmctl(), "cloud-run-as", strconv.Itoa(vm.Lease.UID), strconv.Itoa(vm.Lease.GID), vm.ID)
 }
 
-func cloudConfig(c fcConfig, dir string) ([]byte, error) {
-	if len(c.Drives) != 1 || len(c.NetworkInterfaces) != 1 {
-		return nil, fmt.Errorf("expected one job disk and one network interface")
-	}
-	iface := c.NetworkInterfaces[0]
-	if !reflect.DeepEqual(iface.RxRateLimiter, iface.TxRateLimiter) {
-		return nil, fmt.Errorf("Cloud Hypervisor requires matching receive and transmit limits")
-	}
-	if c.Entropy != nil && c.Entropy.RateLimiter != nil {
-		return nil, fmt.Errorf("Cloud Hypervisor does not support an entropy rate limit")
-	}
+// VMConfigFile is Cloud Hypervisor's configuration for a VM, the body of
+// its vm.create, in the jail's root/. start builds it as root, and
+// cloud-run sends it as it is.
+const VMConfigFile = "vm-config.json"
+
+// cloudConfig is Cloud Hypervisor's configuration for vm: the size's
+// vCPUs and boot memory, the kernel and the clone in dir (the jail's
+// root/), the lease's tap and MAC, the kernel command line and the
+// disk's and network's rate limiters.
+func cloudConfig(vm VM, cmdline string, diskLimit, netLimit *rateLimiter, dir string) ([]byte, error) {
 	// Direct I/O: the guest has its own page cache, and a second copy on the
 	// host would be charged to the job's unit and fill what it has to spare.
-	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "direct": true, "rate_limiter_config": c.Drives[0].RateLimiter}
+	disk := map[string]any{"path": filepath.Join(dir, "rootfs.ext4"), "image_type": "Raw", "direct": true, "rate_limiter_config": diskLimit}
 	// Cloud Hypervisor leaves checksum and segmentation offloads off unless asked.
 	// Without them a job moves about a tenth of the traffic for nine times the CPU.
-	nic := map[string]any{"tap": iface.HostDevName, "mac": iface.GuestMAC, "rate_limiter_config": iface.TxRateLimiter,
+	nic := map[string]any{"tap": vm.Lease.Tap, "mac": vm.Lease.MAC, "rate_limiter_config": netLimit,
 		"offload_tso": true, "offload_ufo": true, "offload_csum": true}
 	return json.Marshal(map[string]any{
-		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": c.BootSource.BootArgs},
-		"cpus":    map[string]int{"boot_vcpus": c.MachineConfig.VCPUCount, "max_vcpus": c.MachineConfig.VCPUCount},
+		"payload": map[string]any{"kernel": filepath.Join(dir, "kernel"), "cmdline": cmdline},
+		"cpus":    map[string]int{"boot_vcpus": vm.VCPUs, "max_vcpus": vm.VCPUs},
 		// Concurrent short-lived jobs can stall on host compaction when the VMM requests huge pages.
-		"memory": map[string]any{"size": int64(cloudMemoryMiB(c.MachineConfig.MemSizeMiB)) << 20, "thp": false},
+		"memory": map[string]any{"size": int64(cloudMemoryMiB(BootMiB(vm.MemoryMiB))) << 20, "thp": false},
 		// Cloud Hypervisor's own rules, on the threads that run the guest.
 		// startConfined confines the whole process.
 		"landlock_enable": true,
-		"landlock_rules":  []map[string]string{{"path": filepath.Join("/sys/class/net", iface.HostDevName, "tun_flags"), "access": "r"}},
+		"landlock_rules":  []map[string]string{{"path": filepath.Join("/sys/class/net", vm.Lease.Tap, "tun_flags"), "access": "r"}},
 		"disks":           []any{disk},
 		"net":             []any{nic},
 		// The VMM's stdout, which the unit appends to console.log. Given the path,
@@ -118,19 +117,17 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 // measured overhead, and inside the unit's MemoryMax.
 func cloudMemoryMiB(bootMiB int) int { return bootMiB + bootMiB%2 }
 
-// RunCloud runs as the job's uid. Pass the guest token in a private API
-// request so it never appears in ps, the unit properties or journald.
+// RunCloud runs as the job's uid. It sends the configuration start built
+// (VMConfigFile) as it is, in a private API request, so the guest's token
+// on its command line never appears in ps, the unit properties or
+// journald.
 func RunCloud(p Paths, id, notify string) error {
 	dir := p.Chroot(id)
-	data, err := os.ReadFile(filepath.Join(dir, "fc.json"))
+	body, err := os.ReadFile(filepath.Join(dir, VMConfigFile))
 	if err != nil {
 		return err
 	}
-	var cfg fcConfig
-	if err = json.Unmarshal(data, &cfg); err != nil {
-		return err
-	}
-	body, err := cloudConfig(cfg, dir)
+	tap, err := jailTap(p, id)
 	if err != nil {
 		return err
 	}
@@ -159,7 +156,7 @@ func RunCloud(p Paths, id, notify string) error {
 	cmd.ExtraFiles = []*os.File{fd, monitor}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	err = startConfined(cmd, cloudRules(p, dir, cfg.NetworkInterfaces[0].HostDevName, runtime.GOARCH))
+	err = startConfined(cmd, cloudRules(p, dir, tap, runtime.GOARCH))
 	monitor.Close()
 	if err != nil {
 		fd.Close()
@@ -226,6 +223,21 @@ func RunCloud(p Paths, id, notify string) error {
 		return nil
 	}
 	return err
+}
+
+// jailTap is the tap of the lease start recorded in the VM's jail
+// directory, root's, which the unit binds in: the VMM's Landlock rules
+// name it.
+func jailTap(p Paths, id string) (string, error) {
+	body, err := os.ReadFile(leaseFile(p, id))
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(body)))
+	if err != nil || n < 1 || n >= MaxLeases {
+		return "", fmt.Errorf("%s: %q isn't a lease", leaseFile(p, id), body)
+	}
+	return tapName(n), nil
 }
 
 // ExitStatus is what cloud-run exits with after err: the VMM's own status,

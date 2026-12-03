@@ -3,15 +3,15 @@ package vmctl
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 )
 
 // The agent writes vms/<vm_id>/fc.json, with host paths and the size's
 // rate limiters (§11.3), in the schema of Firecracker's configuration
 // file, which Crew's VMs ran under first. crew-vmctl decodes it against
 // the subset of the schema Crew uses (anything else is refused), checks
-// every value against vm.json and fixed bounds, and writes the jail's
-// fc.json from what it checked, which cloud-run turns into Cloud
-// Hypervisor's configuration (cloudConfig).
+// every value against vm.json and fixed bounds, and builds Cloud
+// Hypervisor's configuration from what it checked (cloudConfig).
 
 type fcConfig struct {
 	BootSource        bootSource  `json:"boot-source"`
@@ -66,16 +66,14 @@ type entropy struct {
 // Bounds on rate limiters: a bucket holds at most 1 TiB (or 2^40 ops)
 // and refills in 1 ms to a minute.
 const (
-	maxBucket    = int64(1) << 40
-	maxRefillMs  = 60_000
-	maxBootArgs  = 2048 // the kernel's COMMAND_LINE_SIZE on arm64 and x86
-	chrootKernel = "/kernel"
-	chrootRootfs = "/rootfs.ext4"
+	maxBucket   = int64(1) << 40
+	maxRefillMs = 60_000
+	maxBootArgs = 2048 // the kernel's COMMAND_LINE_SIZE on arm64 and x86
 )
 
-// ChrootConfig checks the agent's fc.json against vm and returns the
-// jail's fc.json, with the paths relative to the jail's root/.
-func ChrootConfig(body []byte, vm VM, p Paths) ([]byte, error) {
+// CloudConfig checks the agent's fc.json against vm and returns Cloud
+// Hypervisor's configuration for the VM, with its files in the jail.
+func CloudConfig(body []byte, vm VM, p Paths) ([]byte, error) {
 	if len(body) > MaxFile {
 		return nil, fail(ErrInvalidConfig, "fc.json is over %d bytes", MaxFile)
 	}
@@ -91,14 +89,8 @@ func ChrootConfig(body []byte, vm VM, p Paths) ([]byte, error) {
 	if err := check(&c, vm, p); err != nil {
 		return nil, err
 	}
-
-	c.BootSource.KernelImagePath = chrootKernel
-	c.Drives[0].PathOnHost = chrootRootfs
-	out, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(out, '\n'), nil
+	n := c.NetworkInterfaces[0]
+	return cloudConfig(vm, c.BootSource.BootArgs, c.Drives[0].RateLimiter, n.TxRateLimiter, p.Chroot(vm.ID))
 }
 
 func check(c *fcConfig, vm VM, p Paths) error {
@@ -155,12 +147,16 @@ func check(c *fcConfig, vm VM, p Paths) error {
 			return bad("network: %v", err)
 		}
 	}
+	// Cloud Hypervisor has one rate limiter per interface, and none for entropy.
+	if !reflect.DeepEqual(n.RxRateLimiter, n.TxRateLimiter) {
+		return bad("the receive and transmit limiters must be the same")
+	}
 
 	if c.Entropy == nil {
 		return bad("the VM gets a virtio-rng device (entropy)")
 	}
-	if err := checkLimiter(c.Entropy.RateLimiter); err != nil {
-		return bad("entropy: %v", err)
+	if c.Entropy.RateLimiter != nil {
+		return bad("entropy can't be rate limited")
 	}
 	return nil
 }
