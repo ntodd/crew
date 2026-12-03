@@ -168,8 +168,8 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     for f <- ~w(bin/cloud-hypervisor etc/nft.conf etc/connlimit.rules),
         do: assert(File.exists?(Path.join(new, f)), f)
 
-    # Every Linux box runs Cloud Hypervisor; the release's Firecracker stays in agent/.
-    for f <- ~w(bin/jailer bin/firecracker), do: refute(File.exists?(Path.join(new, f)), f)
+    # Root runs crew-vmctl and the VMM, nothing else from the release.
+    assert Enum.sort(File.ls!(Path.join(new, "bin"))) == ["cloud-hypervisor", "crew-vmctl"]
 
     for unit <- vmctl_units() do
       text = File.read!(Path.join([new, "etc/systemd", unit]))

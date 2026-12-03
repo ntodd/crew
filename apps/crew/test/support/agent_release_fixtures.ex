@@ -3,9 +3,8 @@ defmodule Crew.AgentReleaseFixtures do
   Signed agent and cache tarballs for tests (§20.1), named and laid out
   as CI publishes them: `crew-<component>-<version>-<target>.tar.gz`,
   each with its `.sha256` and `.sig`. The tarballs are tiny but real:
-  the agent's has stand-ins for `bin/crew_agent`, `bin/crew-vmctl`,
-  `bin/cloud-hypervisor`, and the `bin/jailer` and `bin/firecracker`
-  releases still carry, and crew-vmctl's real `etc/`
+  the agent's has stand-ins for `bin/crew_agent`, `bin/crew-vmctl` and
+  `bin/cloud-hypervisor`, and crew-vmctl's real `etc/`
   (`native/crew-vmctl/etc`: the ruleset and the units); the cache's has
   `bin/crew_cache`.
   """
@@ -53,8 +52,6 @@ defmodule Crew.AgentReleaseFixtures do
       {"bin/crew_agent", "#!/bin/sh\necho crew_agent #{version}\n"},
       {"bin/crew-vmctl", "#!/bin/sh\necho crew-vmctl #{version}\n"},
       {"bin/cloud-hypervisor", "#!/bin/sh\necho cloud-hypervisor\n"},
-      {"bin/jailer", "#!/bin/sh\necho jailer\n"},
-      {"bin/firecracker", "#!/bin/sh\necho firecracker\n"},
       {"etc/nft.conf", File.read!(Path.join(@vmctl_etc, "nft.conf"))},
       {"etc/connlimit.rules", File.read!(Path.join(@vmctl_etc, "connlimit.rules"))}
     ] ++
