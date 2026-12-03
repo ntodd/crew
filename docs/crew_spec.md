@@ -1037,8 +1037,12 @@ with 16 GiB free (largest free: 12 GiB on m3max)".
   everything the report would pin, and Accept is for that report: one
   the box sent while the admin looked isn't accepted.
 
-**Worked example** (`Crew.Scheduler.PlanTest` holds these counts): 30
-queued `crew-m` jobs (4 vCPU, 8 GiB, 60 GiB) from one repo.
+**Worked example** (`Crew.Scheduler.PlanTest`, "the worked example
+(§8.3)", holds these figures with linux-a on Cloud Hypervisor: the 16
+and 14, linux-a's 34.5 vCPUs and 60,212 MiB, 8,480 MiB an `m` VM with 7
+placed, the largest VM it reports, booted with 59,865 MiB, filling the
+60,212, and the 8,455 MiB it counted under Firecracker): 30 queued
+`crew-m` jobs (4 vCPU, 8 GiB, 60 GiB) from one repo.
 
 | Box | Reported | Allocatable | Fits m |
 |---|---|---|---|
@@ -1053,8 +1057,10 @@ reserve) + 41 (page tables, ⌊8,391 / 200⌋) = 8,480 MiB on linux-a, and
 8,192 + 128 + 199 = 8,519 MiB on vz. Under Firecracker linux-a counted
 8,192 + 64 + 199 = 8,455 MiB, which gave the same 7.)
 
-**Spare worked example** (in `Crew.Scheduler.PlanSpareTest`): linux-a,
-empty, with `spare_pct` 50, holds 3 spare `m` VMs. Memory allows
+**Spare worked example** (`Crew.Scheduler.PlanSpareTest`, "the worked
+example: linux-a at 50% holds 3 spare m VMs", with linux-a on Cloud
+Hypervisor): linux-a, empty, with `spare_pct` 50, holds 3 spare `m`
+VMs. Memory allows
 ⌊30,106 / 8,480⌋ = 3 (half of 60,212 is 30,106), and vCPUs allow
 ⌊17.25 / 4⌋ = 4 (half of 34.5). Regular jobs can still use the other 4
 slots the box has for `m`.
