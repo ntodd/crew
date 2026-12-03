@@ -37,8 +37,10 @@ defmodule Crew.Boxes.Flatcar do
   `agent/`. The scripts are `priv/flatcar/`.
 
   **Reprovision** (`mode: :reprovision`) is the same box without a join
-  token, a Tailscale key or a release: for a new OS disk over the data
-  disk it had, which keeps the agent, its identity and the tailnet node.
+  token or a Tailscale key: for a new OS disk over the data disk it had,
+  which keeps the agent, its identity and the tailnet node. With a
+  `:release` (and then `:url` for the agent's socket), it brings the
+  release the box moves to when it's newer than the data disk's.
 
   The pins are `images/flatcar/VERSION`'s, compiled in.
   """
@@ -167,7 +169,7 @@ defmodule Crew.Boxes.Flatcar do
         bad_uplink: uplink?(opts[:uplink]),
         bad_blocked_ranges: blocked_ranges?(opts[:extra_blocked]),
         bad_ssh_key: Enum.all?(opts.ssh_keys, &ssh_key?/1)
-      ] ++ if(opts.mode == :provision, do: provision_checks(opts), else: [])
+      ] ++ mode_checks(opts)
 
     case Enum.find(checks, fn {_error, ok?} -> not ok? end) do
       nil -> with :ok <- validate_disks(opts), do: {:ok, build(opts)}
@@ -175,12 +177,20 @@ defmodule Crew.Boxes.Flatcar do
     end
   end
 
-  # What only a first boot needs: the control plane, the token, the
-  # release and the key it's checked against.
-  defp provision_checks(opts) do
+  # What a first boot needs: the control plane, the token, the release
+  # and the key it's checked against. A reprovision needs no token, and a
+  # release only if it brings one (release_files/1).
+  defp mode_checks(%{mode: :provision} = opts),
+    do: List.insert_at(release_checks(opts), 1, {:invalid_token, is_binary(opts[:join_token])})
+
+  defp mode_checks(%{mode: :reprovision} = opts) when opts.release != nil,
+    do: release_checks(opts)
+
+  defp mode_checks(_opts), do: []
+
+  defp release_checks(opts) do
     [
       bad_url: url?(opts[:url]),
-      invalid_token: is_binary(opts[:join_token]),
       no_release: release?(opts[:release]),
       no_release_key: match?(<<_::binary-size(32)>>, opts[:release_key])
     ]
@@ -584,6 +594,7 @@ defmodule Crew.Boxes.Flatcar do
       ] ++
         for({name, script} <- @scripts, do: text("/etc/crew-box/#{name}", script)) ++
         release_key_file(opts[:release_key]) ++
+        if(opts[:release], do: [release_file(opts)], else: []) ++
         if(provision?, do: provision_files(opts), else: []) ++
         if(provision? and one_disk?(opts), do: [fresh_data()], else: [])
 
@@ -631,38 +642,46 @@ defmodule Crew.Boxes.Flatcar do
     """)
   end
 
+  # A first boot's secrets, root's alone, which crew-provision deletes.
   defp provision_files(opts) do
-    release = opts.release
-    key = opts.release_key
-
     [
       secret(
         "/etc/crew-box/provision.env",
         env(CREW_URL: opts.url, CREW_JOIN_TOKEN: opts.join_token, CREW_BOX_NAME: opts.name)
-      ),
-      text(
-        "/etc/crew-box/release.env",
-        env(
-          [
-            CREW_VERSION: release.version,
-            CREW_TARGET: target(opts.arch),
-            CREW_AGENT_URL: release.agent.url,
-            CREW_AGENT_SHA256: release.agent.sha256,
-            CREW_AGENT_SIG: release.agent.signature,
-            CREW_CACHE_URL: release.cache.url,
-            CREW_CACHE_SHA256: release.cache.sha256,
-            CREW_CACHE_SIG: release.cache.signature,
-            CREW_AGENT_SOCKET_URL: socket_url(opts.url),
-            CREW_RELEASE_PUBLIC_KEY: Base.encode64(key),
-            CREW_RELEASE_KEY_FINGERPRINT: CrewProtocol.Auth.fingerprint(key)
-          ] ++ if(dev?(opts), do: [CREW_DEV: "1"], else: [])
-        )
       )
     ] ++
       case opts[:tailscale_auth_key] do
         key when is_binary(key) and key != "" -> [secret("/etc/crew-box/tailscale-authkey", key)]
         _ -> []
       end
+  end
+
+  # The release agent-install.sh installs, in a first boot's Ignition and
+  # in a reprovision's, which is how a box gets onto a release its old OS
+  # disk's scripts can't install (a Firecracker box onto Cloud
+  # Hypervisor). Nothing in it is secret.
+  defp release_file(opts) do
+    release = opts.release
+    key = opts.release_key
+
+    text(
+      "/etc/crew-box/release.env",
+      env(
+        [
+          CREW_VERSION: release.version,
+          CREW_TARGET: target(opts.arch),
+          CREW_AGENT_URL: release.agent.url,
+          CREW_AGENT_SHA256: release.agent.sha256,
+          CREW_AGENT_SIG: release.agent.signature,
+          CREW_CACHE_URL: release.cache.url,
+          CREW_CACHE_SHA256: release.cache.sha256,
+          CREW_CACHE_SIG: release.cache.signature,
+          CREW_AGENT_SOCKET_URL: socket_url(opts.url),
+          CREW_RELEASE_PUBLIC_KEY: Base.encode64(key),
+          CREW_RELEASE_KEY_FINGERPRINT: CrewProtocol.Auth.fingerprint(key)
+        ] ++ if(dev?(opts), do: [CREW_DEV: "1"], else: [])
+      )
+    )
   end
 
   # Root's copy of the release key, root's (Ignition's default) in /etc:

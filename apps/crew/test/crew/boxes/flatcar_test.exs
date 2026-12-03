@@ -867,6 +867,37 @@ defmodule Crew.Boxes.FlatcarTest do
       config = reprovision(type: "linux-metal", data_disk: "/dev/nvme1n1")
       assert body(config, "crew-format-data.service") =~ "format-data.sh /dev/nvme1n1"
     end
+
+    # Only an Ignition replaces /etc/crew-box, so it brings the release a
+    # box moves to (a Firecracker box to Cloud Hypervisor): the first
+    # install's release.env, which holds nothing secret.
+    test "carries the release to move to, as a first boot's, and no secret" do
+      config = reprovision(release: @opts.release, url: @opts.url)
+      release = contents(config, "/etc/crew-box/release.env")
+      assert release == contents(ignition(), "/etc/crew-box/release.env")
+      assert release =~ ~s(CREW_VERSION="0.3.0")
+      assert release =~ ~s(CREW_AGENT_SOCKET_URL="wss://crew.tail1234.ts.net/agent/websocket")
+      assert file(config, "/etc/crew-box/release.env")["mode"] == 0o644
+
+      text = Jason.encode!(config)
+      refute text =~ "cj_"
+      refute text =~ "tskey"
+      refute file?(config, "/etc/crew-box/provision.env")
+      refute file?(config, "/etc/crew-box/tailscale-authkey")
+    end
+
+    test "without a release, carries none" do
+      refute file?(reprovision(), "/etc/crew-box/release.env")
+    end
+
+    test "a release needs the control plane's URL and the release key" do
+      base = Map.merge(@opts, %{mode: :reprovision, join_token: nil, tailscale_auth_key: nil})
+      assert {:error, :bad_url} = Flatcar.ignition(%{base | url: nil})
+      assert {:error, :no_release_key} = Flatcar.ignition(%{base | release_key: nil})
+
+      assert {:error, :no_release} =
+               Flatcar.ignition(%{base | release: %{version: "0.3.0", agent: nil, cache: nil}})
+    end
   end
 
   describe "refuses" do

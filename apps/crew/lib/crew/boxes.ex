@@ -604,7 +604,10 @@ defmodule Crew.Boxes do
   Tailscale key, for a new OS disk over the box's data. A `linux-metal`
   box keeps the layout it was added with; its OS disk and data disk are
   `params["os_disk"]` and `params["data_disk"]`, or the ones it was added
-  with. Admins only; audited.
+  with. It brings the newest release for the arch, if this control plane
+  has one, which the box moves to at boot when it's newer than the data
+  disk's: how a Firecracker box gets onto Cloud Hypervisor. Admins only;
+  audited.
   """
   def reprovision_ignition(%Scope{} = scope, %Box{} = box, params) do
     cond do
@@ -617,6 +620,7 @@ defmodule Crew.Boxes do
       true ->
         token = enrollment(box.id)
         disks = if box.type == "linux-metal", do: reprovision_disks(disks(box), params), else: %{}
+        release = reprovision_release(params["arch"])
 
         with {:ok, config} <-
                Flatcar.ignition(%{
@@ -630,12 +634,28 @@ defmodule Crew.Boxes do
                  os_disk: disks[:os_disk],
                  data_disk: disks[:data_disk],
                  ssh_keys: split_keys(params["ssh_keys"]),
+                 url: Crew.Config.base_url(),
+                 release: release,
                  # Root's copy, for the updates' root half (§20.2).
-                 release_key: Crew.Config.release_public_key()
+                 release_key: Crew.Config.release_public_key(),
+                 dev: Crew.Config.dev?()
                }) do
-          Audit.log(scope, "box.reprovision_ignition", box, %{"arch" => params["arch"]})
+          Audit.log(scope, "box.reprovision_ignition", box, %{
+            "arch" => params["arch"],
+            "version" => release && release.version
+          })
+
           {:ok, config}
         end
+    end
+  end
+
+  defp reprovision_release(arch) do
+    with true <- arch in Flatcar.arches(),
+         {:ok, release} <- Releases.install_set(Flatcar.target(arch)) do
+      %{version: release.version, agent: artifact(release.agent), cache: artifact(release.cache)}
+    else
+      _ -> nil
     end
   end
 

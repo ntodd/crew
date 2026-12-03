@@ -395,6 +395,37 @@ defmodule Crew.BoxesFlatcarTest do
              }
     end
 
+    # The box moves to it at boot if it's newer than what the data disk
+    # has (agent-install.sh), which is how a Firecracker box gets onto
+    # Cloud Hypervisor.
+    test "carries the newest release for the arch, and the control plane's URL", %{
+      admin: admin,
+      box: box,
+      key: key
+    } do
+      assert {:ok, config} = Boxes.reprovision_ignition(admin, box, %{"arch" => "arm64"})
+      release = file(config, "/etc/crew-box/release.env")
+      assert release =~ ~s(CREW_VERSION="0.3.0")
+      assert release =~ ~s(CREW_TARGET="linux-arm64")
+      assert release =~ "/releases/download/v0.3.0/crew-agent-0.3.0-linux-arm64.tar.gz"
+      assert release =~ ~s(CREW_RELEASE_PUBLIC_KEY="#{Base.encode64(key.public)}")
+      assert release =~ "/agent/websocket"
+
+      assert [%{metadata: %{"version" => "0.3.0"}}] =
+               Repo.all(
+                 from(e in Crew.Audit.Event, where: e.action == "box.reprovision_ignition")
+               )
+    end
+
+    test "carries no release when this control plane has none for the arch", %{
+      admin: admin,
+      box: box
+    } do
+      Repo.delete_all(Crew.Agents.Release)
+      assert {:ok, config} = Boxes.reprovision_ignition(admin, box, %{"arch" => "amd64"})
+      refute Enum.any?(config["storage"]["files"], &(&1["path"] == "/etc/crew-box/release.env"))
+    end
+
     test "takes another data disk and a break-glass key", %{admin: admin, box: box} do
       assert {:ok, config} =
                Boxes.reprovision_ignition(admin, box, %{
