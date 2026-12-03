@@ -62,6 +62,14 @@ agent's, and `nft.conf` names `10.200.0.0/16`). It clears its
 environment at start, and runs `ip`, `nft`, `iptables-nft-*`,
 `systemctl` and `systemd-run` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
 
+Every box runs its VMs under Cloud Hypervisor. `/etc/crew-box/native-worker`
+(root's; `crew-worker-enroll` writes it) marks a **shared host**, a
+Debian or Ubuntu machine Crew runs on beside other workloads: crew-net
+accepts the host's own forwarded traffic in Crew's forward chain and
+leaves the host's `mangle` policies to it, `nft-verify` checks it that
+way, and `reboot` is refused. A Flatcar box has no marker: the ruleset
+and `mangle` table are Crew's alone, and Crew may reboot it.
+
 ## Protocol
 
 One JSON object per connection, on one line, at most 4 KiB; one JSON
@@ -87,10 +95,10 @@ range's capacity less one (16,383 for a /16). `force` is a boolean.
 | `pair-add` / `pair-del` | `lease_index` (and `vm_id` to delete) | `crewt<n> . <guest>` in `inet crew`'s `vm_pairs`. Deleting one that's gone is fine. |
 | `nft-verify` | | Compares the loaded rules with the shipped ones (below): `nft_mismatch` on any difference. Then checks that `site4` holds everything crew-net puts there (more is fine): `site4_not_ready` if not. Answers `site4: {egress, prefixes}`, the egress address in it if crew-vmctl knows one. It only looks. |
 | `site4` | | Refills `site4` now, as crew-net's timer does. The agent asks when it learns a new egress address. |
-| `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. |
+| `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. Refused (`bad_request`) on a shared host, whose reboots are its operator's. |
 | `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log`, `fc.stderr` and `fc.log` into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started. |
 | `restart-cache` | | `systemctl restart --no-block crew-cache.service` (§20.2). |
-| `info` | | crew-vmctl's version, Firecracker's (`firecracker --version`) and systemd's, for `driver_version` and the systemd ≥ 252 check. |
+| `info` | | crew-vmctl's version, Cloud Hypervisor's (`cloud-hypervisor --version`, as `cloud-hypervisor`) and systemd's, for `driver_version` and the systemd ≥ 252 check; and `can_reboot`, false on a shared host, where `reboot` is refused, so the agent offers `box.restart` only where it's true. |
 
 Error codes: `bad_request`, `unknown_verb`, `invalid_config`,
 `already_launched`, `not_found`, `busy`, `nft_mismatch`,

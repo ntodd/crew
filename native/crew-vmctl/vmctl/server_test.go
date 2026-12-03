@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -207,33 +208,43 @@ func showing(state string) func(argv []string) (string, error) {
 	}
 }
 
+// Every box runs its VMs under Cloud Hypervisor: a Flatcar box, which
+// is Crew's alone, and a shared host (the marker) alike.
 func TestStart(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	box := newBox(t)
-	sys := box.fakeSys
-	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
-	s := server(t, sys, now)
+	for _, shared := range []bool{false, true} {
+		box := newBox(t)
+		sys := box.fakeSys
+		sys.exists[SharedHostMarker] = shared
+		sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
+		sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		s := server(t, sys, now)
 
-	resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
-	if !resp.OK {
-		t.Fatalf("%+v", resp)
-	}
-	if len(sys.jails) != 1 {
-		t.Fatalf("jails: %+v", sys.jails)
-	}
-	j := sys.jails[0]
-	want, _ := ChrootConfig(encode(t, agentFC()), j.VM, paths)
-	if j.VM.ID != vmID || j.VM.Lease.Index != 3 || string(j.Config) != string(want) || j.Owner != agentPeer {
-		t.Fatalf("jail: %+v", j)
-	}
-	vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
-	if !sys.ran(SystemdRunArgv(vm, paths, now)...) {
-		t.Fatalf("commands: %q", sys.cmds)
-	}
-	// It checked the packet filter itself first.
-	if !sys.ran("nft", "-j", "list", "table", "inet", "crew") || !sys.ran("nft", "-j", "list", "set", "inet", "crew", "site4") {
-		t.Fatalf("commands: %q", sys.cmds)
+		resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
+		if !resp.OK {
+			t.Fatalf("shared host %v: %+v", shared, resp)
+		}
+		if len(sys.jails) != 1 {
+			t.Fatalf("jails: %+v", sys.jails)
+		}
+		j := sys.jails[0]
+		want, _ := ChrootConfig(encode(t, agentFC()), j.VM, paths)
+		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || string(j.Config) != string(want) || j.Owner != agentPeer {
+			t.Fatalf("jail: %+v", j)
+		}
+		vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
+		if !sys.ranExactly(cloudUnit(vm, paths, now)...) {
+			t.Fatalf("shared host %v: no Cloud Hypervisor unit in %q", shared, sys.cmds)
+		}
+		for _, c := range sys.cmds {
+			if slices.Contains(c, paths.Jailer()) || slices.Contains(c, paths.Firecracker()) {
+				t.Fatalf("shared host %v: ran Firecracker: %q", shared, c)
+			}
+		}
+		// It checked the packet filter itself first.
+		if !sys.ran("nft", "-j", "list", "table", "inet", "crew") || !sys.ran("nft", "-j", "list", "set", "inet", "crew", "site4") {
+			t.Fatalf("commands: %q", sys.cmds)
+		}
 	}
 }
 
@@ -537,6 +548,17 @@ func TestReboot(t *testing.T) {
 	if !r.OK || !busy.ran("systemd-run", "--on-active=5", "systemctl", "reboot") {
 		t.Fatalf("forced: %+v %q", r, busy.cmds)
 	}
+
+	// A shared host's reboots are its operator's, forced or not.
+	shared := newFake()
+	shared.exists[SharedHostMarker] = true
+	shared.root["/proc/sys/kernel/random/boot_id"] = []byte(boot + "\n")
+	for _, line := range []string{`{"verb":"reboot","boot_id":"` + boot + `"}`, `{"verb":"reboot","boot_id":"` + boot + `","force":true}`} {
+		r = handle(t, server(t, shared, time.Now()), line)
+		if r.OK || r.Error != ErrBadRequest || shared.ran("systemd-run") {
+			t.Fatalf("a shared host, %s: %+v %q", line, r, shared.cmds)
+		}
+	}
 }
 
 func TestCleanup(t *testing.T) {
@@ -601,24 +623,37 @@ func TestNftVerify(t *testing.T) {
 	}
 }
 
-func TestRestartCacheAndInfo(t *testing.T) {
+func TestRestartCache(t *testing.T) {
 	sys := newFake()
-	sys.answer = func(argv []string) (string, error) {
-		switch argv[0] {
-		case paths.Firecracker():
-			return "Firecracker v1.17.0\n\nsome more\n", nil
-		case "systemctl":
-			return "systemd 260 (260.4)\n+PAM +AUDIT\n", nil
-		}
-		return "", nil
-	}
 	s := server(t, sys, time.Now())
 	if r := handle(t, s, `{"verb":"restart-cache"}`); !r.OK || !sys.ran("systemctl", "restart", "--no-block", "crew-cache.service") {
 		t.Fatalf("%+v %q", r, sys.cmds)
 	}
-	r := handle(t, s, `{"verb":"info"}`)
-	if !r.OK || r.Info == nil || *r.Info != (Info{Vmctl: "test", Firecracker: "1.17.0", Systemd: 260}) {
-		t.Fatalf("%+v %+v", r, r.Info)
+}
+
+// info is Cloud Hypervisor's version on every box, and whether the host
+// lets Crew reboot it: a Flatcar box does, a shared host doesn't.
+func TestInfo(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		sys := newFake()
+		sys.exists[SharedHostMarker] = shared
+		sys.answer = func(argv []string) (string, error) {
+			switch argv[0] {
+			case paths.bin("cloud-hypervisor"):
+				return "cloud-hypervisor v54.1.0\n", nil
+			case "systemctl":
+				return "systemd 260 (260.4)\n+PAM +AUDIT\n", nil
+			}
+			return "", fmt.Errorf("%s isn't on this box", argv[0])
+		}
+		r := handle(t, server(t, sys, time.Now()), `{"verb":"info"}`)
+		want := Info{Vmctl: "test", CloudVersion: "v54.1.0", Systemd: 260, CanReboot: !shared}
+		if !r.OK || r.Info == nil || *r.Info != want {
+			t.Fatalf("shared host %v: %+v %+v", shared, r, r.Info)
+		}
+		if sys.ran(paths.Firecracker()) {
+			t.Fatalf("shared host %v: asked Firecracker: %q", shared, sys.cmds)
+		}
 	}
 }
 
