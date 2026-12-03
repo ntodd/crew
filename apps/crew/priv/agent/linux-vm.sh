@@ -86,7 +86,8 @@ ask_token() {
 }
 
 # Prints the box's `crew-box: ` lines from its serial console as they
-# come, until one matches the pattern, for up to 10 minutes.
+# come, until one matches the pattern, for up to 10 minutes. The first
+# line that matched is left in $ended.
 follow() {
   i=0
   seen=0
@@ -97,7 +98,8 @@ follow() {
         tr -d '\r' < "$DIR/serial.log" | grep -a '^crew-box: ' | tail -n +"$((seen + 1))"
         seen=$lines
       fi
-      if tr -d '\r' < "$DIR/serial.log" | grep -aqE "^crew-box: ($1)"; then return 0; fi
+      ended=$(tr -d '\r' < "$DIR/serial.log" | grep -aE "^crew-box: ($1)" | head -n 1)
+      if [ -n "$ended" ]; then return 0; fi
     fi
     if ! systemctl is-active --quiet "$UNIT"; then
       journalctl -u "$UNIT" -n 20 --no-pager >&2 || true
@@ -254,6 +256,14 @@ reimage() {
   chown -R "$USER_NAME:$USER_NAME" "$DIR"
   systemctl start "$UNIT"
   follow 'enrolled|agent started|there.s no agent|the agent|the data disk'
+  # Anything else the box ends on is it saying what went wrong: no data
+  # disk or agent, an agent that didn't start, or a move to the
+  # Ignition's release that failed, which comes ahead of the release it
+  # had starting.
+  case "$ended" in
+    "crew-box: enrolled" | "crew-box: agent started"*) ;;
+    *) fail "$(conf name)'s new OS disk booted, but the box says what went wrong above; crew-box logs shows its console" ;;
+  esac
   say "reimaged $(conf name) with Flatcar $FLATCAR_VERSION; it updates itself from here"
 }
 

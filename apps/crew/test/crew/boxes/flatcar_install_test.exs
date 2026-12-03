@@ -827,6 +827,82 @@ defmodule Crew.Boxes.FlatcarInstallTest do
 
   # A crew-data disk under any name is left alone, and with none, the
   # configured device is what's formatted, or nothing is.
+  # crew-box-status's line on the consoles, after the agent starts. Every
+  # launcher's `crew-box reimage` follows the console until a line like
+  # these, and one installed before this release stops at the first
+  # "crew-box: the agent ..." line.
+  describe "the boot's status line" do
+    setup ctx do
+      etc =
+        render_etc(ctx.root, ctx.key, release(ctx.files), %{mode: :reprovision, join_token: nil})
+
+      agent = Path.join(ctx.data, "agent")
+      File.mkdir_p!(Path.join(agent, "0.2.0"))
+      File.ln_s!("0.2.0", Path.join(agent, "current"))
+      File.write!(Path.join(agent, "identity.json"), "{}")
+
+      for {name, body} <- [
+            {"mountpoint", "exit 0\n"},
+            {"systemctl",
+             """
+             case "$*" in
+               "is-failed --quiet crew-agent-upgrade.service") [ -n "${STUB_UPGRADE_FAILED:-}" ] ;;
+               "is-active --quiet crew-agent.service") [ -z "${STUB_AGENT_DOWN:-}" ] ;;
+               *) exit 1 ;;
+             esac
+             """}
+          ] do
+        File.write!(Path.join(ctx.bin, name), "#!/bin/sh\n" <> body)
+        File.chmod!(Path.join(ctx.bin, name), 0o755)
+      end
+
+      %{etc: etc}
+    end
+
+    defp status(ctx, env) do
+      {out, 0} =
+        System.cmd("sh", [Path.join(ctx.etc, "status.sh")],
+          env:
+            [
+              {"CREW_BOX_ETC", ctx.etc},
+              {"CREW_BOX_DATA", ctx.data},
+              {"PATH", ctx.bin <> ":" <> System.get_env("PATH")}
+            ] ++ env,
+          stderr_to_stdout: true
+        )
+
+      String.split(out, "\n", trim: true)
+    end
+
+    # What linux-vm.sh's follow stops at.
+    @end_line ~r/^crew-box: (enrolled|agent started|there.s no agent|the agent|the data disk)/
+
+    test "says the agent started", ctx do
+      assert status(ctx, []) == ["crew-box: agent started (0.2.0)"]
+    end
+
+    # The move failed, so the release the box had started: every launcher
+    # stops at the failure, ahead of "agent started".
+    test "says a move that failed first, with where to look", ctx do
+      lines = status(ctx, [{"STUB_UPGRADE_FAILED", "1"}])
+
+      assert lines == [
+               "crew-box: the agent couldn't move to 0.3.0 and is still on 0.2.0; " <>
+                 "the next boot tries again (journalctl -u crew-agent-upgrade)",
+               "crew-box: agent started (0.2.0)"
+             ]
+
+      assert [first | _] = Enum.filter(lines, &(&1 =~ @end_line))
+      assert first =~ "crew-box: the agent couldn't move"
+    end
+
+    test "and that the agent didn't start either", ctx do
+      lines = status(ctx, [{"STUB_UPGRADE_FAILED", "1"}, {"STUB_AGENT_DOWN", "1"}])
+      assert [failed, "crew-box: the agent didn't start (journalctl -u crew-agent)"] = lines
+      assert failed =~ "couldn't move to 0.3.0"
+    end
+  end
+
   describe "formatting the data disk" do
     setup ctx do
       Map.put(format_stubs(ctx.root), :etc, render_etc(ctx.root, ctx.key, release(ctx.files)))

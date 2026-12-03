@@ -1027,15 +1027,17 @@ defmodule Crew.Boxes.Flatcar do
   # Every boot but a first (crew-provision's, with its own install): the
   # release in release.env, if it's newer than the agent's and not below
   # root's floor (agent-install.sh decides), before anything runs the
-  # agent's or root's half. So a reprovision moves the box onto the release its
-  # Ignition brings, which its old OS disk's scripts may not have been
-  # able to install (a Firecracker box onto Cloud Hypervisor). One that
-  # fails puts root's half back on the agent's release, so the box starts
-  # on the pair it had, and the next boot tries the same release again;
-  # one a power cut stops is finished, or put back, by the next boot's
-  # run, before anything runs the agent or root's half. Not before
-  # crew-vmctl.socket: a socket comes before basic.target, which this
-  # comes after; the agent, its only client, is ordered after this.
+  # agent's or root's half. So a reprovision moves the box onto the
+  # release its Ignition brings, which its old OS disk's scripts may not
+  # have been able to install (a Firecracker box onto Cloud Hypervisor).
+  # One that fails puts root's half back on the agent's release, so the
+  # box starts on the pair it had, and the next boot tries the same
+  # release again (crew-box-status says so on the consoles, ahead of the
+  # agent starting); one a power cut stops is finished, or put back, by
+  # the next boot's run, before anything runs the agent or root's half.
+  # Not before crew-vmctl.socket: a socket comes before basic.target,
+  # which this comes after; the agent, its only client, is ordered after
+  # this.
   defp agent_upgrade do
     """
     [Unit]
