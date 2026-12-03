@@ -1392,6 +1392,13 @@ and registers the public key with the token.
   token would otherwise replace a box's key, and the new key would keep
   its repos' trust (`allowed_boxes`) and its capacity. A box that's
   reinstalled from scratch is revoked and enrolled under a new name.
+- **A native worker names the box it enrolls as.** Its agent sends
+  `box_name` (CREW_BOX_NAME, from `crew-worker-enroll`) with the key, and
+  a token issued for another name is refused with a 409 before it's
+  claimed, so it stays good for its own box; the refusal doesn't say
+  which box that is, and counts against the enrollment limit. Other
+  agents send no name (theirs can be the hostname), and nothing changes
+  for them.
 
 ### 10.3 Commands (control plane → agent)
 

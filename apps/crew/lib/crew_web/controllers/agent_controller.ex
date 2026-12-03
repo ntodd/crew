@@ -28,6 +28,10 @@ defmodule CrewWeb.AgentController do
         |> put_status(:bad_request)
         |> json(%{error: "public_key must be a base64 ed25519 key"})
 
+      # The token's own name stays unsaid.
+      {:error, :wrong_box} ->
+        conn |> put_status(:conflict) |> json(%{error: "this join token is for another box"})
+
       _ ->
         conn
         |> put_status(:unauthorized)

@@ -170,6 +170,8 @@ jobs:
           packaging/debian/verify.sh "$deb" images/guest/keys/test-signing.pub
           dpkg-deb -x "$deb" "$RUNNER_TEMP/worker"
           "$RUNNER_TEMP/worker/usr/sbin/crew-worker-enroll" --help
+      - name: crew-worker-enroll's decisions
+        run: python3 -B -m unittest discover -s packaging/debian/test -v
       - name: crew-update's decisions
         run: docker/test/crew-update-test.sh
       - name: The release's smoke test
