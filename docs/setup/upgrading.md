@@ -166,6 +166,121 @@ protocol and the one before (§10.5), so once boxes run agents on a
 newer protocol, a control plane older than that refuses them. The
 release notes say when the protocol changes.
 
+## Move a Flatcar box from Firecracker to Cloud Hypervisor
+
+Every Linux box now runs its job VMs under Cloud Hypervisor. A
+`linux-metal` or `linux-vm` box added on Crew 0.3.2 or earlier runs them
+under Firecracker, and keeps doing so on the agent it has until you
+reprovision it: a new OS disk over its data, from an Ignition that
+brings the new release. The box keeps its data, name, identity and
+tailnet node, and jobs, labels and sizes work as before. Each box takes
+one reboot, and no jobs from the drain until you accept its new
+capabilities.
+
+1. Update the control plane first, to a release after 0.3.2, as above.
+   Its image carries the release the boxes move to. **Deployment** then
+   lists every box still on Firecracker under **Boxes to reprovision**.
+2. Open the box in **Boxes** and choose **Drain**. Idle runners are
+   stopped and busy jobs run to completion. Wait until its VM list is
+   empty: jobs still running when the box reboots are lost.
+3. In the box page's **Reprovision** panel, choose the box's
+   architecture. The panel names the release the Ignition brings (it
+   should be the one you updated to); if it says this control plane has
+   no release for the target, the Ignition can't move the box. On a
+   `linux-metal` box, check the OS disk's `/dev/disk/by-id/` path (the
+   page fills in the one the box was added with) and, on a box with a
+   separate data disk, the data disk. Add a break-glass SSH key if you
+   want to log in to the box afterwards: a new OS disk keeps no other
+   key, except the launcher's own on its VMs. Choose **Download
+   Ignition**. The file is `crew-NAME-ARCH-reprovision.ign` and holds no
+   join token or Tailscale key.
+4. Apply it in one of three ways. The box page shows each command with
+   the file name filled in.
+   - **A `linux-vm` box the launcher made:** copy the file to the host
+     and run `sudo crew-box reimage crew-NAME-ARCH-reprovision.ign`
+     there. It writes a fresh OS disk from the launcher's Flatcar, stages
+     the Ignition and starts the box; the data disk stays as it is. Don't
+     use `flatcar-reset` on these: the launcher gives its VM its own
+     Ignition, which would win.
+   - **From Flatcar's live image,** on a `linux-metal` box or a
+     `linux-vm` built by hand: boot the machine or VM from the live
+     image, copy the file in, and run the page's command, where
+     `OS_DISK` is the by-id path, or `/dev/vda` on a hand-built VM:
+
+     ```sh
+     sudo flatcar-install -d OS_DISK -i crew-NAME-ARCH-reprovision.ign && sudo reboot
+     ```
+
+     With a separate data disk the page's command first checks with
+     `lsblk` that the OS disk doesn't hold the data device. On a one-disk
+     `linux-metal` box Crew's data is partition 10 of the OS disk: this
+     Ignition keeps it, and installing Flatcar any other way erases it.
+   - **In place, over SSH,** on a `linux-metal` box or a `linux-vm` built
+     by hand, without the live image: copy the file to the box and run
+     there
+
+     ```sh
+     sudo flatcar-reset --ignition-file crew-NAME-ARCH-reprovision.ign --keep-paths '/etc/ssh/ssh_host_.*' && sudo systemctl reboot
+     ```
+
+     At the next boot Flatcar empties its root filesystem, keeping the
+     SSH host keys, and applies the Ignition. Crew's data isn't on that
+     filesystem. The box stays on the Flatcar version it runs.
+
+   As the box boots, `crew-agent-upgrade` downloads the release from
+   its GitHub release, checks it against the release key, installs it
+   and sets the agent's driver to Cloud Hypervisor, before the agent
+   starts.
+5. When the box reconnects it reports Cloud Hypervisor, and its page
+   says the capabilities differ from the ones accepted and that it moved
+   from Firecracker. It gets no jobs until an admin accepts them. Check
+   what it reports first: its VMs' overhead drops from 64 MiB to 48, and
+   its largest VM a little, since Cloud Hypervisor's page tables are
+   counted per VM (from 60,212 to 59,865 MiB on a box reporting
+   65,536; [spec §8.3](../crew_spec.md#83-placement)). Choose **Accept**, then **Undrain**.
+6. Check the box and its first job. Its capabilities name
+   `cloud-hypervisor` with its version and crew-vmctl's, the firewall is
+   verified, and the agent version is the release the Ignition brought.
+   Run a workflow that lands on the box, check DNS and a registry pull
+   from the job, and confirm the job finishes and its VM disappears from
+   the box page. On the box, `sudo journalctl -u crew-agent-upgrade`
+   shows the move, and `systemctl list-units 'crew-vm-*'` lists a
+   running job's unit.
+
+Repeat for each box. A box leaves **Boxes to reprovision** once it
+reports Cloud Hypervisor.
+
+If the box comes back still on Firecracker, its upgrade didn't happen:
+it runs the release it had, on the new OS disk, and its page still says
+it needs reprovisioning. On the box, `sudo journalctl -u crew-agent-upgrade`
+says why, such as a download from GitHub that failed (it's retried for
+about five minutes) or a release that doesn't match its checksum or
+signature. The upgrade runs at every boot, so fix the cause and reboot
+the box (`sudo systemctl reboot`) to try again. If the Ignition brought
+no release, download it again once the control plane has one, and
+reprovision again.
+
+There's no way back to Firecracker for a box that has moved. Rolling
+back would mean reinstalling the previous release's reprovision
+Ignition, and that doesn't do it: that Ignition brings no release, and
+its install script leaves an installed agent alone, so the box keeps
+the Cloud Hypervisor release, on an OS disk whose scripts look for
+Firecracker in every later release. The current script never installs
+a release older than the box's agent or root's version floor, and the
+agent refuses an update without Cloud Hypervisor. If a moved box
+misbehaves, drain it and leave it drained until a release fixes it,
+which reaches it as an ordinary agent update. Between Cloud Hypervisor
+releases a pinned downgrade works as on any Flatcar box
+([spec §20.2](../crew_spec.md#202-agent-and-cache-updates)).
+
+Until it moves, a box on Firecracker keeps taking jobs on the agent it
+has, and Crew can still reboot it. It gets no agent updates: the
+control plane sends none, since its agent refuses a release without
+Firecracker, and its page shows **Needs reprovisioning** instead of an
+update and no way to pin a version. So it gets no fixes, security fixes
+included, and a control plane two protocol versions ahead refuses it
+([Rolling back](#rolling-back)).
+
 ## Migrate a mac-vm worker to mac-vz
 
 Apple silicon workers now run the agent on macOS. Each job still gets a fresh

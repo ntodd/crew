@@ -1,10 +1,10 @@
 # Run a Crew worker alongside Foreman on Linux
 
-A native worker runs one Cloud Hypervisor process per job using the physical machine’s KVM. The control plane can run elsewhere. Crew’s x86-64 release build takes the static VMM and checksum from Foreman’s pinned release manifest. Each product owns its service identities, VM disks, network interfaces and updates.
+A native worker runs one Cloud Hypervisor process per job using the physical machine’s KVM, as every Linux box does. The control plane can run elsewhere. Crew’s x86-64 release build takes the static VMM and checksum from Foreman’s pinned release manifest, so both run the same Cloud Hypervisor build. Each product owns its service identities, VM disks, network interfaces and updates.
 
 ## Install on Debian or Ubuntu
 
-Use Debian 13 or Ubuntu 24.04 on x86-64. The package requires glibc 2.39 or later. Install the matching control-plane release first and select its x64 guest image. Use the guest image built with this change. Its kernel has the PVH entry point and its guest service powers off Cloud Hypervisor when a job ends.
+Use Debian 13 or Ubuntu 24.04 on x86-64. The package requires glibc 2.39 or later. Install the matching control-plane release first and select its x64 guest image. Use a guest image from the same release. Its kernel has the PVH entry point Cloud Hypervisor boots through, and its guest service powers off Cloud Hypervisor when a job ends.
 
 1. Provide an empty dedicated XFS filesystem mounted persistently at `/srv/crew`, with reflinks and project quotas enabled. Crew takes ownership of that filesystem. Enrollment checks the mount and never formats a disk. Reserve `10.199.0.1`, `10.200.0.0/16`, UID/GID 200001–216383, and the service names `_crewagent`, `crewvm` and `crewcache`. The host needs KVM, TUN, systemd and cgroup v2. Foreman’s default guest address pool is `10.250.0.0/16`.
 2. Download `crew-worker_VERSION_amd64.deb`, its `.sha256` and its `.sig` from the same GitHub release. From a trusted Crew checkout, verify the files and install the package. Replace `VERSION` with the release number.
@@ -59,13 +59,13 @@ If `crew-worker-enroll` reports that the agent has not enrolled, it shows the co
 
 ## Hardware acceptance
 
-On a disposable x86-64 KVM test host, run the existing driver conformance suite with the native backend and a freshly built guest kernel and root filesystem.
+On a disposable x86-64 KVM test host, run the driver conformance suite as a shared host, with a freshly built guest kernel and root filesystem. `--shared-host` sets the host up as a native worker’s for the run, so Crew’s firewall keeps the host’s own forwarding and mangle policies and refuses reboots. It needs a host with no `/etc/crew-box` and no Crew tables, links or units.
 
 ```sh
-sudo CREW_REAL_IMAGE_DIR=/path/to/x64-image native/crew-vmctl/kvm/run.sh --cloud-hypervisor
+sudo CREW_REAL_IMAGE_DIR=/path/to/x64-image native/crew-vmctl/kvm/run.sh --conformance --shared-host
 ```
 
 The harness provisions test units, networking and storage on the test host. For shared-host acceptance, enroll a worker through the package on a separate test machine already running Foreman. Keep a Foreman environment active throughout. Run and cancel a GitHub Actions job, restart the agent during another job, and run concurrent jobs up to the configured budget. Verify Foreman retains network access while Crew reloads its rules and that completed jobs leave no VMMs or TAPs. Repeat after a host reboot and runtime upgrade.
 
 Packaged worker acceptance on Debian and Ubuntu is tracked in [Crew #160](https://github.com/ntodd/crew/issues/160).
-Existing Flatcar workers use Firecracker. For the Flatcar migration and the remaining worker types, see [Crew #143](https://github.com/ntodd/crew/issues/143) and the [migration tracker](https://github.com/ntodd/crew/issues/159).
+Flatcar boxes run Cloud Hypervisor too. One added on Crew 0.3.2 or earlier runs Firecracker until it’s reprovisioned: see [Move a Flatcar box from Firecracker to Cloud Hypervisor](upgrading.md#move-a-flatcar-box-from-firecracker-to-cloud-hypervisor).
