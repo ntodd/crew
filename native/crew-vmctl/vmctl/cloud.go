@@ -93,8 +93,11 @@ func cloudConfig(c fcConfig, dir string) ([]byte, error) {
 		"landlock_rules":  []map[string]string{{"path": filepath.Join("/sys/class/net", iface.HostDevName, "tun_flags"), "access": "r"}},
 		"disks":           []any{disk},
 		"net":             []any{nic},
-		"serial":          map[string]string{"mode": "File", "file": filepath.Join(filepath.Dir(dir), "console.log")},
-		"console":         map[string]string{"mode": "Off"},
+		// The VMM's stdout, which the unit appends to console.log. Given the path,
+		// Cloud Hypervisor opens it without O_APPEND and keeps its own offset, so
+		// the agent's cap would leave a hole of NULs behind every truncation.
+		"serial":  map[string]string{"mode": "Tty"},
+		"console": map[string]string{"mode": "Off"},
 	})
 }
 
