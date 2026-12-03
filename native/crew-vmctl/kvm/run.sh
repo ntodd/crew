@@ -174,7 +174,7 @@ fi
 # -- 2. Firecracker ---------------------------------------------------------------
 
 if [ "$driver" = cloud-hypervisor ]; then
-  "$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor"
+  "$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor" "$(uname -m)"
   mkdir -m0700 /etc/crew-box
   touch /etc/crew-box/native-worker
 else

@@ -12,8 +12,8 @@
 # checks its agent and crew-vz, and crew-vz's ad-hoc signature.
 #
 # A driver check that boots a VM is the conformance suite's (§11.6),
-# not this: here Firecracker and the jailer only have to run, and
-# /dev/kvm's presence is reported.
+# not this: here Firecracker, the jailer and Cloud Hypervisor only have
+# to run, and /dev/kvm's presence is reported.
 set -eu
 
 tarball=${1:?usage: smoke.sh TARBALL VERSION TARGET}
@@ -62,13 +62,12 @@ starts() {
 
 case $component-$target in
   agent-linux-*)
-    need bin/crew_agent bin/crew-vmctl bin/firecracker bin/jailer etc/nft.conf etc/connlimit.rules etc/systemd/
+    need bin/crew_agent bin/crew-vmctl bin/firecracker bin/jailer bin/cloud-hypervisor \
+      etc/nft.conf etc/connlimit.rules etc/systemd/
     prints bin/crew_agent version "crew_agent $version"
     prints bin/crew-vmctl version "crew-vmctl $version"
     starts bin/crew_agent
-    bins="firecracker jailer"
-    if [ "$target" = linux-amd64 ]; then need bin/cloud-hypervisor; bins="$bins cloud-hypervisor"; fi
-    for bin in $bins; do
+    for bin in firecracker jailer cloud-hypervisor; do
       if [ -x "bin/$bin" ] && ! "bin/$bin" --version > /dev/null 2>&1; then problem "bin/$bin --version fails"; fi
     done
     if [ -c /dev/kvm ]; then echo "smoke: /dev/kvm is here"; else echo "smoke: no /dev/kvm on this runner"; fi

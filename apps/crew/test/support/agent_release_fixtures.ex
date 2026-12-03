@@ -73,7 +73,7 @@ defmodule Crew.AgentReleaseFixtures do
     for component <- Keyword.get(opts, :components, ["agent", "cache"]), into: %{} do
       entries =
         case {component, target} do
-          {"agent", "linux-amd64"} -> [{"bin/cloud-hypervisor", "VMM"} | agent_entries(version)]
+          {"agent", "linux-" <> _} -> [{"bin/cloud-hypervisor", "VMM"} | agent_entries(version)]
           {"agent", _} -> agent_entries(version)
           {"cache", _} -> cache_entries(version)
         end
