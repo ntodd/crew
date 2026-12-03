@@ -48,8 +48,6 @@ defmodule CrewAgent.ConformanceTest do
   alias CrewAgent.{Config, Conformance, Handler, Images, VMs}
   alias CrewAgent.ConformanceTest.Recorder
 
-  @linux_drivers ["firecracker", "cloud-hypervisor"]
-
   @moduletag :conformance
   @moduletag timeout: 1_800_000
 
@@ -171,7 +169,7 @@ defmodule CrewAgent.ConformanceTest do
     %{env: env, teardown: teardown, cache: cache, caps: %{conns: 1024}}
   end
 
-  defp box(driver, image_dir) when driver in @linux_drivers do
+  defp box("cloud-hypervisor" = driver, image_dir) do
     cache = cache_settings()
 
     env =
@@ -273,17 +271,16 @@ defmodule CrewAgent.ConformanceTest do
 
   defp failed?(_ctx, %{status: "fail"}), do: true
 
-  # The driver's own cap: 2048 tracked connections on Firecracker, the
+  # The driver's own cap: 2048 tracked connections on Linux, the
   # helper's max_conns on vz (the agent sends 1024).
   defp failed?(ctx, %{item: "5.conntrack", detail: detail}) do
     [_, n] = Regex.run(~r/established=(\d+)/, detail)
     String.to_integer(n) > ctx.caps.conns
   end
 
-  # On Firecracker blocked traffic is dropped, never refused: a refusal
+  # On Linux blocked traffic is dropped, never refused: a refusal
   # means the packet reached something that answered.
-  defp failed?(%{driver: driver}, %{item: "5." <> rest, status: "ok", detail: detail})
-       when driver in @linux_drivers,
+  defp failed?(%{driver: "cloud-hypervisor"}, %{item: "5." <> rest, status: "ok", detail: detail}),
        do: not String.starts_with?(rest, "reach_") and detail =~ ~r/ refused$/
 
   defp failed?(_ctx, _r), do: false
@@ -323,7 +320,7 @@ defmodule CrewAgent.ConformanceTest do
     IO.puts("  item 6 (host): A's token on B's socket 401, B's own refetch 410")
   end
 
-  defp host_side_tokens(%{driver: driver} = ctx, a, _b) when driver in @linux_drivers do
+  defp host_side_tokens(%{driver: "cloud-hypervisor"} = ctx, a, _b) do
     # From the host's own address: the source isn't A's lease.
     status =
       Req.get!("http://#{service_ip()}:7777/v1/payload",
@@ -685,7 +682,7 @@ defmodule CrewAgent.ConformanceTest do
     swept(vm)
   end
 
-  defp assert_clean(%{driver: driver} = ctx, vm) when driver in @linux_drivers do
+  defp assert_clean(%{driver: "cloud-hypervisor"} = ctx, vm) do
     alias CrewAgent.Driver.Firecracker
     refute driver_alive?(ctx, vm)
 
@@ -725,7 +722,7 @@ defmodule CrewAgent.ConformanceTest do
   # -- helpers ------------------------------------------------------------------------------------------
 
   defp driver(%{driver: "vz"}), do: CrewAgent.Driver.VZ
-  defp driver(%{driver: driver}) when driver in @linux_drivers, do: CrewAgent.Driver.Firecracker
+  defp driver(%{driver: "cloud-hypervisor"}), do: CrewAgent.Driver.Firecracker
   defp driver_alive?(ctx, vm), do: driver(ctx).alive?(vm.vm_id)
 
   defp read_json(_ctx, vm_id, file),
@@ -736,7 +733,7 @@ defmodule CrewAgent.ConformanceTest do
   defp token(%{driver: "vz"} = ctx, vm),
     do: cmdline_token(read_json(ctx, vm.vm_id, "vz.json")["cmdline"])
 
-  defp token(%{driver: driver} = ctx, vm) when driver in @linux_drivers,
+  defp token(%{driver: "cloud-hypervisor"} = ctx, vm),
     do: cmdline_token(read_json(ctx, vm.vm_id, "fc.json")["boot-source"]["boot_args"])
 
   defp cmdline_token(cmdline),
@@ -745,7 +742,7 @@ defmodule CrewAgent.ConformanceTest do
   defp console_path(%{driver: "vz"}, vm),
     do: Path.join(Config.vm_dir(Config.get(), vm.vm_id), "console.log")
 
-  defp console_path(%{driver: driver}, vm) when driver in @linux_drivers,
+  defp console_path(%{driver: "cloud-hypervisor"}, vm),
     do: Path.join([Config.get().data_dir, "jail", "firecracker", vm.vm_id, "console.log"])
 
   defp sample_max(path, vm, ctx, max \\ 0) do

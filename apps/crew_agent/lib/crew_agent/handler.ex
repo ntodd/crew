@@ -47,7 +47,7 @@ defmodule CrewAgent.Handler do
   def handle(%Command{type: "box.restart", payload: p}) do
     config = Config.get()
 
-    with true <- config.driver in ["firecracker", "cloud-hypervisor"] || :no_vmctl,
+    with true <- config.driver == "cloud-hypervisor" || :no_vmctl,
          {:ok, true} <- Firecracker.reboot_allowed(config) do
       Firecracker.reboot(p.boot_id, p.force)
     else

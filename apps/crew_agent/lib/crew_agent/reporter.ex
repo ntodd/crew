@@ -150,7 +150,7 @@ defmodule CrewAgent.Reporter do
   end
 
   defp can_restart?(config) do
-    config.driver in ["firecracker", "cloud-hypervisor"] and
+    config.driver == "cloud-hypervisor" and
       Firecracker.reboot_allowed(config) == {:ok, true}
   end
 
