@@ -32,6 +32,8 @@ defmodule Crew.Boxes.Flatcar do
     helper's socket) are the release's own units
     (`native/crew-vmctl/etc/systemd`), which `crew-root-units` installs
     from `/srv/crew/root` at every boot.
+  - **The job VMs** run Cloud Hypervisor, as every Linux box's do, in
+    `crew-jobs.slice`.
 
   Flatcar mounts `/etc` noexec, so every script is written there 0644
   and run as `/bin/sh /etc/crew-box/<script>`. The agent and crew_cache
@@ -583,7 +585,10 @@ defmodule Crew.Boxes.Flatcar do
         ),
         text("/etc/sysctl.d/90-crew.conf", sysctls()),
         # crew-net's ruleset: the connection cap is xt_connlimit through
-        # nft_compat (Flatcar's kernel has no nft_connlimit).
+        # nft_compat (Flatcar's kernel has no nft_connlimit). Cloud
+        # Hypervisor needs no module here: tun loads when crew-vmctl
+        # first opens /dev/net/tun (ip tuntap) as root, KVM's at boot
+        # with the CPU, and its virtio-net is its own, not vhost_net.
         text("/etc/modules-load.d/crew.conf", "nf_conntrack\nnft_compat\nxt_connlimit\ndummy\n"),
         text("/etc/sysupdate.tailscale.d/tailscale.conf", sysupdate()),
         sysext,
@@ -841,6 +846,7 @@ defmodule Crew.Boxes.Flatcar do
       unit("crew-agent.service", agent()),
       unit("crew-agent-rollback.service", agent_rollback(), enabled: false),
       unit("crew-cache.service", cache()),
+      unit("crew-jobs.slice", jobs_slice(), enabled: false),
       unit("crew-box-status.service", status()),
       %{
         "name" => "tailscaled.service",
@@ -1068,6 +1074,16 @@ defmodule Crew.Boxes.Flatcar do
   @external_resource Path.join(@linux_units, "crew-cache.service")
   @cache_unit File.read!(Path.join(@linux_units, "crew-cache.service"))
   defp cache, do: @cache_unit
+
+  # Where crew-vmctl starts each Cloud Hypervisor VM (systemd-run
+  # --slice), and where the agent reads their cgroups
+  # (crew.slice/crew-jobs.slice). A native worker's, which
+  # crew-worker-enroll writes, caps CPU and memory at the operator's
+  # budget; a Flatcar box's has no limit of its own, since placement keeps
+  # a Flatcar box's reserve for the host (the box's reserve_vcpus and
+  # reserve_memory_mib). Otherwise the same unit. A slice starts with the
+  # first unit placed in it.
+  defp jobs_slice, do: "[Unit]\nDescription=Crew job VMs\n[Slice]\nMemorySwapMax=0\n"
 
   defp status do
     """

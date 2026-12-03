@@ -780,6 +780,29 @@ defmodule Crew.Boxes.FlatcarTest do
       end
     end
 
+    # crew-vmctl starts each Cloud Hypervisor VM in crew-jobs.slice, and
+    # the agent reads their cgroups under crew.slice/crew-jobs.slice. A
+    # native worker's (crew-worker-enroll) holds the operator's budget; a
+    # Flatcar box's holds none, since placement keeps the host's reserve.
+    test "puts job VMs in crew-jobs.slice, with no budget of its own" do
+      for config <- [ignition(), reprovision()] do
+        slice = unit(config, "crew-jobs.slice")
+        # A slice starts with the first unit placed in it.
+        refute Map.has_key?(slice, "enabled")
+
+        assert slice["contents"] ==
+                 "[Unit]\nDescription=Crew job VMs\n[Slice]\nMemorySwapMax=0\n"
+      end
+
+      # The same unit as a native worker's, but for its CPU and memory limits.
+      enroll = File.read!(Path.expand("../../../../../packaging/debian/enroll.py", __DIR__))
+
+      assert enroll =~
+               ~S|"[Unit]\nDescription=Crew job VMs\n[Slice]\n"|
+
+      assert enroll =~ ~S|MemoryMax={settings['memory_mib']}M\nMemorySwapMax=0\n"|
+    end
+
     test "crew-vmctl's socket is for _crewagent only" do
       assert contents(ignition(), "/etc/crew-box/root-units.sh") =~ "crew-vmctl.socket"
 
