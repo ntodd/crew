@@ -370,6 +370,39 @@ defmodule CrewWeb.BoxLive.Show do
 
   defp reprovision_file(box, arch), do: "crew-#{box.name}-#{arch}-reprovision.ign"
 
+  # Flatcar's own reset, on the running box: at the next boot its initrd
+  # empties the root filesystem (but the SSH host keys), a new machine id
+  # makes it a first boot, and Ignition runs with this file from /oem. The
+  # data disk or partition isn't on the root filesystem, and the tailnet
+  # node is on it (/srv/crew/tailscale). A launcher's VM is given its
+  # Ignition by the launcher, which would win: it's reimaged instead.
+  attr :box, :map, required: true
+  attr :arch, :string, required: true
+  attr :vm, :boolean, default: false
+
+  defp reset_command(assigns) do
+    ~H"""
+    <div id="reprovision-reset" class="mt-4">
+      <p class="mb-2 text-sm text-ink-2">
+        Or in place, without the live image<span :if={@vm}>, on a VM built by hand (not a VM the launcher made)</span>:
+        copy the Ignition to the box, then run this there over SSH.
+      </p>
+      <.command
+        id="reprovision-reset-command"
+        command={
+          "sudo flatcar-reset --ignition-file #{reprovision_file(@box, @arch)} " <>
+            "--keep-paths '/etc/ssh/ssh_host_.*' && sudo systemctl reboot"
+        }
+      />
+      <p class="mt-2 text-xs text-ink-3">
+        On the next boot Flatcar empties its root filesystem, keeping the SSH host keys, and applies the Ignition.
+        Crew's data isn't on that filesystem. The box stays on the Flatcar version it runs, and afterwards only the
+        break-glass key above can log in over SSH.
+      </p>
+    </div>
+    """
+  end
+
   # The tarballs a version's update needs for the box's target.
   defp missing_files(%{version: v, target: target}) do
     components =
@@ -997,6 +1030,7 @@ defmodule CrewWeb.BoxLive.Show do
                 }
               />
           <% end %>
+          <.reset_command :if={!@reprovision_disk_error} box={@box} arch={@reprovision_arch} />
         <% else %>
           <p class="mb-2 text-sm text-ink-2">On the host:</p>
           <.command
@@ -1011,6 +1045,7 @@ defmodule CrewWeb.BoxLive.Show do
               id="reprovision-install-command"
               command={"sudo flatcar-install -d /dev/vda -i #{reprovision_file(@box, @reprovision_arch)} && sudo reboot"}
             />
+            <.reset_command box={@box} arch={@reprovision_arch} vm />
           </div>
         <% end %>
       </.panel>

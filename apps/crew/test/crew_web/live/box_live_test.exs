@@ -838,6 +838,40 @@ defmodule CrewWeb.BoxLiveTest do
       {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
       refute has_element?(view, "#reprovision")
     end
+
+    # flatcar-reset (Flatcar's own) re-runs Ignition at the next boot over
+    # a root filesystem it empties, without the live image. A launcher's VM
+    # is given its Ignition by the launcher, so it's reimaged instead.
+    test "bare metal can also be reprovisioned in place, over SSH", %{conn: conn, admin: admin} do
+      box = metal_box(admin, %{"os_disk" => @os_disk})
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+
+      assert has_element?(
+               view,
+               "#reprovision-reset-command",
+               "sudo flatcar-reset --ignition-file crew-rack2-amd64-reprovision.ign " <>
+                 "--keep-paths '/etc/ssh/ssh_host_.*' && sudo systemctl reboot"
+             )
+
+      # Only the Ignition's keys get in afterwards.
+      assert has_element?(view, "#reprovision", "break-glass key")
+
+      view |> form("#reprovision-form", %{"arch" => "arm64"}) |> render_change()
+      assert has_element?(view, "#reprovision-reset-command", "crew-rack2-arm64-reprovision.ign")
+    end
+
+    test "a VM built by hand too, but not a launcher's", %{conn: conn} do
+      box = box_fixture(type: "linux-vm")
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+
+      assert has_element?(
+               view,
+               "#reprovision-reset-command",
+               "sudo flatcar-reset --ignition-file crew-#{box.name}-arm64-reprovision.ign"
+             )
+
+      assert has_element?(view, "#reprovision", "not a VM the launcher made")
+    end
   end
 
   # A Flatcar box that hasn't been reprovisioned since Crew moved Linux
