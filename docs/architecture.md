@@ -256,8 +256,11 @@ that history still shows.
   - a forced stop is `systemctl kill --kill-whom=main --signal=SIGKILL`,
     which kills `cloud-run`; systemd then stops the rest of the unit, the
     VMM with it. Killing the whole unit goes through `cgroup.kill`, which
-    on a real host also killed the `ExecStopPost` forked into the cgroup
-    a moment later, and the exit record with it.
+    also kills the `ExecStopPost` forked into the cgroup a moment later,
+    and the exit record with it. That was seen on a real host with
+    Firecracker's unit, whose forced stop came back with no exit record
+    (58b2a05, "Keep a forced stop's exit record"); a Cloud Hypervisor
+    unit's cgroup is killed by the same systemd path.
   - the serial port is the VMM's stdout, which systemd opens with
     `O_APPEND`. Given a path, Cloud Hypervisor opens the file without
     `O_APPEND` and keeps its own offset, so the console cap would leave a
@@ -396,10 +399,12 @@ that history still shows.
   that name `agent/`; the units, crew-vmctl's paths (a constant, not a
   setting) and a test say `root/current/bin`. An agent update reaches
   `root/` through `crew-root-install` (see "Update notes").
-- **Tested on a real VM by the conformance suite** (see "Conformance
-  results"): a graceful stop through the guest API, the network matrix
-  of items 4 and 5, and the console cap against a guest that floods its
-  console.
+- **The conformance suite checks on a real VM** (see "Conformance
+  results") a graceful stop through the guest API (item 7), the network
+  matrix of items 4 and 5, and the console cap against a guest that
+  floods its console (item 12). The runs under Firecracker are recorded
+  in "Results under Firecracker", and those under Cloud Hypervisor in
+  "Results under Cloud Hypervisor".
 
 ## Live log notes
 

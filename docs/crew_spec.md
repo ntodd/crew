@@ -120,8 +120,11 @@ other 14 start as slots free up.
    allowlists, agents that dial out, signed releases, self-updating agents,
    an audit log.
 8. **Pluggable drivers,** proven by shipping two (`cloud-hypervisor` and
-   `vz`) that pass one conformance suite. Linux boxes ran Firecracker
-   first (§11.3).
+   `vz`) that pass one conformance suite (§11.6). Linux boxes ran
+   Firecracker first (§11.3). The runs are recorded in
+   `docs/architecture.md`, "Conformance results": vz's and
+   Firecracker's under "Results under Firecracker", Cloud Hypervisor's
+   under "Results under Cloud Hypervisor".
 9. **Mixed architectures:** x86_64 Linux and arm64 Macs in one fleet. Jobs
    are placed by the arch they ask for, or wherever there's room when they
    don't care.
