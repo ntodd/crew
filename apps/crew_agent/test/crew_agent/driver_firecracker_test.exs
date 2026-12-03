@@ -759,11 +759,32 @@ defmodule CrewAgent.Driver.FirecrackerTest do
   end
 
   test "the guest's console is Firecracker's 8250 UART, ttyS0, on both arches", ctx do
-    args = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok")
-    assert args =~ ~r/^console=ttyS0 /
-    refute args =~ "ttyAMA0"
-    assert args =~ "quiet loglevel=4"
-    assert args =~ "crew.api=http://10.199.0.1:7777"
+    for arch <- ["x64", "arm64"] do
+      args = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok", arch)
+      assert args =~ ~r/^console=ttyS0 /
+      refute args =~ "ttyAMA0"
+      assert args =~ "quiet loglevel=4"
+      assert args =~ "crew.api=http://10.199.0.1:7777"
+    end
+  end
+
+  test "Cloud Hypervisor's console is ttyS0 on x64 and its PL011, ttyAMA0, on arm64", ctx do
+    config = %{ctx.config | driver: "cloud-hypervisor"}
+    x64 = CrewAgent.VM.boot_args(config, CrewAgent.Net.lease(3), "id", "tok", "x64")
+    arm64 = CrewAgent.VM.boot_args(config, CrewAgent.Net.lease(3), "id", "tok", "arm64")
+    assert x64 =~ ~r/^console=ttyS0 /
+    assert arm64 =~ ~r/^console=ttyAMA0 /
+    refute arm64 =~ "ttyS0"
+
+    for args <- [x64, arm64] do
+      # Its NIC is virtio-pci on both arches, which the kernel names
+      # enp0s…, and ip= configures eth0.
+      assert args =~ " net.ifnames=0 "
+      assert args =~ ":eth0:off "
+      refute args =~ "pci=off"
+      assert args =~ "panic=1 quiet loglevel=4"
+      assert args =~ "crew.api=http://10.199.0.1:7777"
+    end
   end
 
   describe "box.restart (§12.1)" do

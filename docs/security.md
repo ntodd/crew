@@ -66,10 +66,22 @@ departs.
   with only the VMM, the VM's kernel and its clone bound in, and
   `/dev/kvm` and `/dev/net/tun` as its only devices. Cloud Hypervisor's
   seccomp filters are on.
+- **crew-vmctl drops to the lease itself** (`cloud-run-as`): lease ids
+  have no passwd entry for systemd's `User=`, and Flatcar has no
+  `setpriv`. The unit starts it as root with only `CAP_SETUID`,
+  `CAP_SETGID` and `CAP_SETPCAP` and `no_new_privs`. On one thread it
+  empties the bounding and ambient sets, takes `/dev/kvm`'s group as its
+  only supplementary group, sets the lease's gid and uid, empties the
+  rest, checks all of it, and execs `cloud-run` from that thread, which
+  refuses to run as root. Nothing that reads the job's files or starts
+  the VMM has held a capability.
 - **Landlock, from the VMM's first instruction.** `crew-vmctl cloud-run`
   confines the thread that starts the VMM, so every VMM thread can read,
   write or execute only its binary, the kernel, the clone, `/dev/kvm`,
-  `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`. Cloud
+  `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`, and on arm64
+  read the host's CPU cache topology
+  (`/sys/devices/system/cpu/cpu0/cache`), which Cloud Hypervisor copies
+  into the guest's device tree. Cloud
   Hypervisor's own `landlock_enable` is on as well, but covers only the
   threads that run the guest. Landlock doesn't restrict sockets: the
   unit's `RestrictAddressFamilies=AF_UNIX` does.

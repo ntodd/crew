@@ -78,6 +78,25 @@ check "an agent without the jailer fails" fail "bin/jailer" \
   "$T/crew-agent-1.2.3-linux-amd64.tar.gz" 1.2.3 linux-amd64
 
 agent 1.2.3
+pack crew-agent-1.2.3-linux-arm64.tar.gz
+check "a good arm64 agent passes" pass "crew-agent-1.2.3-linux-arm64.tar.gz: ok" \
+  "$T/crew-agent-1.2.3-linux-arm64.tar.gz" 1.2.3 linux-arm64
+
+for target in linux-amd64 linux-arm64; do
+  agent 1.2.3
+  rm "$T/root/bin/cloud-hypervisor"
+  pack "crew-agent-1.2.3-$target.tar.gz"
+  check "a $target agent without Cloud Hypervisor fails" fail "bin/cloud-hypervisor" \
+    "$T/crew-agent-1.2.3-$target.tar.gz" 1.2.3 "$target"
+done
+
+agent 1.2.3
+printf '#!/bin/sh\nexit 1\n' > "$T/root/bin/cloud-hypervisor"
+pack crew-agent-1.2.3-linux-arm64.tar.gz
+check "an arm64 agent whose Cloud Hypervisor doesn't run fails" fail "bin/cloud-hypervisor --version fails" \
+  "$T/crew-agent-1.2.3-linux-arm64.tar.gz" 1.2.3 linux-arm64
+
+agent 1.2.3
 rm "$T/root/etc/systemd/crew-vmctl.service"
 pack crew-agent-1.2.3-linux-amd64.tar.gz
 check "an agent without crew-vmctl's units fails" fail "etc/systemd" \

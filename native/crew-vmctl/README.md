@@ -359,6 +359,11 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/kvm-image native/crew-vmctl/kvm/run.sh   # --
   with the socket's group root, since the tests run as root), starts
   crew-net and the socket, runs the suite, checks the host for anything
   left (units, taps, `vm_pairs` elements, jails) and takes it all down.
+- `--cloud-hypervisor` runs the conformance suite on Cloud Hypervisor
+  instead, on x86_64 or aarch64, with the pinned build for the host's
+  arch (`packaging/release/fetch-cloud-hypervisor.sh`). It wants a
+  disposable host (no `/etc/crew-box`, no Crew tables or links) and
+  refuses `--keep`.
 - With `go` and `mix` on PATH it uses them. Otherwise (Flatcar) it runs
   the pinned `golang` and `hexpm/elixir` images through a dockerd of its
   own (a transient unit, no iptables rules, no bridge), stopped at the

@@ -15,11 +15,16 @@
 # CREW_CONFORMANCE_STARTS, and CREW_CONFORMANCE_ONLY (a test name, for
 # `mix test --only test:<name>`).
 #
+# --cloud-hypervisor runs the conformance suite on Cloud Hypervisor, as a
+# native worker runs it, on x86_64 or aarch64: the pinned build for this
+# arch (packaging/release/fetch-cloud-hypervisor.sh) in place of Firecracker.
+# It needs a disposable host and refuses --keep.
+#
 # From a checkout of this repo, it:
 #   1. checks the host: root, /dev/kvm, systemd, nft, iptables-nft, ip, and
 #      /srv/crew an XFS that isn't a real box's (no agent/ or root/ but this script's);
-#   2. downloads the pinned Firecracker for this arch (../firecracker.env) and
-#      checks its SHA-256;
+#   2. downloads the pinned Firecracker (../firecracker.env), or Cloud Hypervisor,
+#      for this arch and checks its SHA-256;
 #   3. builds crew-vmctl (vendored, with no network);
 #   4. lays out /srv/crew/root/<version>/{bin,etc} and root/current as a box has them,
 #      checks the units in one boot transaction (systemd-analyze verify),
@@ -107,7 +112,6 @@ if [ "$driver" = cloud-hypervisor ]; then
     die "a Crew network interface is already present"
   fi
   [ ! -e /etc/crew-box ] || die "use a disposable host without /etc/crew-box"
-  [ "$(uname -m)" = x86_64 ] || die "Cloud Hypervisor jobs need x86-64"
   [ "$keep" = 0 ] || die "--keep is unavailable for the native worker test"
 fi
 touch "$marker"
@@ -116,7 +120,7 @@ mkdir -p "$work"
 case $(uname -m) in
   x86_64) goarch=amd64 ;;
   aarch64) goarch=arm64 ;;
-  *) die "Firecracker runs on x86_64 and aarch64, not $(uname -m)" ;;
+  *) die "Crew's VMs run on x86_64 and aarch64, not $(uname -m)" ;;
 esac
 
 native=0
@@ -174,7 +178,7 @@ fi
 # -- 2. Firecracker ---------------------------------------------------------------
 
 if [ "$driver" = cloud-hypervisor ]; then
-  "$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor"
+  "$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor" "$(uname -m)"
   mkdir -m0700 /etc/crew-box
   touch /etc/crew-box/native-worker
 else
