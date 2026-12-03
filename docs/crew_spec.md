@@ -1746,9 +1746,13 @@ crew-vmctl, with the details this section leaves out, is
     with a token the agent has already taken back. `cloud-run` kills the
     VMM when its event monitor reports the reset, and exits 0. Otherwise
     it exits with the VMM's status, or 128 plus the signal that ended it.
-  - **The unit sees nothing of `/srv/crew`** but its two binaries and its
-    own jail directory, whose `root/` is read-only but for the clone, and
-    no device but `/dev/kvm` and `/dev/net/tun`.
+  - **The unit sees nothing of `/srv/crew`** but its two binaries,
+    read-only, and its own jail directory, read-write, whose `root/` is
+    read-only but for the clone. Its devices are `/dev/kvm` and
+    `/dev/net/tun`, and the standard pseudo-devices `DevicePolicy=closed`
+    admits besides (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+    `/dev/urandom`); `cloud-run`'s Landlock rules leave the VMM
+    `/dev/kvm`, `/dev/net/tun` and `/dev/urandom`.
   - **`ExecStopPost` runs `crew-vmctl exited`,** which writes
     `exited.json` from systemd's result before `--collect` drops the
     unit, so a deadline kill is told from a power-off or a crash even
@@ -3855,6 +3859,12 @@ section.
     the intercepted registries. Clients that bypass the guest's trust
     settings fail closed with x509 errors; they aren't silently
     intercepted.
+12. **A VMM can connect to abstract Unix sockets.** Its unit shares the
+    host's network namespace, and neither `RestrictAddressFamilies=AF_UNIX`
+    nor `cloud-run`'s Landlock rules, which govern only files, scope the
+    abstract namespace (§11.3). A compromised VMM, as the lease's uid with
+    no capabilities, could connect to any service's abstract-namespace
+    socket that accepts it; on a shared host those are the operator's.
 
 ### 19.5 Fork PRs
 

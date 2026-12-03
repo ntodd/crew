@@ -29,10 +29,16 @@ departs.
 - KVM and Cloud Hypervisor, with its seccomp filters on. crew-vmctl
   starts each VM in a transient unit in `crew-jobs.slice`, as the
   lease's uid and gid (`200000 + lease`, with no passwd entry) with no
-  capabilities, `ProtectSystem=strict`, an empty read-only `/srv/crew`
-  with only the VMM, the VM's kernel and its clone bound in, and
-  `/dev/kvm` and `/dev/net/tun` as its only devices. systemd owns every
-  limit (`MemoryMax`, `CPUQuota`, `TasksMax`, `RuntimeMaxSec`).
+  capabilities, `ProtectSystem=strict` and an empty read-only
+  `/srv/crew`. Bound into it are the crew-vmctl and Cloud Hypervisor
+  binaries, read-only, and the VM's jail directory, read-write: its
+  configuration, lease, console and stderr, in a directory of root's
+  where the VM's uid can create nothing, with the kernel read-only and
+  the clone read-write. Its devices are `/dev/kvm` and `/dev/net/tun`,
+  and the standard pseudo-devices `DevicePolicy=closed` admits besides
+  (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom`). systemd owns every limit (`MemoryMax`, `CPUQuota`,
+  `TasksMax`, `RuntimeMaxSec`).
 - **The agent isn't root.** It runs as `_crewagent` with
   `NoNewPrivileges` and `ProtectSystem=strict`, and serves the guest API
   to hostile guests. Root work goes through `crew-vmctl`, socket-activated
@@ -76,9 +82,17 @@ departs.
   (`/sys/devices/system/cpu/cpu0/cache`), which Cloud Hypervisor copies
   into the guest's device tree. Cloud Hypervisor's own
   `landlock_enable` is on as well, but covers only the threads that run
-  the guest. Landlock doesn't restrict sockets: the unit's
-  `RestrictAddressFamilies=AF_UNIX` does. Without Landlock no VM
-  starts.
+  the guest. Without Landlock no VM starts.
+- **Sockets: Unix only, and not all of those.** `cloud-run`'s Landlock
+  rules govern files, not sockets. The unit's
+  `RestrictAddressFamilies=AF_UNIX` leaves the VMM Unix sockets and
+  nothing else: no IP, netlink or packet socket. A socket file it can
+  reach only as the file's permissions allow, in the unit's view of the
+  filesystem (an empty `/srv/crew` and `/run`, a private `/tmp`). The
+  abstract namespace isn't restricted: the unit shares the host's
+  network namespace, and nothing scopes abstract sockets, so the VMM
+  could connect to another service's abstract Unix socket on the host
+  (Known gaps).
 - **The guest's token isn't in `ps`.** It's on the guest's command line,
   which crew-vmctl writes into the VM's configuration (0400, the VM's
   uid's) in the root-owned jail. The VM is configured over an API socket
@@ -295,7 +309,14 @@ code.
     production; the release refuses the null driver without it.
 11. **crew-vmctl doesn't check that `root/current/bin` is root-owned**
     before using it; that rests on the install step.
-12. **Conformance mode** (`CREW_CONFORMANCE=1` in the agent's env) makes
+12. **A VMM can connect to abstract Unix sockets.** Its unit shares the
+    host's network namespace, and neither `RestrictAddressFamilies=AF_UNIX`
+    nor `cloud-run`'s Landlock rules, which govern only files, scope the
+    abstract namespace (Landlock can, from ABI 6; crew-vmctl doesn't ask
+    it to). A compromised VMM, as the lease's uid with no capabilities,
+    could connect to any service's abstract-namespace socket that accepts
+    it. On a shared host those services are the operator's.
+13. **Conformance mode** (`CREW_CONFORMANCE=1` in the agent's env) makes
     every VM on the box run the image's fixed check script
     (`/opt/crew/conformance/check`) instead of its job. Only the agent's
     own config turns it on: `vm.start` has no field for it, the command
