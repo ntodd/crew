@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the agent's :kvm suite (apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs)
+# Runs the agent's :kvm suite (apps/crew_agent/test/crew_agent/cloud_hypervisor_kvm_test.exs)
 # on this Linux host: real Cloud Hypervisor VMs through crew-vmctl, as a box runs them.
 #
 #   sudo CREW_REAL_IMAGE_DIR=<dir> native/crew-vmctl/kvm/run.sh [--keep] [--conformance] [--shared-host]

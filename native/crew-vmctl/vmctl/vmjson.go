@@ -25,7 +25,7 @@ func BootMiB(memoryMiB int) int { return memoryMiB + 48 + memoryMiB*37/2000 }
 
 // CloudOverheadMiB is what placement counts for a Cloud Hypervisor VM on
 // top of what it boots with: the 48 MiB the agent reports as its
-// vmm_overhead_mib (CrewAgent.Driver.Firecracker) and 0.5% of the boot
+// vmm_overhead_mib (CrewAgent.Driver.CloudHypervisor) and 0.5% of the boot
 // size for the host's page tables
 // (CrewProtocol.GuestMemory.page_tables_mib/2). With every guest page
 // touched, direct I/O and no huge pages, the unit's cgroup held this much

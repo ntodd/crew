@@ -8,8 +8,8 @@ taps, `vm_pairs`, verifying the packet filter, rebooting the box,
 restarting crew-cache. It's also crew-net, which sets up the box's
 network at boot.
 
-The agent's side is `CrewAgent.Driver.Firecracker`
-(`apps/crew_agent/lib/crew_agent/driver/firecracker.ex`). This file is
+The agent's side is `CrewAgent.Driver.CloudHypervisor`
+(`apps/crew_agent/lib/crew_agent/driver/cloud_hypervisor.ex`). This file is
 the contract between them.
 
 ## Build and test
@@ -316,7 +316,7 @@ hold everything crew-net puts there.
 
 ## Real VMs: the `:kvm` suite
 
-`apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs` (tag `:kvm`,
+`apps/crew_agent/test/crew_agent/cloud_hypervisor_kvm_test.exs` (tag `:kvm`,
 excluded by default) boots the guest image through the agent's own start
 path, crew-vmctl's socket, a systemd unit and Cloud Hypervisor:
 

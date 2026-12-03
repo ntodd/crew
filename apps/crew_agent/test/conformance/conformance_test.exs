@@ -683,11 +683,11 @@ defmodule CrewAgent.ConformanceTest do
   end
 
   defp assert_clean(%{driver: "cloud-hypervisor"} = ctx, vm) do
-    alias CrewAgent.Driver.Firecracker
+    alias CrewAgent.Driver.CloudHypervisor
     refute driver_alive?(ctx, vm)
 
     assert {:ok, %{"vm" => %{"state" => "gone"}}} =
-             Firecracker.vmctl(%{"verb" => "status", "vm_id" => vm.vm_id})
+             CloudHypervisor.vmctl(%{"verb" => "status", "vm_id" => vm.vm_id})
 
     refute File.exists?("/sys/class/net/crewt#{vm.lease}"), "the tap is still there"
     {pairs, 0} = System.cmd("nft", ["-j", "list", "set", "inet", "crew", "vm_pairs"])
@@ -722,7 +722,7 @@ defmodule CrewAgent.ConformanceTest do
   # -- helpers ------------------------------------------------------------------------------------------
 
   defp driver(%{driver: "vz"}), do: CrewAgent.Driver.VZ
-  defp driver(%{driver: "cloud-hypervisor"}), do: CrewAgent.Driver.Firecracker
+  defp driver(%{driver: "cloud-hypervisor"}), do: CrewAgent.Driver.CloudHypervisor
   defp driver_alive?(ctx, vm), do: driver(ctx).alive?(vm.vm_id)
 
   defp read_json(_ctx, vm_id, file),

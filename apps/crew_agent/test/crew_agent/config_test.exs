@@ -21,7 +21,7 @@ defmodule CrewAgent.ConfigTest do
     Application.put_env(:crew_agent, :driver, "firecracker")
     config = Config.load()
     assert config.driver == "cloud-hypervisor"
-    assert Config.driver_module(config) == CrewAgent.Driver.Firecracker
+    assert Config.driver_module(config) == CrewAgent.Driver.CloudHypervisor
   end
 
   test "the other drivers load as they're set" do

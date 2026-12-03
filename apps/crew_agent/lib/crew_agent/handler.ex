@@ -5,7 +5,7 @@ defmodule CrewAgent.Handler do
   """
 
   alias CrewAgent.{Cache, Config, Images, Outbox, Reporter, Updater, VMs}
-  alias CrewAgent.Driver.Firecracker
+  alias CrewAgent.Driver.CloudHypervisor
   alias CrewProtocol.Command
 
   require Logger
@@ -48,8 +48,8 @@ defmodule CrewAgent.Handler do
     config = Config.get()
 
     with true <- config.driver == "cloud-hypervisor" || :no_vmctl,
-         {:ok, true} <- Firecracker.reboot_allowed(config) do
-      Firecracker.reboot(p.boot_id, p.force)
+         {:ok, true} <- CloudHypervisor.reboot_allowed(config) do
+      CloudHypervisor.reboot(p.boot_id, p.force)
     else
       :no_vmctl -> {:error, "unsupported", "box.restart isn't supported by this driver yet"}
       {:ok, false} -> {:error, "unsupported", "this host's reboots are its operator's"}

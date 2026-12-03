@@ -16,7 +16,7 @@ defmodule CrewAgent.Site do
   require Logger
 
   alias CrewAgent.Config
-  alias CrewAgent.Driver.Firecracker
+  alias CrewAgent.Driver.CloudHypervisor
 
   @every_ms 10 * 60_000
   @crew_ranges ["10.199.0.0/16"]
@@ -116,7 +116,7 @@ defmodule CrewAgent.Site do
     :persistent_term.put({__MODULE__, :egress}, ip)
 
     if config.driver == "cloud-hypervisor" and changed do
-      with {:error, why} <- Firecracker.refresh_site4() do
+      with {:error, why} <- CloudHypervisor.refresh_site4() do
         Logger.warning("site4 wasn't refilled with the new egress address: #{why}")
       end
     end

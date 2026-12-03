@@ -29,7 +29,7 @@ defmodule CrewAgent.Updater.RootStep do
   """
 
   alias CrewAgent.Config
-  alias CrewAgent.Driver.Firecracker.Vmctl
+  alias CrewAgent.Driver.CloudHypervisor.Vmctl
 
   require Logger
 
