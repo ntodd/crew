@@ -11,7 +11,7 @@ defmodule CrewProtocol.GuestMemory do
 
   So a VM boots with its size plus `reserve_mib/1`, and placement counts
   that reserve with the VMM's overhead (§8.3). crew-vmctl has the same
-  formula (`vmctl.BootMiB`) and checks Firecracker's config against it.
+  formula (`vmctl.BootMiB`) and boots Cloud Hypervisor guests with it.
 
   A Cloud Hypervisor VM's cgroup also holds the host's page tables for
   guest memory, which grow with it. Measured on a Debian 13 KVM host
