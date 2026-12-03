@@ -840,6 +840,79 @@ defmodule CrewWeb.BoxLiveTest do
     end
   end
 
+  # A Flatcar box that hasn't been reprovisioned since Crew moved Linux
+  # boxes to Cloud Hypervisor: it works on the agent it has, which gets no
+  # updates, and a reprovision moves it (agent-install.sh).
+  describe "a box still on Firecracker" do
+    setup do
+      key = Crew.ImageFixtures.keypair()
+      Crew.ImageFixtures.trust(key)
+      dir = Crew.AgentReleaseFixtures.tmp_dir("firecracker-box-releases")
+      Crew.AgentReleaseFixtures.write_release(dir, key, "0.3.0", "linux-amd64")
+      Crew.Agents.Releases.register_bundle(dir)
+
+      box =
+        box_fixture(
+          name: "flatcar01",
+          type: "linux-vm",
+          capabilities: capabilities(driver: "firecracker", guest_arch: "x86_64")
+        )
+        |> Ecto.Changeset.change(os: "linux", arch: "x64", agent_version: "0.2.0")
+        |> Crew.Repo.update!()
+
+      %{box: box}
+    end
+
+    test "its page says to reprovision it, and offers no update", %{conn: conn, box: box} do
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#needs-reprovision", "still runs Firecracker")
+      assert has_element?(view, "#needs-reprovision a[href='#reprovision']")
+      assert has_element?(view, "#agent-update-state", "Needs reprovisioning")
+      refute has_element?(view, "#pin-agent")
+    end
+
+    test "its reprovision section is the way to Cloud Hypervisor", %{conn: conn, box: box} do
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      migration = "#reprovision-migration"
+      assert has_element?(view, migration, "Cloud Hypervisor")
+      # The release the Ignition brings, for the arch the form names.
+      assert has_element?(view, migration, "0.3.0")
+      assert has_element?(view, migration, "Drain it first")
+      assert has_element?(view, migration, "keeps its name, identity and data")
+      assert has_element?(view, migration, "accept")
+      assert has_element?(view, "#reprovision-command", "crew-box reimage")
+    end
+
+    test "the Deployment page lists it", %{conn: conn, box: box} do
+      other = box_fixture(name: "debian01", type: "linux-native")
+      {:ok, view, _} = live(conn, ~p"/admin")
+      assert has_element?(view, "#firecracker-boxes", "Cloud Hypervisor")
+      assert has_element?(view, "#firecracker-boxes a[href='/boxes/#{box.id}']", "flatcar01")
+      refute has_element?(view, "#firecracker-boxes", other.name)
+    end
+
+    # Reprovisioned, the agent reports the new driver; the pinned one
+    # stays until an admin accepts it (Crew.Boxes.report_capabilities/2).
+    test "once it reports Cloud Hypervisor, an admin accepts the change", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+      assert box.needs_approval and box.driver == "firecracker"
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      refute has_element?(view, "#needs-reprovision")
+      refute has_element?(view, "#reprovision-migration")
+      assert has_element?(view, "#needs-approval", "from Firecracker to Cloud Hypervisor")
+      assert has_element?(view, "#needs-approval", "cloud-hypervisor")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert Boxes.get!(box.id).driver == "cloud-hypervisor"
+      refute has_element?(view, "#needs-approval")
+
+      {:ok, view, _} = live(conn, ~p"/admin")
+      refute has_element?(view, "#firecracker-boxes")
+    end
+  end
+
   describe "the agent's version (§20.2)" do
     setup do
       key = Crew.ImageFixtures.keypair()

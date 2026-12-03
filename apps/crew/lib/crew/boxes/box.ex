@@ -66,4 +66,17 @@ defmodule Crew.Boxes.Box do
   def retired?(_box), do: false
 
   def draining?(box), do: box.draining or retired?(box)
+
+  @doc """
+  Whether the box's agent runs Firecracker: a Flatcar box that hasn't
+  been reprovisioned onto Cloud Hypervisor. Its agent keeps working, but
+  can't install a release without Firecracker, so it gets no updates
+  (`Crew.Agents.Updates`). What it reports decides, since the driver it
+  was accepted with stays until an admin accepts the change; before a
+  report, that pinned one.
+  """
+  def firecracker?(%__MODULE__{capabilities: %{"driver" => driver}}) when is_binary(driver),
+    do: driver == "firecracker"
+
+  def firecracker?(%__MODULE__{driver: driver}), do: driver == "firecracker"
 end

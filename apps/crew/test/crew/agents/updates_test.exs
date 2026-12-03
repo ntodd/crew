@@ -32,7 +32,10 @@ defmodule Crew.Agents.UpdatesTest do
 
   defp linux_box(attrs \\ []) do
     box_fixture(
-      Keyword.merge([type: "linux-vm", capabilities: capabilities(driver: "firecracker")], attrs)
+      Keyword.merge(
+        [type: "linux-vm", capabilities: capabilities(driver: "cloud-hypervisor")],
+        attrs
+      )
     )
     |> Ecto.Changeset.change(
       os: "linux",
@@ -287,6 +290,61 @@ defmodule Crew.Agents.UpdatesTest do
       failed(box, update_command())
       assert Repo.reload!(box).failed_agent_version == nil
       assert update_command().payload.version == "0.2.0"
+    end
+  end
+
+  # A Flatcar box that hasn't been reprovisioned still runs Firecracker,
+  # on an agent whose updater refuses a release without it. It keeps
+  # working on the release it has; a reprovision moves it to Cloud
+  # Hypervisor (agent-install.sh), and only then does it get updates.
+  describe "a box still on Firecracker" do
+    setup ctx do
+      register(ctx, "0.2.0", "linux-arm64")
+      %{box: linux_box(capabilities: capabilities(driver: "firecracker")) |> online()}
+    end
+
+    test "gets no update, and its page says to reprovision it", ctx do
+      rejoin(ctx.box, "0.1.0")
+      Updates.sweep()
+      refute_receive {:dispatch, _}, 50
+      assert Repo.all(Operation) == []
+      assert %{state: :reprovision, version: "0.2.0"} = Updates.status(Repo.reload!(ctx.box))
+    end
+
+    test "can't be pinned to a version, which it couldn't install", ctx do
+      assert {:error, %Ecto.Changeset{} = cs} =
+               Boxes.pin_agent_version(ctx.admin, ctx.box, "0.2.0")
+
+      assert [message] = errors_on(cs).desired_agent_version
+      assert message =~ "reprovision it"
+      refute_receive {:dispatch, _}, 50
+
+      assert {:ok, %{desired_agent_version: nil}} =
+               Boxes.pin_agent_version(ctx.admin, ctx.box, nil)
+    end
+
+    # Reprovisioned, it reports Cloud Hypervisor, and its pinned driver
+    # stays Firecracker until an admin accepts the change: the agent that
+    # gets the update is the new one either way.
+    test "is updated once it reports Cloud Hypervisor, before the change is accepted", ctx do
+      box =
+        ctx.box
+        |> Ecto.Changeset.change(
+          capabilities: capabilities(driver: "cloud-hypervisor"),
+          needs_approval: true
+        )
+        |> Repo.update!()
+
+      assert box.driver == "firecracker"
+      rejoin(box, "0.1.0")
+      assert update_command().payload.version == "0.2.0"
+    end
+
+    test "is one by its pinned driver before it has reported", ctx do
+      box = ctx.box |> Ecto.Changeset.change(capabilities: nil) |> Repo.update!()
+      assert Crew.Boxes.Box.firecracker?(box)
+      refute Crew.Boxes.Box.firecracker?(%{box | driver: "cloud-hypervisor"})
+      refute Crew.Boxes.Box.firecracker?(mac_box())
     end
   end
 

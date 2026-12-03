@@ -13,6 +13,13 @@ defmodule Crew.Agents.Updates do
   hasn't failed it twice. `agent.update` carries the control plane's own
   URLs for the tarballs, their SHA-256s, sizes and signatures.
 
+  **Never to a box on Firecracker** (`Crew.Boxes.Box.firecracker?/1`): a
+  Flatcar box that hasn't been reprovisioned. Its agent's updater refuses
+  a release without Firecracker, which releases are dropping, and its OS
+  disk's scripts would install Firecracker's root half. It keeps working
+  on the release it has until a reprovision moves it to Cloud
+  Hypervisor, and its page says so (`:reprovision`).
+
   **How it settles** (the operation's status):
   - `dispatched`: sent. The agent answers once it has swapped releases
     (`restart: true`), which makes it `running` with
@@ -103,6 +110,7 @@ defmodule Crew.Agents.Updates do
 
   defp send_update(box) do
     with nil <- box.revoked_at,
+         false <- Box.firecracker?(box),
          true <- Agents.online?(box.id),
          target when is_binary(target) <- target(box),
          version when is_binary(version) <- target_version(box),
@@ -290,7 +298,9 @@ defmodule Crew.Agents.Updates do
   - `:blocked`, it failed twice here;
   - `:missing`, the version's files aren't on this control plane (a pin
     to a version whose copies are gone), so it can't be sent;
-  - `:none`, nothing to run (no release for the box's target).
+  - `:none`, nothing to run (no release for the box's target);
+  - `:reprovision`, the box runs Firecracker, so nothing is sent until
+    a reprovision moves it to Cloud Hypervisor.
 
   `last` is the box's latest update, and `error` its failure if it failed.
   """
@@ -315,12 +325,17 @@ defmodule Crew.Agents.Updates do
     }
   end
 
-  defp state(_box, nil, _last), do: :none
   defp state(_box, _version, %Operation{status: "dispatched"}), do: :updating
   defp state(_box, _version, %Operation{status: "running"}), do: :restarting
-  defp state(%Box{agent_version: version}, version, _last), do: :current
 
-  defp state(box, version, _last) do
+  defp state(box, version, last) do
+    if Box.firecracker?(box), do: :reprovision, else: release_state(box, version, last)
+  end
+
+  defp release_state(_box, nil, _last), do: :none
+  defp release_state(%Box{agent_version: version}, version, _last), do: :current
+
+  defp release_state(box, version, _last) do
     cond do
       version not in Releases.versions(target(box)) -> :missing
       version == box.failed_agent_version -> :blocked

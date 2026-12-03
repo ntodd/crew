@@ -31,6 +31,12 @@ defmodule Crew.Boxes do
   def get(id), do: Repo.get(Box, id)
   def get_by_name(name), do: Repo.get_by(Box, name: name)
 
+  @doc """
+  The boxes still on Firecracker (`Box.firecracker?/1`), which get no
+  agent updates until a reprovision moves them to Cloud Hypervisor.
+  """
+  def on_firecracker, do: Enum.filter(list(), &Box.firecracker?/1)
+
   @blocking ~w(offline not_reported firewall needs_approval quarantined draining)a
 
   @doc """
@@ -1152,9 +1158,18 @@ defmodule Crew.Boxes do
     end)
   end
 
+  # Clearing a pin is always fine (validate_change skips nil). A box on
+  # Firecracker gets no updates (Crew.Agents.Updates), so it's pinned to
+  # none.
   defp validate_pin(changeset, box) do
     Ecto.Changeset.validate_change(changeset, :desired_agent_version, fn _, version ->
-      case Crew.Agents.Updates.target(box) do
+      case Box.firecracker?(box) || Crew.Agents.Updates.target(box) do
+        true ->
+          [
+            desired_agent_version:
+              "the box still runs Firecracker; reprovision it to move it to Cloud Hypervisor first"
+          ]
+
         nil ->
           [desired_agent_version: "the box hasn't joined yet, so its target isn't known"]
 
