@@ -324,6 +324,28 @@ defmodule CrewAgent.ImagesTest do
       assert Images.unusable(ctx.x64) == [{old, why}]
     end
 
+    # Under image pressure the control plane removes the first image on
+    # this list it can spare: one this box can't boot holds the space its
+    # replacement needs, so it comes first, oldest first, then the ready
+    # ones least recently used first.
+    test "is the first an image pressure report offers for eviction", ctx do
+      [old_ready, new_ready] =
+        for t <- [100, 200] do
+          id = laid_out(ctx.x64, ElfFixtures.kernel(pvh: true))
+          File.touch!(Path.join(Images.dir(ctx.x64, id), "last-used"), t)
+          id
+        end
+
+      [unusable_a, unusable_b] =
+        for t <- [400, 300] do
+          id = laid_out(ctx.x64, ElfFixtures.kernel(pvh: false))
+          File.touch!(Path.join(Images.dir(ctx.x64, id), "ready"), t)
+          id
+        end
+
+      assert Images.oldest_first(ctx.x64) == [unusable_b, unusable_a, old_ready, new_ready]
+    end
+
     test "preparing it again reports why it failed, and downloads nothing", ctx do
       old = laid_out(ctx.x64, ElfFixtures.kernel(pvh: false))
 

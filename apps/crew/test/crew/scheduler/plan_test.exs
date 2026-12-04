@@ -341,6 +341,28 @@ defmodule Crew.Scheduler.PlanTest do
       assert Plan.pressure_eviction(snap, "box-a", ~w(img-4 img-1)) == nil
     end
 
+    # An image on the box's disk that it can't boot (failed: a 0.3.2 x64
+    # image after a move to Cloud Hypervisor) holds room its replacement
+    # may need. The agent lists such images first; the default and one a
+    # VM started from still stay.
+    test "under image pressure an image the box can't boot can go too" do
+      bi = %{
+        {"box-a", "img-1"} => "failed",
+        {"box-a", "img-2"} => "retry",
+        {"box-a", "img-3"} => "ready",
+        {"box-a", "img-4"} => "failed"
+      }
+
+      snap = snapshot(images: @images, box_images: bi)
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-1 img-2 img-3)) == "img-1"
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-2 img-3)) == "img-2"
+      # The default, img-4, stays.
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-4)) == nil
+
+      in_use = snapshot(images: @images, box_images: bi, vms: [vm(1, "box-a", image_id: "img-1")])
+      assert Plan.pressure_eviction(in_use, "box-a", ~w(img-1 img-2)) == "img-2"
+    end
+
     test "a box keeps the default, the usable one and the newest other; the rest go (§13.1)" do
       bi = %{
         {"box-a", "img-4"} => "downloading",

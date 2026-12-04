@@ -627,23 +627,31 @@ defmodule Crew.Scheduler.Plan do
         do: {:remove_image, box.id, image_id}
   end
 
+  @doc """
+  Under image pressure, the first image in the box's `lru` (its
+  agent's eviction order) it can spare. Besides the ready ones
+  `remove_images` would spare, an image the box failed can go: the
+  agent lists only images on its disk, and one there it can't boot (a
+  0.3.2 x64 image after a move to Cloud Hypervisor) holds room its
+  replacement may need, so it lists those first.
+  """
   def pressure_eviction(snap, box_id, lru) do
     with %{online: true} = box <- Enum.find(snap.boxes, &(&1.id == box_id)),
          %{default: default} <- snap.images[box.guest_arch] do
-      candidates = MapSet.new(unused_images(snap, box, default))
+      candidates = MapSet.new(unused_images(snap, box, default, ~w(ready failed retry)))
       Enum.find(lru, &MapSet.member?(candidates, &1))
     else
       _ -> nil
     end
   end
 
-  defp unused_images(snap, box, default) do
-    ready = for {{b, id}, "ready"} <- snap.box_images, b == box.id, do: id
+  defp unused_images(snap, box, default, states \\ ["ready"]) do
+    held = for {{b, id}, state} <- snap.box_images, b == box.id, state in states, do: id
     {usable, _} = usable_image(snap, box)
     in_use = for vm <- snap.vms, vm.box_id == box.id, do: Map.get(vm, :image_id)
     keep = MapSet.new([default, usable | in_use])
 
-    Enum.reject(ready, &MapSet.member?(keep, &1))
+    Enum.reject(held, &MapSet.member?(keep, &1))
   end
 
   defp removable(snap, box, default, order) do

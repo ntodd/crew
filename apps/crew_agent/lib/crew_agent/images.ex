@@ -173,15 +173,29 @@ defmodule CrewAgent.Images do
     |> Enum.max()
   end
 
-  @doc "Ready images in eviction order, including images prepared before access tracking."
+  @doc """
+  The images here in the order an image pressure report offers them for
+  eviction: first those prepared here that this box can't boot
+  (`unusable/1`, say a 0.3.2 x64 image after a move to Cloud
+  Hypervisor), which hold room their replacement may need; then the
+  ready ones, least recently used first. Images prepared before access
+  tracking count from their ready marker. A VM's image is the control
+  plane's to spare, and `image.remove` refuses one in use.
+  """
   def oldest_first(config) do
-    entries =
-      for %{id: id, state: "ready"} <- inventory(config) do
-        base = dir(config, id)
-        {mtime(Path.join(base, "last-used")) || mtime(Path.join(base, "ready")) || 0, id}
-      end
+    unusable = for {id, _why} <- unusable(config), do: id
+    ready = for %{id: id, state: "ready"} <- inventory(config), do: id
+    Enum.take(by_age(config, unusable) ++ by_age(config, ready), 100)
+  end
 
-    entries |> Enum.sort() |> Enum.take(100) |> Enum.map(&elem(&1, 1))
+  defp by_age(config, ids) do
+    ids
+    |> Enum.map(fn id ->
+      base = dir(config, id)
+      {mtime(Path.join(base, "last-used")) || mtime(Path.join(base, "ready")) || 0, id}
+    end)
+    |> Enum.sort()
+    |> Enum.map(&elem(&1, 1))
   end
 
   defp mtime(path) do
