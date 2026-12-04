@@ -574,6 +574,35 @@ defmodule Crew.Boxes.LauncherInstallTest do
       assert out =~ "crew-box: reimaged devbox"
     end
 
+    # sleep, stubbed, takes no time: the follow's 2-second polls are
+    # counted, and after `n` of them the box says `line`.
+    defp box_says_after(ctx, n, line) do
+      stub(ctx, "sleep", """
+      n=$(($(cat "#{ctx.state}/sleeps" 2>/dev/null || echo 0) + 1))
+      echo "$n" > "#{ctx.state}/sleeps"
+      if [ "$n" = #{n} ]; then echo "#{line}" >> "$STUB_BOX_DIR/serial.log"; fi
+      """)
+    end
+
+    # A reprovision whose boot moves the box to the Ignition's release
+    # downloads it first: crew-agent-upgrade may take up to 30 minutes.
+    test "reimage waits past 10 minutes for a move, and says it's still waiting", ctx do
+      box_says_after(ctx, 400, "crew-box: agent started (0.4.0)")
+
+      assert {out, 0} = reimage(ctx, ["crew-box: moving the agent from 0.3.2 to 0.4.0"])
+      assert out =~ "crew-box: agent started (0.4.0)"
+      assert out =~ "crew-box: reimaged devbox"
+      assert [_] = Regex.scan(~r/crew-box: still waiting for the box after 10 minutes/, out)
+    end
+
+    test "a first boot still gives up after 10 minutes", ctx do
+      box_says_after(ctx, 0, "")
+      assert {out, 1} = linux_install(ctx, [{"STUB_BOOT", "crew-box: joining the tailnet"}])
+      assert out =~ "the box didn't finish within 10 minutes"
+      refute out =~ "still waiting"
+      assert File.read!(Path.join(ctx.state, "sleeps")) == "300\n"
+    end
+
     # The box's line about a move to the Ignition's release that failed
     # comes first, ahead of the release it had starting.
     test "reimage fails on the box's own failure, and shows it", ctx do
