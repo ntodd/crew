@@ -629,6 +629,29 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       refute File.exists?(Path.join(agent, "0.3.0"))
     end
 
+    # grep, stubbed, can't read the copied unit (exit 2): that's no clean
+    # bill for it.
+    test "a unit root can't check leaves the box on the release it has", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      stub = Path.join(ctx.root, "grep-fails")
+      File.mkdir_p!(stub)
+
+      File.write!(Path.join(stub, "grep"), """
+      #!/bin/sh
+      case "$*" in "-q /srv/crew/agent/ "*) exit 2 ;; esac
+      exec #{System.find_executable("grep")} "$@"
+      """)
+
+      File.chmod!(Path.join(stub, "grep"), 0o755)
+      path = Enum.join([stub, ctx.bin, System.get_env("PATH")], ":")
+
+      assert {out, 1} = install(reprovision_etc(ctx), ctx.data, [{"PATH", path}])
+      assert out =~ "crew-box: couldn't check root's etc/systemd/crew-vmctl.socket"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+      refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
+    end
+
     test "a release that doesn't check out leaves the box on the one it has", ctx do
       agent = firecracker_box(ctx, "0.2.0")
       files = put_in(ctx.files, ["agent", :sha256], String.duplicate("0", 64))

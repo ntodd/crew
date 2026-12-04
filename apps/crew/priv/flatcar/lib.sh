@@ -189,10 +189,21 @@ root_half() {
       why="couldn't copy etc/systemd/$u into root's half"
       return 1
     fi
-    if grep -q '/srv/crew/agent/' "$2/etc/systemd/$u"; then
-      why="the release's $u takes something from the agent's directory, which root mustn't"
-      return 1
-    fi
+    # 0 is a match, 1 none; anything else is grep failing, which is no
+    # answer.
+    _found=0
+    grep -q '/srv/crew/agent/' "$2/etc/systemd/$u" || _found=$?
+    case $_found in
+      0)
+        why="the release's $u takes something from the agent's directory, which root mustn't"
+        return 1
+        ;;
+      1) ;;
+      *)
+        why="couldn't check root's etc/systemd/$u"
+        return 1
+        ;;
+    esac
   done
 }
 
