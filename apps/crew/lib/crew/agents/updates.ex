@@ -15,8 +15,8 @@ defmodule Crew.Agents.Updates do
 
   **Never to a box on Firecracker** (`Crew.Boxes.Box.firecracker?/1`): a
   Flatcar box that hasn't been reprovisioned. Its agent's updater refuses
-  a release without Firecracker, which releases are dropping, and its OS
-  disk's scripts would install Firecracker's root half. It keeps working
+  a release without Firecracker, which releases no longer carry, and its
+  OS disk's scripts would install Firecracker's root half. It keeps working
   on the release it has until a reprovision moves it to Cloud
   Hypervisor, and its page says so (`:reprovision`). **Nor to one whose
   driver isn't known yet** (`Crew.Boxes.Box.driver_known?/1`): joined,

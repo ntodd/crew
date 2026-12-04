@@ -298,7 +298,7 @@ func TestCloudLauncher(t *testing.T) {
 	}
 	confine = func([]pathRule) error { return nil }
 
-	// A guest that reboots or panics ends its VM, as it does under Firecracker.
+	// A guest that reboots or panics ends its VM.
 	t.Setenv("CREW_TEST_VMM", "guest reset")
 	began := time.Now()
 	if err = RunCloud(p, vmID, sock.LocalAddr().String()); err != nil || time.Since(began) > 30*time.Second || !ready() {

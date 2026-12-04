@@ -22,7 +22,7 @@ type Peer struct{ UID, GID int }
 // Jail is what start asks the host to lay out before the unit runs.
 type Jail struct {
 	VM     VM
-	Config []byte // the chroot's fc.json
+	Config []byte // the jail's fc.json
 	Owner  Peer   // who the clone and kernel must belong to, and who gets the console
 }
 
@@ -53,9 +53,9 @@ type Sys interface {
 	// PrepareJail lays out the VM's jail directory (README.md); it fails
 	// with ErrAlreadyLaunch if the directory exists.
 	PrepareJail(j Jail) error
-	// RemoveJail moves the console and logs into vms/<vm_id>/ and removes
-	// the VM's jail directory. Idempotent.
-	RemoveJail(vmID string, owner Peer) error
+	// RemoveJail moves the console and stderr into vms/<vm_id>/ and
+	// removes the VM's jail directory. Idempotent.
+	RemoveJail(vmID string) error
 	// Reference loads etc/ into a fresh network namespace and lists it.
 	Reference(uplink string) (ruleset.Listing, error)
 }
@@ -101,7 +101,6 @@ type VMStatus struct {
 // reboots a box that's its own, never a shared host.
 type Info struct {
 	Vmctl        string `json:"vmctl"`
-	Firecracker  string `json:"firecracker,omitempty"` // no longer filled in: every box runs Cloud Hypervisor
 	CloudVersion string `json:"cloud-hypervisor,omitempty"`
 	Systemd      int    `json:"systemd"`
 	CanReboot    bool   `json:"can_reboot"`
@@ -168,7 +167,7 @@ func (s *Server) handle(ctx context.Context, r Request, peer Peer) (Response, er
 		}
 		return s.reboot(ctx, r.BootID, r.IsForce())
 	case "cleanup":
-		return Response{}, s.cleanup(ctx, r.VMID, peer)
+		return Response{}, s.cleanup(ctx, r.VMID)
 	case "restart-cache":
 		_, err := s.Sys.Run(ctx, nil, "systemctl", "restart", "--no-block", cacheUnit)
 		return Response{}, err
@@ -252,8 +251,9 @@ func (s *Server) stop(ctx context.Context, vmID string, force bool) error {
 	return err
 }
 
-// kill SIGKILLs the VMM, the unit's main process (jailer exec'd it, so
-// it's the only one). Not the whole cgroup: systemd kills a cgroup
+// kill SIGKILLs the unit's main process, crew-vmctl cloud-run, which
+// started the VMM; with it gone systemd stops the unit, the VMM included
+// (KillMode=control-group). Not the whole cgroup: systemd kills a cgroup
 // through cgroup.kill, which also takes the ExecStopPost forked into it
 // moments later, and the exit record with it.
 func (s *Server) kill(ctx context.Context, vmID string) error {
@@ -315,7 +315,7 @@ func (s *Server) list(ctx context.Context, liveOnly bool) ([]string, error) {
 	return ids, nil
 }
 
-func (s *Server) cleanup(ctx context.Context, vmID string, peer Peer) error {
+func (s *Server) cleanup(ctx context.Context, vmID string) error {
 	st, err := s.status(ctx, vmID)
 	if err != nil {
 		return err
@@ -348,7 +348,7 @@ func (s *Server) cleanup(ctx context.Context, vmID string, peer Peer) error {
 			}
 		}
 	}
-	return s.Sys.RemoveJail(vmID, peer)
+	return s.Sys.RemoveJail(vmID)
 }
 
 func leaseFile(p Paths, vmID string) string { return p.JailDir(vmID) + "/lease" }

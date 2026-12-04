@@ -1,4 +1,4 @@
-defmodule CrewAgent.FirecrackerKVMTest do
+defmodule CrewAgent.CloudHypervisorKVMTest do
   @moduledoc """
   Real Cloud Hypervisor VMs on a Linux host with KVM, as every box runs
   them: the agent's own start path (image, clone, lease, fc.json) through
@@ -18,8 +18,8 @@ defmodule CrewAgent.FirecrackerKVMTest do
   import CrewAgent.TestEvents
 
   alias CrewAgent.{Config, Handler, Images, VM, VMs}
-  alias CrewAgent.Driver.Firecracker
-  alias CrewAgent.Driver.Firecracker.Monitor
+  alias CrewAgent.Driver.CloudHypervisor
+  alias CrewAgent.Driver.CloudHypervisor.Monitor
   alias CrewAgent.VMs.Cleanup
 
   @moduletag :kvm
@@ -109,10 +109,10 @@ defmodule CrewAgent.FirecrackerKVMTest do
 
   # Conformance item 8: nothing of the VM is left but its record.
   defp assert_clean(ctx, vm_id, lease) do
-    refute Firecracker.alive?(vm_id)
+    refute CloudHypervisor.alive?(vm_id)
 
     assert {:ok, %{"vm" => %{"state" => "gone"}}} =
-             Firecracker.vmctl(%{"verb" => "status", "vm_id" => vm_id})
+             CloudHypervisor.vmctl(%{"verb" => "status", "vm_id" => vm_id})
 
     refute File.exists?("/sys/class/net/crewt#{lease}"), "the tap is still there"
     refute File.exists?(Path.join([ctx.config.data_dir, "jail", "firecracker", vm_id]))
@@ -125,7 +125,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
   end
 
   test "the host meets §11.3's requirements and the packet filter verifies" do
-    {:ok, caps} = Firecracker.capabilities()
+    {:ok, caps} = CloudHypervisor.capabilities()
 
     IO.puts(
       "\n  capabilities: #{inspect(Map.take(caps, [:driver_version, :vcpus, :memory_mib, :features, :virtualized, :hypervisor_vendor]))}"
@@ -137,7 +137,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
     # What each start pays for crew-vmctl's own check (README).
     ms =
       for _ <- 1..5 do
-        {us, {:ok, _}} = :timer.tc(fn -> Firecracker.vmctl(%{"verb" => "nft-verify"}) end)
+        {us, {:ok, _}} = :timer.tc(fn -> CloudHypervisor.vmctl(%{"verb" => "nft-verify"}) end)
         div(us, 1000)
       end
 
@@ -180,7 +180,11 @@ defmodule CrewAgent.FirecrackerKVMTest do
     jail = Path.join([ctx.config.data_dir, "jail", "firecracker", vm_id])
     # Without its pair it never gets its payload, so it stays up.
     assert {:ok, _} =
-             Firecracker.vmctl(%{"verb" => "pair-del", "lease_index" => lease, "vm_id" => vm_id})
+             CloudHypervisor.vmctl(%{
+               "verb" => "pair-del",
+               "lease_index" => lease,
+               "vm_id" => vm_id
+             })
 
     # crew-vmctl is out of reach when systemd kills it at its deadline.
     Config.put(%{ctx.config | vmctl_socket: "/run/crew/nowhere.sock"})
@@ -207,13 +211,13 @@ defmodule CrewAgent.FirecrackerKVMTest do
     jail = Path.join([ctx.config.data_dir, "jail", "firecracker", orphan])
     File.mkdir_p!(Path.join(jail, "root"))
     File.write!(Path.join(jail, "lease"), "16000\n")
-    assert {:ok, leftovers} = Firecracker.leftovers()
+    assert {:ok, leftovers} = CloudHypervisor.leftovers()
     assert {orphan, 16_000} in leftovers
 
     # Its lease is its jail's until the jail goes: crew-vmctl won't make
     # the tap for anyone else.
     assert {:error, "lease_in_use", _} =
-             Firecracker.vmctl(%{"verb" => "tap-add", "lease_index" => 16_000})
+             CloudHypervisor.vmctl(%{"verb" => "tap-add", "lease_index" => 16_000})
 
     Cleanup.reconcile()
     refute File.exists?(jail)
@@ -232,7 +236,11 @@ defmodule CrewAgent.FirecrackerKVMTest do
     lease = lease(ctx, vm_id)
     # Without its pair it never gets its payload, so it stays up.
     assert {:ok, _} =
-             Firecracker.vmctl(%{"verb" => "pair-del", "lease_index" => lease, "vm_id" => vm_id})
+             CloudHypervisor.vmctl(%{
+               "verb" => "pair-del",
+               "lease_index" => lease,
+               "vm_id" => vm_id
+             })
 
     # Someone adds a rule.
     {_, 0} =
@@ -286,7 +294,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
     )
 
     lease = lease(ctx, vm_id)
-    assert Firecracker.alive?(vm_id)
+    assert CloudHypervisor.alive?(vm_id)
     assert File.exists?("/sys/class/net/crewt#{lease}")
 
     booted = await("vm.state", &(&1.vm_id == vm_id and &1.state == "booted"), 60_000)
@@ -319,7 +327,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
   test "a forced stop kills it at once", ctx do
     vm_id = start(ctx)
     lease = lease(ctx, vm_id)
-    assert {:ok, %{rss_mib: rss}} = Firecracker.stats(vm_id)
+    assert {:ok, %{rss_mib: rss}} = CloudHypervisor.stats(vm_id)
     assert rss > 0
 
     # The jail stays root's; the clone in it is the VM's uid and gid,
@@ -349,7 +357,11 @@ defmodule CrewAgent.FirecrackerKVMTest do
     # vm_pairs fails closed (§14.2): with the pair gone, nothing from the
     # VM gets past prerouting, so its payload never comes.
     assert {:ok, _} =
-             Firecracker.vmctl(%{"verb" => "pair-del", "lease_index" => lease, "vm_id" => vm_id})
+             CloudHypervisor.vmctl(%{
+               "verb" => "pair-del",
+               "lease_index" => lease,
+               "vm_id" => vm_id
+             })
 
     # The agent goes away (this VM's server does): only systemd's
     # RuntimeMaxSec is left to enforce the deadline (§10.7).
@@ -358,8 +370,8 @@ defmodule CrewAgent.FirecrackerKVMTest do
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, _, _, _}
 
-    wait_until(fn -> not Firecracker.alive?(vm_id) end, 60_000)
-    assert {:ok, %{code: 143, reason: "killed_deadline"}} = Firecracker.exit_status(vm_id)
+    wait_until(fn -> not CloudHypervisor.alive?(vm_id) end, 60_000)
+    assert {:ok, %{code: 143, reason: "killed_deadline"}} = CloudHypervisor.exit_status(vm_id)
 
     # The agent comes back and adopts it: dead, and killed at its deadline.
     VMs.adopt_all()

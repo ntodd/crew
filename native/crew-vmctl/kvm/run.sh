@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the agent's :kvm suite (apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs)
+# Runs the agent's :kvm suite (apps/crew_agent/test/crew_agent/cloud_hypervisor_kvm_test.exs)
 # on this Linux host: real Cloud Hypervisor VMs through crew-vmctl, as a box runs them.
 #
 #   sudo CREW_REAL_IMAGE_DIR=<dir> native/crew-vmctl/kvm/run.sh [--keep] [--conformance] [--shared-host]
@@ -9,8 +9,7 @@
 #
 # Every box runs Cloud Hypervisor, and crew-vmctl starts nothing else, so
 # this does too, on x86_64 or aarch64: the pinned build for this arch
-# (packaging/release/fetch-cloud-hypervisor.sh). Firecracker isn't
-# fetched: a box's root/ no longer has it (lib.sh's root_half).
+# (packaging/release/fetch-cloud-hypervisor.sh).
 #
 # --conformance runs the driver conformance suite (spec §11.6,
 # apps/crew_agent/test/conformance/) instead of the :kvm suite, with

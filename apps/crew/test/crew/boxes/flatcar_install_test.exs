@@ -153,8 +153,7 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert Bitwise.band(File.stat!(Path.join([root, "0.3.0", f])).mode, 0o022) == 0, f
     end
 
-    # The release still carries Firecracker; root runs only the VMM it uses.
-    assert File.exists?(Path.join(ctx.data, "agent/0.3.0/bin/firecracker"))
+    # Root runs crew-vmctl and the VMM, nothing else from the release.
     assert Enum.sort(File.ls!(Path.join(root, "0.3.0/bin"))) == ["cloud-hypervisor", "crew-vmctl"]
 
     assert File.read!(Path.join(root, "0.3.0/etc/nft.conf")) =~ "table inet crew"

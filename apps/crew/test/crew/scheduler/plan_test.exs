@@ -156,7 +156,7 @@ defmodule Crew.Scheduler.PlanTest do
 
     test "a native worker's budget holds exactly the largest VM its agent says it can boot" do
       # An 8192 MiB budget as a native worker reports it (CrewAgent's
-      # Firecracker driver) and enrols (Boxes: no reserve, no overcommit).
+      # Cloud Hypervisor driver) and enrols (Boxes: no reserve, no overcommit).
       b =
         box("native",
           driver: "cloud-hypervisor",

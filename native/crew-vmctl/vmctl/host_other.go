@@ -30,7 +30,7 @@ func (otherSys) Lock(string) (func(), error)                            { return
 func (otherSys) Exists(string) bool                                     { return false }
 func (otherSys) Glob(string) []string                                   { return nil }
 func (otherSys) PrepareJail(Jail) error                                 { return errLinux }
-func (otherSys) RemoveJail(string, Peer) error                          { return errLinux }
+func (otherSys) RemoveJail(string) error                                { return errLinux }
 func (otherSys) Reference(string) (ruleset.Listing, error)              { return ruleset.Listing{}, errLinux }
 
 // PeerOf is the credentials of the socket's other end.

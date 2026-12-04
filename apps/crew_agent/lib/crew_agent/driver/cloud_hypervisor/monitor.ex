@@ -1,6 +1,6 @@
-defmodule CrewAgent.Driver.Firecracker.Monitor do
+defmodule CrewAgent.Driver.CloudHypervisor.Monitor do
   @moduledoc """
-  The Firecracker driver's own timers, on a Firecracker box:
+  The Cloud Hypervisor driver's own timers, on a Linux box:
 
   - **The packet filter** (§14.2): `crew-vmctl nft-verify` at start and
     every 60 s, which holds the loaded ruleset to the shipped one and
@@ -22,12 +22,12 @@ defmodule CrewAgent.Driver.Firecracker.Monitor do
   require Logger
 
   alias CrewAgent.{Config, Site, VMs}
-  alias CrewAgent.Driver.Firecracker
-  alias CrewAgent.Driver.Firecracker.Console
+  alias CrewAgent.Driver.CloudHypervisor
+  alias CrewAgent.Driver.CloudHypervisor.Console
 
   @verify_ms 60_000
   @console_ms 1_000
-  @stats :crew_fc_stats
+  @stats :crew_ch_stats
   @key {__MODULE__, :status}
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -153,7 +153,7 @@ defmodule CrewAgent.Driver.Firecracker.Monitor do
 
   defp cut_off(why) do
     listed =
-      case Firecracker.list() do
+      case CloudHypervisor.list() do
         {:ok, ids} -> ids
         _ -> []
       end
@@ -189,13 +189,13 @@ defmodule CrewAgent.Driver.Firecracker.Monitor do
   end
 
   defp refill_and_check do
-    _ = Firecracker.vmctl(%{"verb" => "site4"})
+    _ = CloudHypervisor.vmctl(%{"verb" => "site4"})
     nft_verify()
   end
 
   # {:ok, the egress addresses site4 holds} or {{:error, why}, []}.
   defp nft_verify do
-    case Firecracker.vmctl(%{"verb" => "nft-verify"}) do
+    case CloudHypervisor.vmctl(%{"verb" => "nft-verify"}) do
       {:ok, resp} -> verified_ranges(resp)
       {:error, code, detail} -> {{:error, "#{code}: #{detail}"}, []}
     end

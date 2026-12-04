@@ -13,8 +13,9 @@ import (
 // its data disk, the jails of the VMs the reboot ended, as jailer left
 // them: root/ given to the VM's ids, jailer's copy of the binary, the
 // device nodes it made. cleanup removes one like its own, and moves the
-// console and logs into vms/<vm_id>/ first. As root (CI runs it so) the
-// jail is exactly jailer's, nodes and owners included.
+// console and stderr into vms/<vm_id>/ first; Firecracker's own log in
+// root/ goes with the jail. As root (CI runs it so) the jail is exactly
+// jailer's, nodes and owners included.
 func TestRemoveJailTakesAFirecrackerJail(t *testing.T) {
 	asRoot := os.Geteuid() == 0
 	data := t.TempDir()
@@ -74,21 +75,17 @@ func TestRemoveJailTakesAFirecrackerJail(t *testing.T) {
 		vm(lease.UID, lease.GID)(dir)
 	}
 
-	if err := h.RemoveJail(vmID, agent); err != nil {
+	if err := h.RemoveJail(vmID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(jail); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the jail is still there: %v", err)
 	}
-	for name, want := range map[string]string{"console.log": "guest console\n", "fc.stderr": "", "fc.log": "firecracker's log\n"} {
+	for name, want := range map[string]string{"console.log": "guest console\n", "fc.stderr": ""} {
 		got, err := os.ReadFile(filepath.Join(vms, name))
 		if err != nil || string(got) != want {
 			t.Errorf("vms/<vm_id>/%s: %q, %v", name, got, err)
 		}
-	}
-	var st unix.Stat_t
-	if err := unix.Stat(filepath.Join(vms, "fc.log"), &st); err != nil || int(st.Uid) != agent.UID || st.Mode&0o777 != 0o640 {
-		t.Errorf("fc.log isn't the agent's: uid %d, mode %o, %v", st.Uid, st.Mode&0o777, err)
 	}
 	// The clone and the kernel are the agent's to remove.
 	for _, name := range []string{"rootfs.ext4", "kernel", "vm.json"} {
@@ -96,7 +93,7 @@ func TestRemoveJailTakesAFirecrackerJail(t *testing.T) {
 			t.Errorf("vms/<vm_id>/%s: %v", name, err)
 		}
 	}
-	if err := h.RemoveJail(vmID, agent); err != nil {
+	if err := h.RemoveJail(vmID); err != nil {
 		t.Fatalf("a second cleanup: %v", err)
 	}
 }

@@ -1,4 +1,4 @@
-defmodule CrewAgent.FirecrackerCleanupTest do
+defmodule CrewAgent.CloudHypervisorCleanupTest do
   @moduledoc """
   A VM's cleanup that fails (crew-vmctl away, a jail that won't go) is
   reported, recorded and retried, and the VM's lease and clone are kept
@@ -10,7 +10,7 @@ defmodule CrewAgent.FirecrackerCleanupTest do
   import CrewAgent.TestEvents
 
   alias CrewAgent.{Config, FakeVmctl, Handler, Net}
-  alias CrewAgent.Driver.Firecracker.Monitor
+  alias CrewAgent.Driver.CloudHypervisor.Monitor
   alias CrewAgent.VMs.{Cleanup, Janitor}
 
   setup do

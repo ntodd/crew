@@ -1,4 +1,4 @@
-defmodule CrewAgent.Driver.Firecracker do
+defmodule CrewAgent.Driver.CloudHypervisor do
   @moduledoc """
   The Linux driver (§11.3): each job VM runs under Cloud Hypervisor, on
   Flatcar boxes and native Debian/Ubuntu workers alike, in a transient
@@ -8,17 +8,17 @@ defmodule CrewAgent.Driver.Firecracker do
   (`native/crew-vmctl/README.md`, the contract this follows).
 
   What the agent does itself:
-  - writes `vms/<vm_id>/fc.json` in Firecracker's format, which crew-vmctl
-    checks against `vm.json` and rewrites into the jail;
+  - writes `vms/<vm_id>/fc.json`, which crew-vmctl checks against
+    `vm.json` and rewrites into the jail;
   - reads the unit's cgroup for `alive?/1` and `stats/1`;
-  - caps the console in the jail (`CrewAgent.Driver.Firecracker.Monitor`);
+  - caps the console in the jail (`CrewAgent.Driver.CloudHypervisor.Monitor`);
   - checks §11.3's requirements, reported as features, and
     `firewall_ok` from `crew-vmctl nft-verify`.
   """
   @behaviour CrewAgent.Driver
 
   alias CrewAgent.{Config, HostMetrics, Images, SafeFS}
-  alias CrewAgent.Driver.Firecracker.{Monitor, Vmctl}
+  alias CrewAgent.Driver.CloudHypervisor.{Monitor, Vmctl}
 
   # Cloud Hypervisor's fixed part, about 0.3 MiB a vCPU included, at up
   # to 32. Its page tables grow with the VM, and the control plane adds
@@ -279,9 +279,9 @@ defmodule CrewAgent.Driver.Firecracker do
   end
 
   @doc """
-  `vms/<vm_id>/fc.json` (§11.3): Firecracker's own format, with host
-  paths and the size's rate limiters. crew-vmctl checks every value and
-  adds the logger and metrics.
+  `vms/<vm_id>/fc.json` (§11.3): the kernel, the clone, the machine and
+  the lease's tap, with host paths and the size's rate limiters.
+  crew-vmctl checks every value, and starts Cloud Hypervisor from it.
   """
   def fc_json(spec) do
     lease = spec.net

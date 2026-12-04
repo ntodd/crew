@@ -32,8 +32,6 @@ agent() {
   fake crew_agent "crew_agent ${2:-$1}"
   fake crew-vmctl "crew-vmctl $1"
   fake cloud-hypervisor "cloud-hypervisor v54.1"
-  fake firecracker "Firecracker v1.14.1"
-  fake jailer "Jailer v1.14.1"
   echo "table inet crew {}" > "$T/root/etc/nft.conf"
   echo "*filter" > "$T/root/etc/connlimit.rules"
   echo "[Unit]" > "$T/root/etc/systemd/crew-vmctl.service"
@@ -69,12 +67,6 @@ check "a good agent passes" pass "crew-agent-1.2.3-linux-amd64.tar.gz: ok" \
 agent 1.2.3 0.1.0
 pack crew-agent-1.2.3-linux-amd64.tar.gz
 check "an agent built without the tag's version fails" fail "crew_agent 0.1.0" \
-  "$T/crew-agent-1.2.3-linux-amd64.tar.gz" 1.2.3 linux-amd64
-
-agent 1.2.3
-rm "$T/root/bin/jailer"
-pack crew-agent-1.2.3-linux-amd64.tar.gz
-check "an agent without the jailer fails" fail "bin/jailer" \
   "$T/crew-agent-1.2.3-linux-amd64.tar.gz" 1.2.3 linux-amd64
 
 agent 1.2.3

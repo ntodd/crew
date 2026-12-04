@@ -23,20 +23,23 @@ func (p Paths) bin(name string) string {
 	return filepath.Join(p.Data, RootDir, "current", "bin", name)
 }
 
-// Jailer, Firecracker and Vmctl are the release's binaries, through
-// root/current. §11.3's unit names agent/current/bin; that's the agent's
-// to write, so they're not run from there.
-func (p Paths) Jailer() string      { return p.bin("jailer") }
-func (p Paths) Firecracker() string { return p.bin("firecracker") }
-func (p Paths) Vmctl() string       { return p.bin("crew-vmctl") }
+// Vmctl is the release's crew-vmctl, through root/current, as is
+// cloud-hypervisor (bin("cloud-hypervisor")). §11.3's unit names
+// agent/current/bin; that's the agent's to write, so they're not run
+// from there.
+func (p Paths) Vmctl() string { return p.bin("crew-vmctl") }
 
-// JailBase is jailer's --chroot-base-dir. Root's, like everything under it.
+// JailBase holds every VM's jail directory. Root's, like everything
+// under it.
 func (p Paths) JailBase() string { return filepath.Join(p.Data, "jail") }
 
-// JailDir is a VM's directory in the jail: jailer's chroot is its
-// root/, and crew-vmctl keeps the files systemd and it write as root
-// beside it (console.log, fc.stderr, exited.json, lease), where the
-// agent can't put a symlink in their way.
+// JailDir is a VM's directory in the jail. Its root/ holds what the VMM
+// is given (the clone, the kernel and the checked fc.json), and beside
+// it crew-vmctl keeps the files systemd and it write as root
+// (console.log, fc.stderr, exited.json, lease), where the agent can't
+// put a symlink in their way. The firecracker/ level is the layout
+// Firecracker's jailer had, kept so the agent and boxes' data disks
+// find jails where they always were.
 func (p Paths) JailDir(vmID string) string {
 	return filepath.Join(p.JailBase(), "firecracker", vmID)
 }

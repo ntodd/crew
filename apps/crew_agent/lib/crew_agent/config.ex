@@ -125,8 +125,7 @@ defmodule CrewAgent.Config do
   @doc "The driver module for the configured driver."
   def driver_module(%__MODULE__{driver: "vz"}), do: CrewAgent.Driver.VZ
 
-  def driver_module(%__MODULE__{driver: driver})
-      when driver in ["firecracker", "cloud-hypervisor"], do: CrewAgent.Driver.Firecracker
+  def driver_module(%__MODULE__{driver: "cloud-hypervisor"}), do: CrewAgent.Driver.CloudHypervisor
 
   def driver_module(%__MODULE__{driver: "null"}) do
     # Compiled only in dev and test (§11.5); a release refuses it.

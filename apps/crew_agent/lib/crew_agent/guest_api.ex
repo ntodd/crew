@@ -4,7 +4,7 @@ defmodule CrewAgent.GuestAPI do
   guest is trusted:** the job has root and can replace crew-guest.
 
   Where it listens:
-  - **Firecracker:** `10.199.0.1:7777`, that address only. The source
+  - **Cloud Hypervisor:** `10.199.0.1:7777`, that address only. The source
     address must be the VM's lease address, and the token must belong to
     that lease's VM.
   - **vz:** one Unix socket per VM, `vms/<vm_id>/guest.sock`, which
@@ -100,8 +100,7 @@ defmodule CrewAgent.GuestAPI do
     :exit, _ -> :ok
   end
 
-  defp ip(%Config{driver: driver, service_ip: service_ip})
-       when driver in ["firecracker", "cloud-hypervisor"] do
+  defp ip(%Config{driver: "cloud-hypervisor", service_ip: service_ip}) do
     {:ok, ip} = :inet.parse_ipv4strict_address(String.to_charlist(service_ip))
     ip
   end
@@ -151,11 +150,11 @@ defmodule CrewAgent.GuestAPI do
     end
   end
 
-  # The socket names the VM (vz); otherwise, on Firecracker, the source
-  # address must be the lease's.
+  # The socket names the VM (vz); otherwise, on Cloud Hypervisor, the
+  # source address must be the lease's.
   defp source_ok?(opts, vm_id, guest_ip, source) do
     case Keyword.get(opts, :vm_id) do
-      nil -> Config.get().driver not in ["firecracker", "cloud-hypervisor"] or guest_ip == source
+      nil -> Config.get().driver != "cloud-hypervisor" or guest_ip == source
       pinned -> pinned == vm_id
     end
   end

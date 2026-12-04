@@ -158,8 +158,8 @@ root_units="crew-vmctl.socket crew-vmctl@.service crew-net.service crew-net-site
 
 # root_half <release> <out>: what root runs, copied out of an unpacked
 # agent tarball: crew-vmctl and Cloud Hypervisor (every Linux box's VMM;
-# the Firecracker and jailer a release may still carry stay behind), the
-# ruleset, and crew-vmctl's units pointed at /srv/crew/root/current.
+# an older release's Firecracker and jailer stay behind), the ruleset,
+# and crew-vmctl's units pointed at /srv/crew/root/current.
 # Fails, saying why in $why, when the release lacks any of it, a unit
 # would run anything from the agent's directory, or a step fails: the
 # callers run it as `root_half ... || fail`, where set -e stops nothing

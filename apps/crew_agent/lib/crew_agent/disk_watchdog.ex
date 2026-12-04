@@ -48,7 +48,7 @@ defmodule CrewAgent.DiskWatchdog do
   def handle_info(:check, state) do
     config = Config.get()
 
-    if config.driver in ["vz", "firecracker", "cloud-hypervisor"] do
+    if config.driver in ["vz", "cloud-hypervisor"] do
       check_clones(config, state.disk)
 
       if image_pressure?(config, state.disk) do

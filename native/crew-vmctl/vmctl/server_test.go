@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,7 +157,7 @@ func (f *fakeSys) PrepareJail(j Jail) error {
 	f.jails = append(f.jails, j)
 	return nil
 }
-func (f *fakeSys) RemoveJail(id string, _ Peer) error { f.removed = append(f.removed, id); return nil }
+func (f *fakeSys) RemoveJail(id string) error { f.removed = append(f.removed, id); return nil }
 func (f *fakeSys) Reference(uplink string) (ruleset.Listing, error) {
 	if uplink != "eth0" {
 		return ruleset.Listing{}, fmt.Errorf("uplink %s", uplink)
@@ -235,11 +234,6 @@ func TestStart(t *testing.T) {
 		vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
 		if !sys.ranExactly(cloudUnit(vm, paths, now)...) {
 			t.Fatalf("shared host %v: no Cloud Hypervisor unit in %q", shared, sys.cmds)
-		}
-		for _, c := range sys.cmds {
-			if slices.Contains(c, paths.Jailer()) || slices.Contains(c, paths.Firecracker()) {
-				t.Fatalf("shared host %v: ran Firecracker: %q", shared, c)
-			}
 		}
 		// It checked the packet filter itself first.
 		if !sys.ran("nft", "-j", "list", "table", "inet", "crew") || !sys.ran("nft", "-j", "list", "set", "inet", "crew", "site4") {
@@ -650,9 +644,6 @@ func TestInfo(t *testing.T) {
 		want := Info{Vmctl: "test", CloudVersion: "v54.1.0", Systemd: 260, CanReboot: !shared}
 		if !r.OK || r.Info == nil || *r.Info != want {
 			t.Fatalf("shared host %v: %+v %+v", shared, r, r.Info)
-		}
-		if sys.ran(paths.Firecracker()) {
-			t.Fatalf("shared host %v: asked Firecracker: %q", shared, sys.cmds)
 		}
 	}
 }

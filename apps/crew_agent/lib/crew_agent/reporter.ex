@@ -10,7 +10,7 @@ defmodule CrewAgent.Reporter do
   require Logger
 
   alias CrewAgent.{Config, Driver, HostMetrics, Images, Outbox, VMs}
-  alias CrewAgent.Driver.Firecracker
+  alias CrewAgent.Driver.CloudHypervisor
   alias CrewProtocol.Event
 
   @metrics_ms 5_000
@@ -150,8 +150,8 @@ defmodule CrewAgent.Reporter do
   end
 
   defp can_restart?(config) do
-    config.driver in ["firecracker", "cloud-hypervisor"] and
-      Firecracker.reboot_allowed(config) == {:ok, true}
+    config.driver == "cloud-hypervisor" and
+      CloudHypervisor.reboot_allowed(config) == {:ok, true}
   end
 
   defp reboot_packages do

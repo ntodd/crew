@@ -260,7 +260,7 @@ datagram). The helper owns the other end:
   other ethertypes, IPv4 not addressed to the gateway MAC, a source other
   than the lease's guest address, broadcast or multicast, and protocols
   other than TCP, UDP and ICMP echo. ICMP echo to `service_ip` (and to the
-  gateway, as on Firecracker) is answered there at ≤ 10/s. Echo is never
+  gateway) is answered there at ≤ 10/s. Echo is never
   forwarded, and other ICMP is dropped. gVisor never sees ARP, IPv6 or ICMP.
 - **TCP and UDP** go into gVisor's netstack, which runs promiscuous. Its
   forwarders hand each new flow to `netpolicy.Route`:
