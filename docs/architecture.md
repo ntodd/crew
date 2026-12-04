@@ -864,7 +864,14 @@ that history still shows.
   and `release.env`, which stays on the OS disk while the box updates
   itself past it, never takes the box back. A release at the floor
   moves: the floor is recorded before anything moves, so a move that
-  stopped part way is the same release at the next boot.
+  stopped part way is the same release at the next boot. Once the move
+  is done the script records it beside `release.env`
+  (`/etc/crew-box/release-applied`, on the OS disk, so a reprovision or
+  reimage starts without it), and a run that finds the record never
+  moves the box again: a downgrade an admin allowed afterwards, which
+  leaves the floor where it was, isn't undone at the next reboot. A
+  first install writes the record too, and so does a run that finds the
+  agent already on the Ignition's release.
 - **A move changes the box over in an order that leaves a pair that
   runs together.** Both halves go in place beside the ones the box runs
   and are synced first: root's from its own directory in `root/`, the
@@ -887,7 +894,13 @@ that history still shows.
   brings, or none, before anything runs the agent or root's half; then
   the move is tried again if the Ignition still brings a newer release.
   Only a move this script started is put back: an update's own window
-  with root ahead of the agent is `crew-agent-rollback`'s. The move sets
+  with root ahead of the agent is `crew-agent-rollback`'s. The unit
+  runs the same check as `ExecStopPost` (`agent-install.sh reconcile`),
+  which systemd runs however the script ended and counts in the unit's
+  ordering, so a run that was killed between the links (a timeout, the
+  OOM killer) is put back before that boot starts anything. An Ignition
+  saved from before this release has no such unit: a stopped move is
+  finished with this release's Ignition, not an older file. The move sets
   `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving
   the rest, once `agent/current` has moved (a Firecracker agent doesn't
   know the driver; the new one reads `firecracker` as it), or at the
@@ -920,7 +933,10 @@ that history still shows.
   Firecracker's root half. Deployment lists them under **Boxes to
   reprovision**, and each box page says so and offers its Ignition. Once
   a reprovisioned box reports `cloud-hypervisor`, the changed driver
-  waits for an admin's approval like any other. Accepting that change
+  waits for an admin's approval like any other, and until then a pin
+  from before the move doesn't count (the box follows the newest
+  release; on a real box the pinned Firecracker release was sent to the
+  moved agent, which refused it twice). Accepting that change
   also clears the box's agent pin, in the same transaction and in the
   approval's audit entry: a pin set while it ran Firecracker can name a
   release without Cloud Hypervisor, which its new updater refuses, and

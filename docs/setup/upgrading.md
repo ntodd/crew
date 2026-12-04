@@ -204,9 +204,21 @@ capabilities.
    join token or Tailscale key.
 5. Apply it in one of three ways. The box page shows each command with
    the file name filled in.
-   - **A `linux-vm` box the launcher made:** copy the file to the host
-     and run `sudo crew-box reimage crew-NAME-ARCH-reprovision.ign`
-     there. It writes a fresh OS disk from the launcher's Flatcar, stages
+   - **A `linux-vm` box the launcher made:** first update the launcher
+     on the host. One installed before this release stops waiting after
+     10 minutes, and a boot that moves the box to a new release can take
+     longer. Run the install command again (the box page shows it with
+     your control plane's URL); on a host that already has a box it
+     updates the launcher in place, keeps the box, its disks and its
+     enrollment, and asks for no join token:
+
+     ```sh
+     curl -fsSL https://CONTROL-PLANE/agent/linux-vm.sh | sudo sh -s
+     ```
+
+     Then copy the file to the host and run
+     `sudo crew-box reimage crew-NAME-ARCH-reprovision.ign` there. It
+     writes a fresh OS disk from the launcher's Flatcar, stages
      the Ignition and starts the box; the data disk stays as it is. Don't
      use `flatcar-reset` on these: the launcher gives its VM its own
      Ignition, which would win.
@@ -284,8 +296,10 @@ for up to five minutes, a 404 isn't) or a release that doesn't match its
 checksum or signature. A move that fails part way puts root's half back
 on the release the agent is on, so the box runs the pair it had. One a
 power cut stops is put back the same way at the next boot, before the
-agent starts, whatever Ignition the box has by then. The move runs at
-every boot and tries the same release
+agent starts, whatever Ignition the box has by then, as long as it's
+one downloaded from this release: an Ignition saved from before it has
+no step that does this, so don't finish a stopped move with an old
+file. The move runs at every boot and tries the same release
 again, so fix the cause and reboot the box (`sudo systemctl reboot`). If
 the Ignition brought no release, download it again once the control
 plane has one, and reprovision again.
