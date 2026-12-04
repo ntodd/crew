@@ -54,6 +54,18 @@ defmodule CrewAgent.Images.KernelTest do
     refute pvh?(ctx, kernel(segments: [[pvh_note()], []]))
   end
 
+  # It seeks to each PT_NOTE's p_offset before it looks at the size, and
+  # Rust's File::seek takes the offset as an i64: one past i64::MAX
+  # fails the load, empty segment or not. Up to it, a seek past the end
+  # of the file is fine, and an empty segment there has no note.
+  test "a note segment whose offset can't be sought fails the load", ctx do
+    whole = kernel(segments: [[], [pvh_note()]])
+    first_note_offset = 64 + 56 + 8
+    refute pvh?(ctx, patch(whole, first_note_offset, 8, 0xFFFF_FFFF_FFFF_FFFF))
+    refute pvh?(ctx, patch(whole, first_note_offset, 8, 0x8000_0000_0000_0000))
+    assert pvh?(ctx, patch(whole, first_note_offset, 8, 0x7FFF_FFFF_FFFF_FFFF))
+  end
+
   # Whatever the segment's p_align: ELF notes are 4-byte aligned, and
   # the loader reads them so.
   test "reads the notes at 4-byte alignment", ctx do

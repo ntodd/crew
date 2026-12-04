@@ -16,7 +16,10 @@ defmodule CrewAgent.Images.Kernel do
   - every one of the `e_phnum` program headers is read whole, in turn;
   - a PT_LOAD with bytes in the file is read whole;
   - each PT_NOTE is walked for the note (`parse_elf_note`), and the last
-    one's answer is the one it boots by;
+    one's answer is the one it boots by. The walk starts with a seek to
+    its `p_offset`, empty segment or not, which fails past i64's
+    maximum (Rust's `File::seek` passes `lseek` an i64) and fails the
+    load; a seek past the end of the file doesn't;
   - notes are read at 4-byte alignment, whatever the segment's
     `p_align`, one after another while the next starts inside the
     segment's `p_filesz`; one that starts there is read from the file
@@ -47,6 +50,7 @@ defmodule CrewAgent.Images.Kernel do
   @high_ram_start 0x10_0000
   @max_notes 4096
   @u32_max 0xFFFF_FFFF
+  @i64_max 0x7FFF_FFFF_FFFF_FFFF
   @u64_max 0xFFFF_FFFF_FFFF_FFFF
 
   @doc "Whether Cloud Hypervisor boots the ELF kernel at `path` at its PVH entry."
@@ -104,6 +108,9 @@ defmodule CrewAgent.Images.Kernel do
       do: {:cont, found},
       else: {:halt, :error}
   end
+
+  defp segment(_fd, _size, {@pt_note, offset, _, _, _}, _found) when offset > @i64_max,
+    do: {:halt, :error}
 
   defp segment(fd, _size, {@pt_note, offset, filesz, _, _}, _found) do
     case notes(fd, offset, filesz, 0, @max_notes) do
