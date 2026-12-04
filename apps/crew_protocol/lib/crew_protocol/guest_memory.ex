@@ -11,7 +11,9 @@ defmodule CrewProtocol.GuestMemory do
 
   So a VM boots with its size plus `reserve_mib/1`, and placement counts
   that reserve with the VMM's overhead (§8.3). crew-vmctl has the same
-  formula (`vmctl.BootMiB`) and checks Firecracker's config against it.
+  formula (`vmctl.BootMiB`), and boots a Cloud Hypervisor guest with it
+  rounded up to a multiple of 2 MiB (`cloudMemoryMiB`), so with 1 MiB
+  more when it's odd.
 
   A Cloud Hypervisor VM's cgroup also holds the host's page tables for
   guest memory, which grow with it. Measured on a Debian 13 KVM host
@@ -30,7 +32,11 @@ defmodule CrewProtocol.GuestMemory do
   def reserve_mib(memory_mib) when is_integer(memory_mib) and memory_mib > 0,
     do: 48 + div(memory_mib * 37, 2000)
 
-  @doc "The memory a VM of this size boots with."
+  @doc """
+  The memory a VM of this size boots with, and what placement counts it
+  booting with. crew-vmctl gives a Cloud Hypervisor guest this rounded up
+  to a multiple of 2 MiB.
+  """
   @spec boot_mib(pos_integer()) :: pos_integer()
   def boot_mib(memory_mib), do: memory_mib + reserve_mib(memory_mib)
 

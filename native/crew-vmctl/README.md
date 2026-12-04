@@ -27,9 +27,9 @@ make test vet     # unit tests; the verbs' logic runs against a fake host
 - The Linux-only parts (`vmctl/*_linux.go`) build only for Linux; on
   macOS the verbs' logic still builds and its tests run.
 - CI's `vmctl` job checks `etc/nft.conf` and `etc/connlimit.rules` with
-  the kernel and runs the tests on amd64 and arm64, and as root the two
-  that drop to a lease's ids for real and clean up a jail Firecracker's
-  jailer left.
+  the kernel and runs the tests on amd64 and arm64, and as root the three
+  that drop to a lease's ids for real, lay out a VM's jail with its
+  owners and modes, and clean up a jail Firecracker's jailer left.
 - Cloud Hypervisor is pinned in `packaging/release/`
   (`fetch-cloud-hypervisor.sh`; `docs/releasing.md` has the bump).
 - The real-VM tests are the agent's `:kvm` suite, run on a Linux host
@@ -54,9 +54,9 @@ the box's Ignition installs them into `/etc/systemd/system`. Every unit
 runs `/srv/crew/root/current/bin/crew-vmctl`, and VMs run
 `cloud-hypervisor` from the same `bin/`: `root/<version>/` is installed
 by root from the release, and `root/current` links to the one in use,
-all root's. Not `agent/current/bin` as §11.3 has it: the agent can write
-`agent/` (it updates itself there). The `root` prefix is a constant
-under the data directory, not a setting.
+all root's. Never `agent/current/bin`: the agent can write `agent/` (it
+updates itself there). The `root` prefix is a constant under the data
+directory, not a setting.
 
 crew-vmctl's settings come from its units, never from the agent:
 `--data-dir` (default `/srv/crew`) and `CREW_VM_NET` (default
@@ -82,7 +82,7 @@ object are refused.
 ```json
 {"verb": "start", "vm_id": "0195f3a2-7c4e-7b1a-9f00-0123456789ab"}
 {"ok": true, "vm": {"vm_id": "…", "state": "active", "sub_state": "running", "pid": 4242}}
-{"ok": false, "error": "invalid_config", "detail": "fc.json: the drive must be /srv/crew/vms/…/rootfs.ext4"}
+{"ok": false, "error": "invalid_config", "detail": "launch.json: cmdline must be printable ASCII"}
 ```
 
 `vm_id` and `boot_id` are lowercase UUIDs. `lease_index` is 1 to the VM
@@ -90,7 +90,7 @@ range's capacity less one (16,383 for a /16). `force` is a boolean.
 
 | Verb | Arguments | Does |
 |---|---|---|
-| `start` | `vm_id` | Reads `vms/<vm_id>/vm.json` and `fc.json`, checks them (below), checks the packet filter itself (as `nft-verify`, refilling a short `site4` once), lays out the jail and runs the VM's unit, answering once the unit is ready (Cloud Hypervisor has booted the VM) or has failed. Refused (`already_launched`) if the unit is live or the jail directory exists: a VM is launched once. Refused (`nft_mismatch`, `site4_not_ready`) if the filter doesn't verify, whatever the agent last saw. |
+| `start` | `vm_id` | Reads `vms/<vm_id>/vm.json` and `launch.json`, checks them (below), builds Cloud Hypervisor's configuration, checks the packet filter itself (as `nft-verify`, refilling a short `site4` once), lays out the jail and runs the VM's unit, answering once the unit is ready (Cloud Hypervisor has booted the VM) or has failed. Refused (`already_launched`) if the unit is live or the jail directory exists: a VM is launched once. Refused (`nft_mismatch`, `site4_not_ready`) if the filter doesn't verify, whatever the agent last saw. |
 | `stop` | `vm_id`, `force` | `systemctl kill --kill-whom=main --signal=SIGKILL` (force) or `systemctl stop --no-block` the unit. `not_found` if it isn't running. The force kills the unit's main process, `crew-vmctl cloud-run`, and systemd then stops the rest of the unit, the VMM with it. Not the whole cgroup at once: systemd kills a cgroup through `cgroup.kill`, which also kills the `ExecStopPost` forked into it a moment later, and the exit record with it. |
 | `status` | `vm_id` | The unit's `ActiveState` (`gone` once systemd has dropped it), `SubState`, main PID, and the exit record once there is one. |
 | `list` | | Every `crew-vm-*` unit systemd knows (`vms`), and every VM with a jail directory (`jails`: `{vm_id, lease_index}`, the lease `start` recorded), live or not: what `cleanup` would still remove. The agent cleans up any it has no live or pending record of, at start and every minute, and holds their leases until it has. |
@@ -99,7 +99,7 @@ range's capacity less one (16,383 for a /16). `force` is a boolean.
 | `nft-verify` | | Compares the loaded rules with the shipped ones (below): `nft_mismatch` on any difference. Then checks that `site4` holds everything crew-net puts there (more is fine): `site4_not_ready` if not. Answers `site4: {egress, prefixes}`, the egress address in it if crew-vmctl knows one. It only looks. |
 | `site4` | | Refills `site4` now, as crew-net's timer does. The agent asks when it learns a new egress address. |
 | `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. Refused (`bad_request`) on a shared host, whose reboots are its operator's. |
-| `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log` and `fc.stderr` into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started, and for a jail Firecracker's jailer left on a box reprovisioned onto Cloud Hypervisor. |
+| `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log` and `vmm.stderr` (or an earlier release's `fc.stderr`) into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started, and for a jail Firecracker's jailer left on a box reprovisioned onto Cloud Hypervisor. |
 | `restart-cache` | | `systemctl restart --no-block crew-cache.service` (§20.2). |
 | `info` | | crew-vmctl's version, Cloud Hypervisor's (`cloud-hypervisor --version`, as `cloud-hypervisor`) and systemd's, for `driver_version` and the systemd ≥ 252 check; and `can_reboot`, false on a shared host, where `reboot` is refused, so the agent offers `box.restart` only where it's true. |
 
@@ -121,24 +121,20 @@ The agent writes, in `vms/<vm_id>/`:
   UUID), `size.vcpus` (1 or even, up to 32), `size.memory_mib` (1024 to
   1 TiB), `deadline` (in the future, within 7 days) and `lease_index`.
   The rest is the agent's and ignored.
-- `fc.json`: the VM's kernel, disk, machine and network with host paths,
-  in the schema of Firecracker's config file (Crew's VMs ran under
-  Firecracker first; `cloud-run` turns it into Cloud Hypervisor's
-  configuration). It's decoded against the part of the schema Crew uses;
-  anything else (`vsock`, `initrd_path`, `mmds-config`, `balloon`,
-  `cpu-config`, `huge_pages`, `io_engine`, `logger`, `metrics`, a second
-  drive or interface) is refused. Every value is checked:
-  - `boot-source.kernel_image_path` is `vms/<vm_id>/kernel`, the VM's
-    own copy of its image's kernel;
-    `boot_args` is 1 to 2048 bytes of printable ASCII;
-  - `drives` is one: `rootfs`, `vms/<vm_id>/rootfs.ext4`, the read-write
-    root device;
-  - `machine-config` is the size's vCPUs and memory, `smt: false`;
-  - `network-interfaces` is one: `eth0` on the lease's tap with the
-    lease's MAC (`02:c2` and the guest address);
-  - `entropy` is there;
-  - every rate limiter has a bucket; sizes are 1 to 2^40, refill times 1
-    to 60,000 ms.
+- `launch.json`: what crew-vmctl can't know itself, and nothing else:
+
+  ```json
+  {"cmdline": "console=ttyS0 … crew.token=…",
+   "limits": {"disk_iops": 3000, "disk_bandwidth_mbps": 800, "net_bandwidth_mbps": 1000}}
+  ```
+
+  At most 8 KiB, decoded strictly: an unknown field, or anything after
+  the object, is refused. `cmdline` is 1 to 2048 bytes of printable
+  ASCII (no control characters, no newline). `limits` are the size's
+  (§7.1), each optional: `disk_iops` 1 to 1,000,000,
+  `disk_bandwidth_mbps` and `net_bandwidth_mbps` 1 to 100,000, the
+  protocol's bounds. The command line holds the guest's token, so it
+  travels in a file the agent writes 0640 rather than in the request.
 - `rootfs.ext4`: the clone. A regular file with one link, owned by the
   agent (the connecting uid), on the jail's filesystem.
 - `kernel`: the agent's copy of the image's kernel (a reflink where the
@@ -169,9 +165,9 @@ stays so.
 | `root/` | What the VMM is given, bound read-only into its unit |
 | `root/rootfs.ext4` | A hard link to the clone, which is given to the VM's uid and gid, 0600 |
 | `root/kernel` | A hard link to the VM's copy of the kernel |
-| `root/fc.json` | Rebuilt from the checked values, with the paths relative to `root/`. 0400, the VM's. |
+| `root/vm-config.json` | Cloud Hypervisor's configuration, the body of its `vm.create`, built by `start` (below). 0400, the VM's: its command line holds the guest's token. |
 | `lease` | The lease index, for `cleanup` and `list` |
-| `console.log`, `fc.stderr` | Empty, 0640, owned by the agent, which caps the console (§11.3) |
+| `console.log`, `vmm.stderr` | Empty, 0640, owned by the agent, which caps the console (§11.3). `vmm.stderr` gets Cloud Hypervisor's and `cloud-run`'s stderr. |
 | `exited.json` | The exit record, once the unit ends |
 
 ## The unit
@@ -192,7 +188,7 @@ systemd-run --unit=crew-vm-<vm_id> --collect --slice=crew-jobs.slice \
   -p "BindPaths=<jail> <jail>/root/rootfs.ext4" \
   -p RestrictAddressFamilies=AF_UNIX -p RestrictNamespaces=yes -p ProtectProc=invisible \
   -p StandardOutput=append:<jail>/console.log \
-  -p StandardError=append:<jail>/fc.stderr \
+  -p StandardError=append:<jail>/vmm.stderr \
   -p "ExecStopPost=<bin>/crew-vmctl exited <vm_id>" \
   -- <bin>/crew-vmctl cloud-run-as <200000 + lease> <200000 + lease> <vm_id>
 ```
@@ -216,16 +212,9 @@ The unit's command runs in two steps:
    systemd's `User=` would need a passwd entry, which lease ids
    deliberately lack, and Flatcar has no `setpriv`.
 2. **`crew-vmctl cloud-run <vm_id>`**, as the lease, never as root. It
-   reads `root/fc.json` and builds Cloud Hypervisor's configuration: the
-   kernel and command line, boot and maximum vCPUs both the size's, the
-   boot memory without transparent huge pages, the clone with direct I/O
-   and its rate limiter, the tap with the lease's MAC, its rate limiter
-   and checksum and segmentation offloads on, a serial port on the VMM's
-   stdout (which the unit appends to `console.log`) and no virtio
-   console. Cloud Hypervisor has one rate limiter per interface and none
-   for entropy, so an `fc.json` whose receive and transmit limiters
-   differ, or that limits entropy, fails here, as the unit's failure.
-   It then starts `cloud-hypervisor --api-socket fd=3 --event-monitor
+   reads `root/vm-config.json`, which it sends as it is, and the tap of
+   the lease `start` recorded in the jail directory, for its Landlock
+   rules. It starts `cloud-hypervisor --api-socket fd=3 --event-monitor
    fd=4` from a thread Landlock confines to the files the VMM needs:
    itself, the kernel, the clone, `/dev/kvm`, `/dev/net/tun`,
    `/dev/urandom`, the tap's `tun_flags`, and on arm64 the host's CPU
@@ -235,6 +224,20 @@ The unit's command runs in two steps:
    properties or the journal. Once `vm.boot` has answered it tells
    systemd `READY=1`.
 
+`root/vm-config.json` is built from `vm.json`, the lease and the paths
+crew-vmctl makes; only the command line and the limits come from
+`launch.json`. It gives the VM `root/kernel` and the command line, boot
+and maximum vCPUs both the size's, its boot memory (`BootMiB`) rounded
+up to 2 MiB (`cloudMemoryMiB`) without transparent huge pages,
+`root/rootfs.ext4` raw with direct I/O, the lease's tap with its MAC and
+checksum and segmentation offloads on, Cloud Hypervisor's own Landlock
+with the tap's `tun_flags`, a serial port on the VMM's stdout (which the
+unit appends to `console.log`) and no virtio console. Each limit is a
+token bucket of one second's worth refilled every second (Mbit/s as
+125,000 bytes): the disk's bandwidth and IOPS on the disk, the network's
+on the interface, in both directions. `cloud_test.go` pins the whole of
+it for one VM (`cloudBody`).
+
 A guest that reboots, or panics (`panic=1` reboots it), ends its VM:
 Cloud Hypervisor would boot it again on its used disk, with a token the
 agent has already taken back, so `cloud-run` kills the VMM when its
@@ -242,7 +245,7 @@ event monitor reports the reset, and exits 0. Otherwise it exits with
 the VMM's status, or 128 plus the signal that ended it; 1 for a failure
 of its own.
 
-Where it differs from §11.3, and why:
+Three of the unit's rules, which §11.3 states too, and why:
 
 - **The console and stderr are in the jail directory,** not
   `vms/<vm_id>/`. systemd (root) opens them, following symlinks; the
@@ -260,7 +263,11 @@ Where it differs from §11.3, and why:
   create a file there.
 - **The unit sees nothing of the data directory** but its two binaries
   and its own jail directory, whose `root/` is read-only but for the
-  clone, and no device but `/dev/kvm` and `/dev/net/tun`.
+  clone. Of the devices it can open `/dev/kvm` and `/dev/net/tun`, which
+  it allows, and the standard pseudo-devices `DevicePolicy=closed` admits
+  besides (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and
+  `/dev/urandom`); within that, `cloud-run`'s Landlock rules leave the
+  VMM `/dev/kvm`, `/dev/net/tun` and `/dev/urandom`.
 
 The exit record:
 

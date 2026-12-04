@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-func TestCloudJobConfig(t *testing.T) {
+func TestCloudUnit(t *testing.T) {
 	p := Paths{Data: "/srv/crew"}
 	now := time.Now()
 	n, err := ParseVMNet("10.200.0.0/16")
@@ -31,68 +31,15 @@ func TestCloudJobConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := ChrootConfig(encode(t, agentFC()), vm, p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var checked fcConfig
-	if err = json.Unmarshal(body, &checked); err != nil {
-		t.Fatal(err)
-	}
-	job, err := cloudConfig(checked, p.Chroot(vmID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got struct {
-		Landlock bool `json:"landlock_enable"`
-		Payload  struct{ Kernel, Cmdline string }
-		Cpus     struct {
-			Boot int `json:"boot_vcpus"`
-		}
-		Memory struct {
-			Size int64
-			THP  *bool `json:"thp"`
-		}
-		Disks []struct {
-			Path    string
-			Direct  bool
-			Limiter *rateLimiter `json:"rate_limiter_config"`
-		}
-		Serial struct{ Mode, File string }
-		Net    []struct {
-			Tap, Mac string
-			Limiter  *rateLimiter `json:"rate_limiter_config"`
-			TSO      bool         `json:"offload_tso"`
-			UFO      bool         `json:"offload_ufo"`
-			Csum     bool         `json:"offload_csum"`
-		}
-	}
-	if err = json.Unmarshal(job, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Memory.THP == nil || *got.Memory.THP {
-		t.Fatal("expected explicit memory.thp=false in the Cloud Hypervisor request")
-	}
-	if got.Payload.Cmdline != checked.BootSource.BootArgs || got.Payload.Kernel != filepath.Join(p.Chroot(vmID), "kernel") ||
-		got.Cpus.Boot != vm.VCPUs || got.Memory.Size != int64(cloudMemoryMiB(BootMiB(vm.MemoryMiB)))<<20 ||
-		len(got.Disks) != 1 || got.Disks[0].Path != filepath.Join(p.Chroot(vmID), "rootfs.ext4") ||
-		len(got.Net) != 1 || got.Net[0].Tap != vm.Lease.Tap || got.Net[0].Mac != vm.Lease.MAC {
-		t.Fatalf("wrong Cloud Hypervisor request: %s", job)
-	}
-	if !got.Landlock || got.Disks[0].Limiter == nil || got.Disks[0].Limiter.Ops == nil ||
-		got.Net[0].Limiter == nil || got.Net[0].Limiter.Bandwidth == nil || got.Disks[0].Limiter.Ops.Size != 3000 || got.Net[0].Limiter.Bandwidth.Size != 125000000 {
-		t.Fatal("job must keep filesystem confinement and disk/network limits")
-	}
-	if !got.Net[0].TSO || !got.Net[0].UFO || !got.Net[0].Csum {
-		t.Fatal("expected checksum and segmentation offloads on the job's network interface")
-	}
-	if !got.Disks[0].Direct {
-		t.Fatal("expected direct I/O, so the clone's page cache isn't charged to the job")
-	}
 	argv := strings.Join(cloudUnit(vm, p, now), " ")
-	// The agent caps console.log by rewriting its tail, which only an appending writer survives.
-	if got.Serial.Mode != "Tty" || got.Serial.File != "" || !strings.Contains(argv, "StandardOutput=append:"+p.Console(vmID)) {
-		t.Errorf("the serial console must reach console.log through the unit's appending stdout: %+v", got.Serial)
+	// The agent caps console.log by rewriting its tail, which only an
+	// appending writer survives: the serial port is the VMM's stdout
+	// (cloudBody's "Tty"), which the unit appends there.
+	if !strings.Contains(argv, "StandardOutput=append:"+p.Console(vmID)) {
+		t.Errorf("the serial console must reach console.log through the unit's appending stdout: %s", argv)
+	}
+	if !strings.Contains(argv, "StandardError=append:"+p.JailDir(vmID)+"/vmm.stderr") {
+		t.Errorf("the VMM's stderr must go to vmm.stderr in the jail: %s", argv)
 	}
 	// What placement counts, and 64 MiB to spare. The control plane adds the
 	// same numbers up: 48 from the agent and GuestMemory.page_tables_mib's
@@ -110,12 +57,135 @@ func TestCloudJobConfig(t *testing.T) {
 			t.Errorf("missing %q in %s", want, argv)
 		}
 	}
-	if strings.Contains(argv, got.Payload.Cmdline) {
-		t.Error("kernel arguments exposed in unit")
+	// The guest's command line, with its token, can't reach the unit:
+	// cloudUnit is never given it. It goes only in the API body, and
+	// TestInheritedCloudAPI pins the VMM's own arguments.
+}
+
+// cloudBody is everything Cloud Hypervisor's vm.create is sent for the
+// fixture VM (vmJSON: 4 vCPUs, 8 GiB, lease 3) with every limit a size
+// can have: 800 Mbit/s and 3000 IOPS of disk, 1000 Mbit/s of network.
+// Any change to what a VM gets shows here.
+const cloudBody = `{
+  "console": {
+    "mode": "Off"
+  },
+  "cpus": {
+    "boot_vcpus": 4,
+    "max_vcpus": 4
+  },
+  "disks": [
+    {
+      "direct": true,
+      "image_type": "Raw",
+      "path": "/srv/crew/jail/firecracker/` + vmID + `/root/rootfs.ext4",
+      "rate_limiter_config": {
+        "bandwidth": {
+          "size": 100000000,
+          "refill_time": 1000
+        },
+        "ops": {
+          "size": 3000,
+          "refill_time": 1000
+        }
+      }
+    }
+  ],
+  "landlock_enable": true,
+  "landlock_rules": [
+    {
+      "access": "r",
+      "path": "/sys/class/net/crewt3/tun_flags"
+    }
+  ],
+  "memory": {
+    "size": 8799649792,
+    "thp": false
+  },
+  "net": [
+    {
+      "mac": "02:c2:0a:c8:00:0e",
+      "offload_csum": true,
+      "offload_tso": true,
+      "offload_ufo": true,
+      "rate_limiter_config": {
+        "bandwidth": {
+          "size": 125000000,
+          "refill_time": 1000
+        }
+      },
+      "tap": "crewt3"
+    }
+  ],
+  "payload": {
+    "cmdline": "console=ttyS0 panic=1 quiet loglevel=4 root=/dev/vda rw crew.vm=` + vmID + `",
+    "kernel": "/srv/crew/jail/firecracker/` + vmID + `/root/kernel"
+  },
+  "serial": {
+    "mode": "Tty"
+  }
+}`
+
+func TestCloudConfigBody(t *testing.T) {
+	vm, err := ParseVM(vmJSON(future()), vmID, testNet(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
 	}
-	checked.NetworkInterfaces[0].RxRateLimiter = nil
-	if _, err := cloudConfig(checked, p.Chroot(vmID)); err == nil {
-		t.Fatal("accepted unequal receive and transmit limits")
+	l, err := ParseLaunch(encode(t, agentLaunch()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := cloudConfig(vm, l, paths.Chroot(vmID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err = json.Indent(&got, body, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != cloudBody {
+		t.Fatalf("Cloud Hypervisor is sent:\n%s\nnot:\n%s", got.String(), cloudBody)
+	}
+	// 8391 MiB to boot, rounded up to 8392 (cloudMemoryMiB).
+	if int64(cloudMemoryMiB(BootMiB(8192)))<<20 != 8799649792 {
+		t.Fatal("the pinned memory isn't the size's boot memory rounded to 2 MiB")
+	}
+
+	// A size without limits: no rate limiters, and nothing else changes.
+	if body, err = cloudConfig(vm, Launch{Cmdline: fixtureCmdline}, paths.Chroot(vmID)); err != nil {
+		t.Fatal(err)
+	}
+	var want, unlimited map[string]any
+	if err = json.Unmarshal([]byte(cloudBody), &want); err != nil {
+		t.Fatal(err)
+	}
+	want["disks"].([]any)[0].(map[string]any)["rate_limiter_config"] = nil
+	want["net"].([]any)[0].(map[string]any)["rate_limiter_config"] = nil
+	if err = json.Unmarshal(body, &unlimited); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(unlimited, want) {
+		t.Fatalf("without limits Cloud Hypervisor is sent:\n%s", body)
+	}
+
+	// Each limit is its own bucket, refilled every second.
+	l = Launch{Cmdline: fixtureCmdline, Limits: Limits{DiskIOPS: i64(3000)}}
+	if body, err = cloudConfig(vm, l, paths.Chroot(vmID)); err != nil {
+		t.Fatal(err)
+	}
+	var limited struct {
+		Disks []struct {
+			Limiter json.RawMessage `json:"rate_limiter_config"`
+		}
+		Net []struct {
+			Limiter json.RawMessage `json:"rate_limiter_config"`
+		}
+	}
+	if err = json.Unmarshal(body, &limited); err != nil {
+		t.Fatal(err)
+	}
+	if string(limited.Disks[0].Limiter) != `{"ops":{"size":3000,"refill_time":1000}}` || string(limited.Net[0].Limiter) != "null" {
+		t.Fatalf("IOPS alone: %s", body)
 	}
 }
 
@@ -191,6 +261,35 @@ func TestLeaseIDs(t *testing.T) {
 	}
 }
 
+// The lease start recorded in the jail names the VMM's tap; anything else
+// there stops cloud-run before it starts a VMM.
+func TestJailTap(t *testing.T) {
+	p := Paths{Data: t.TempDir()}
+	if _, err := jailTap(p, vmID); err == nil {
+		t.Error("took a tap without a lease file")
+	}
+	if err := os.MkdirAll(p.JailDir(vmID), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLease := func(body string) {
+		if err := os.WriteFile(leaseFile(p, vmID), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, good := range []struct{ body, tap string }{{"3\n", "crewt3"}, {"1", "crewt1"}, {"16383\n", "crewt16383"}} {
+		writeLease(good.body)
+		if tap, err := jailTap(p, vmID); err != nil || tap != good.tap {
+			t.Errorf("%q: %q, %v", good.body, tap, err)
+		}
+	}
+	for _, bad := range []string{"", "\n", "0\n", "-3\n", "16384\n", "3 4\n", "crewt3\n", "0x3\n", "3.0\n"} {
+		writeLease(bad)
+		if tap, err := jailTap(p, vmID); err == nil {
+			t.Errorf("%q: took tap %s", bad, tap)
+		}
+	}
+}
+
 func TestSharedHostForwarding(t *testing.T) {
 	// crew-worker-enroll (packaging/debian/enroll.py) writes it.
 	if SharedHostMarker != "/etc/crew-box/native-worker" {
@@ -222,9 +321,20 @@ func TestCloudLauncher(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(p.bin("cloud-hypervisor")), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "fc.json"), encode(t, agentFC()), 0400); err != nil {
+	// What start left in the jail: the body it built, and the lease.
+	var body bytes.Buffer
+	if err := json.Compact(&body, []byte(cloudBody)); err != nil {
 		t.Fatal(err)
 	}
+	config := filepath.Join(dir, VMConfigFile)
+	if err := os.WriteFile(config, body.Bytes(), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(leaseFile(p, vmID), []byte("3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// The stand-in VMM checks it's sent exactly that.
+	t.Setenv("CREW_TEST_VMM_BODY", config)
 	// Use a second invocation of this test executable as a local VMM API.
 	exe, err := os.Executable()
 	if err != nil {
@@ -361,8 +471,20 @@ func TestInheritedCloudAPI(t *testing.T) {
 			t.Fatal(err)
 		}
 		request.Body.Close()
-		if request.Method != "PUT" || request.URL.Path != "/api/v1/"+action || (action == "vm.create" && !json.Valid(body)) {
+		if request.Method != "PUT" || request.URL.Path != "/api/v1/"+action {
 			t.Fatal("invalid API request")
+		}
+		// vm.create gets the jail's configuration as start wrote it, byte
+		// for byte; vm.boot, nothing.
+		want := []byte{}
+		if action == "vm.create" {
+			want, err = os.ReadFile(os.Getenv("CREW_TEST_VMM_BODY"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(body, want) {
+			t.Fatalf("%s was sent %q, not %q", action, body, want)
 		}
 		fmt.Fprint(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
 		conn.Close()
@@ -449,12 +571,14 @@ func TestGuestReset(t *testing.T) {
 // on arm64: first request after 14 s at 2133 MiB, 1.9 s at 2134.
 func TestCloudConfigAlignsGuestMemory(t *testing.T) {
 	for boot, want := range map[int]int{2133: 2134, 2134: 2134, 8391: 8392, 33422: 33422} {
-		c := fcConfig{
-			Drives:            []drive{{}},
-			NetworkInterfaces: []netIface{{HostDevName: "crewt1"}},
-			MachineConfig:     machineConf{VCPUCount: 2, MemSizeMiB: boot},
+		if got := cloudMemoryMiB(boot); got != want {
+			t.Errorf("a %d MiB boot size is %d MiB to Cloud Hypervisor, not %d", boot, got, want)
 		}
-		job, err := cloudConfig(c, "/jail")
+	}
+	// What a size boots with (BootMiB: 2133, 8391, 33422), as the VMM is asked for it.
+	for size, want := range map[int]int{2048: 2134, 8192: 8392, 32768: 33422} {
+		vm := VM{ID: vmID, VCPUs: 2, MemoryMiB: size, Lease: Lease{Tap: "crewt1"}}
+		job, err := cloudConfig(vm, Launch{Cmdline: "console=ttyS0"}, "/jail")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -463,7 +587,7 @@ func TestCloudConfigAlignsGuestMemory(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Memory.Size != int64(want)<<20 {
-			t.Errorf("a %d MiB boot size asks Cloud Hypervisor for %d bytes, not %d MiB", boot, got.Memory.Size, want)
+			t.Errorf("a %d MiB size asks Cloud Hypervisor for %d bytes, not %d MiB", size, got.Memory.Size, want)
 		}
 	}
 }

@@ -319,9 +319,10 @@ func createAt(dfd int, name string, mode uint32, data []byte, uid, gid int) erro
 
 // PrepareJail lays out jail/firecracker/<vm_id>/ (README.md): root/ with
 // hard links to the clone (given to the VM's uid, 0600) and the kernel,
-// and the checked fc.json; beside it the lease and the console and
-// stderr files systemd appends to, owned by the agent so it can cap the
-// console.
+// and Cloud Hypervisor's configuration, the VM's uid's alone (0400): its
+// command line holds the guest's token. Beside root/, the lease and the
+// console and stderr files systemd appends to, owned by the agent so it
+// can cap the console.
 func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 	vm, uid, gid := j.VM, j.VM.Lease.UID, j.VM.Lease.GID
 	dfd, err := unix.Open(h.Paths.Data, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
@@ -368,7 +369,7 @@ func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 	if err := createAt(vfd, "lease", 0o644, []byte(strconv.Itoa(vm.Lease.Index)+"\n"), 0, 0); err != nil {
 		return err
 	}
-	for _, name := range []string{"console.log", "fc.stderr"} {
+	for _, name := range []string{"console.log", "vmm.stderr"} {
 		if err := createAt(vfd, name, 0o640, nil, j.Owner.UID, j.Owner.GID); err != nil {
 			return err
 		}
@@ -409,7 +410,7 @@ func (h *LinuxSys) PrepareJail(j Jail) (err error) {
 		return fmt.Errorf("linking the kernel into the jail: %w", err)
 	}
 
-	return createAt(cfd, "fc.json", 0o400, j.Config, uid, gid)
+	return createAt(cfd, VMConfigFile, 0o400, j.Config, uid, gid)
 }
 
 func checkFile(fd, owner int, dev uint64, clone bool) error {
@@ -435,7 +436,8 @@ func checkFile(fd, owner int, dev uint64, clone bool) error {
 }
 
 // RemoveJail moves the console and stderr into vms/<vm_id>/ (when it's
-// still there), then removes the jail directory.
+// still there), then removes the jail directory. fc.stderr is the
+// stderr of a VM an earlier release started, or of Firecracker's jailer.
 func (h *LinuxSys) RemoveJail(vmID string) error {
 	dir := h.Paths.JailDir(vmID)
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
@@ -445,7 +447,7 @@ func (h *LinuxSys) RemoveJail(vmID string) error {
 		defer unix.Close(vfd)
 		if jfd, err := unix.Open(dir, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0); err == nil {
 			defer unix.Close(jfd)
-			for _, name := range []string{"console.log", "fc.stderr"} {
+			for _, name := range []string{"console.log", "vmm.stderr", "fc.stderr"} {
 				_ = unix.Renameat(jfd, name, vfd, name)
 			}
 		}

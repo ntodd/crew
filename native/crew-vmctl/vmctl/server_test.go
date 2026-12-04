@@ -1,7 +1,9 @@
 package vmctl
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,7 +70,7 @@ func TestVMIDsMustBeNobodys(t *testing.T) {
 		for _, verb := range []string{`{"verb":"start","vm_id":"` + vmID + `"}`, `{"verb":"tap-add","lease_index":3}`} {
 			sys := newFake()
 			sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-			sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+			sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 			sys.answer = showing("")
 			f(sys.root)
 			r := handle(t, server(t, sys, now), verb)
@@ -216,7 +218,7 @@ func TestStart(t *testing.T) {
 		sys := box.fakeSys
 		sys.exists[SharedHostMarker] = shared
 		sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 		s := server(t, sys, now)
 
 		resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
@@ -227,9 +229,13 @@ func TestStart(t *testing.T) {
 			t.Fatalf("jails: %+v", sys.jails)
 		}
 		j := sys.jails[0]
-		want, _ := ChrootConfig(encode(t, agentFC()), j.VM, paths)
-		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || string(j.Config) != string(want) || j.Owner != agentPeer {
+		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || j.Owner != agentPeer {
 			t.Fatalf("jail: %+v", j)
+		}
+		// The jail gets Cloud Hypervisor's whole configuration, built here.
+		var config bytes.Buffer
+		if err := json.Indent(&config, j.Config, "", "  "); err != nil || config.String() != cloudBody {
+			t.Fatalf("the jail's configuration:\n%s\n%v", j.Config, err)
 		}
 		vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
 		if !sys.ranExactly(cloudUnit(vm, paths, now)...) {
@@ -248,7 +254,7 @@ func TestStartRefusesWithoutAVerifiedFilter(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	setup := func(b *testBox) *fakeSys {
 		b.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		b.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		b.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 		return b.fakeSys
 	}
 
@@ -289,12 +295,24 @@ func TestStartRefusesBadFilesBeforeTouchingAnything(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	fc := agentFC()
-	drv(fc)["path_on_host"] = "/etc/shadow"
-	sys.agent[vmID+"/fc.json"] = encode(t, fc)
+	launch := agentLaunch()
+	launch["disks"] = []any{map[string]any{"path": "/etc/shadow"}}
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, launch)
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrInvalidConfig || len(sys.jails) != 0 || len(sys.cmds) != 0 {
 		t.Fatalf("%+v, cmds %q", resp, sys.cmds)
+	}
+
+	// An agent of the release before, still running for a moment after
+	// root's half of an update is in, writes fc.json. That start is
+	// refused, before anything is touched, and the agent cleans up as
+	// after any refused start.
+	old := newFake()
+	old.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
+	old.agent[vmID+"/fc.json"] = []byte(`{"boot-source":{"boot_args":"console=ttyS0"}}`)
+	resp = handle(t, server(t, old, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
+	if resp.OK || resp.Error != ErrInvalidConfig || !strings.Contains(resp.Detail, LaunchFile) || len(old.jails) != 0 || len(old.cmds) != 0 {
+		t.Fatalf("an old agent's start: %+v, cmds %q", resp, old.cmds)
 	}
 
 	missing := newFake()
@@ -308,7 +326,7 @@ func TestStartIsOnce(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 	sys.answer = showing("active")
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrAlreadyLaunch || len(sys.jails) != 0 {

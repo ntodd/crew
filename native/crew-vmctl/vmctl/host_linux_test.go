@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -95,6 +97,95 @@ func TestRemoveJailTakesAFirecrackerJail(t *testing.T) {
 	}
 	if err := h.RemoveJail(vmID); err != nil {
 		t.Fatalf("a second cleanup: %v", err)
+	}
+}
+
+// The jail start lays out, for real: what the VMM is given is the VM's,
+// Cloud Hypervisor's configuration readable by its uid alone, since the
+// command line in it holds the guest's token.
+func TestPrepareJail(t *testing.T) {
+	if os.Geteuid() != 0 {
+		// CI runs this as root (ci.yml's vmctl job).
+		if os.Getenv("CI") != "" {
+			t.Fatal("laying out a jail needs root")
+		}
+		t.Skip("laying out a jail needs root")
+	}
+	h := &LinuxSys{Paths: Paths{Data: t.TempDir()}}
+	agent := Peer{UID: 9100, GID: 9100}
+	lease, err := testNet(t).Lease(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vms := h.Paths.VMDir(vmID)
+	if err = os.MkdirAll(vms, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"rootfs.ext4": 0o600, "kernel": 0o444} {
+		path := filepath.Join(vms, name)
+		if err = os.WriteFile(path, []byte(name), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Chown(path, agent.UID, agent.GID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := []byte(`{"payload":{"cmdline":"crew.token=secret"}}`)
+	if err = h.PrepareJail(Jail{VM: VM{ID: vmID, Lease: lease}, Config: config, Owner: agent}); err != nil {
+		t.Fatal(err)
+	}
+	jail, root := h.Paths.JailDir(vmID), h.Paths.Chroot(vmID)
+	for path, want := range map[string]struct {
+		mode     os.FileMode
+		uid, gid int
+		body     string
+	}{
+		filepath.Join(root, VMConfigFile):  {0o400, lease.UID, lease.GID, string(config)},
+		filepath.Join(root, "rootfs.ext4"): {0o600, lease.UID, lease.GID, "rootfs.ext4"},
+		filepath.Join(root, "kernel"):      {0o444, agent.UID, agent.GID, "kernel"},
+		filepath.Join(jail, "lease"):       {0o644, 0, 0, "3\n"},
+		filepath.Join(jail, "console.log"): {0o640, agent.UID, agent.GID, ""},
+		filepath.Join(jail, "vmm.stderr"):  {0o640, agent.UID, agent.GID, ""},
+	} {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		body, _ := os.ReadFile(path)
+		if fi.Mode() != want.mode || int(st.Uid) != want.uid || int(st.Gid) != want.gid || string(body) != want.body {
+			t.Errorf("%s: %v %d:%d %q", path, fi.Mode(), st.Uid, st.Gid, body)
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := []string{"kernel", "rootfs.ext4", VMConfigFile}; !reflect.DeepEqual(names, want) {
+		t.Errorf("root/ holds %q, not %q", names, want)
+	}
+
+	// cleanup moves what the guest and the VMM wrote into vms/<vm_id>/.
+	for _, name := range []string{"console.log", "vmm.stderr"} {
+		if err = os.WriteFile(filepath.Join(jail, name), []byte(name), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = h.RemoveJail(vmID); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"console.log", "vmm.stderr"} {
+		if got, err := os.ReadFile(filepath.Join(vms, name)); err != nil || string(got) != name {
+			t.Errorf("vms/<vm_id>/%s: %q, %v", name, got, err)
+		}
 	}
 }
 

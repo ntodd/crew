@@ -22,7 +22,7 @@ type Peer struct{ UID, GID int }
 // Jail is what start asks the host to lay out before the unit runs.
 type Jail struct {
 	VM     VM
-	Config []byte // the jail's fc.json
+	Config []byte // Cloud Hypervisor's configuration (VMConfigFile)
 	Owner  Peer   // who the clone and kernel must belong to, and who gets the console
 }
 
@@ -189,11 +189,15 @@ func (s *Server) start(ctx context.Context, vmID string, peer Peer) (Response, e
 	if err != nil {
 		return Response{}, err
 	}
-	fcBody, err := s.Sys.ReadAgentFile(vmID, "fc.json")
+	launchBody, err := s.Sys.ReadAgentFile(vmID, LaunchFile)
 	if err != nil {
-		return Response{}, fail(ErrInvalidConfig, "fc.json: %v", err)
+		return Response{}, fail(ErrInvalidConfig, "%s: %v", LaunchFile, err)
 	}
-	cfg, err := ChrootConfig(fcBody, vm, s.Paths)
+	launch, err := ParseLaunch(launchBody)
+	if err != nil {
+		return Response{}, err
+	}
+	cfg, err := cloudConfig(vm, launch, s.Paths.Chroot(vmID))
 	if err != nil {
 		return Response{}, err
 	}
