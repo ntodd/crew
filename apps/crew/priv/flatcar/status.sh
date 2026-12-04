@@ -28,12 +28,16 @@ else
   # A move to the Ignition's release that failed (agent-install.sh) leaves
   # the box on the release it had, which starts. That's said first, as
   # "the agent ...": every launcher's `crew-box reimage` stops at the
-  # first such line, so it's the one an admin sees.
+  # first such line, so it's the one an admin sees. A box on the
+  # Ignition's release moved, though the unit failed (killed just after
+  # agent/current moved, say).
   if systemctl is-failed --quiet crew-agent-upgrade.service; then
     # shellcheck source=/dev/null
     want=$(. "$etc/release.env" 2>/dev/null && printf '%s' "${CREW_VERSION:-}")
     release_version "$want" || want="the Ignition's release"
-    say "the agent couldn't move to $want and is still on $running; the next boot tries again (journalctl -u crew-agent-upgrade)"
+    if [ "$running" != "$want" ]; then
+      say "the agent couldn't move to $want and is still on $running; the next boot tries again (journalctl -u crew-agent-upgrade)"
+    fi
   fi
   if systemctl is-active --quiet crew-agent.service; then
     say "agent started ($running)"

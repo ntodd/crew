@@ -1346,6 +1346,20 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert [failed, "crew-box: the agent didn't start (journalctl -u crew-agent)"] = lines
       assert failed =~ "couldn't move to 0.3.0"
     end
+
+    # The install was killed just after agent/current moved: the unit
+    # failed, but the box is on the Ignition's release, so it moved.
+    test "says nothing of a failed move when the box is on the release", ctx do
+      agent = Path.join(ctx.data, "agent")
+      File.mkdir_p!(Path.join(agent, "0.3.0"))
+      File.rm!(Path.join(agent, "current"))
+      File.ln_s!("0.3.0", Path.join(agent, "current"))
+
+      assert status(ctx, [{"STUB_UPGRADE_FAILED", "1"}]) == ["crew-box: agent started (0.3.0)"]
+
+      assert status(ctx, [{"STUB_UPGRADE_FAILED", "1"}, {"STUB_AGENT_DOWN", "1"}]) ==
+               ["crew-box: the agent didn't start (journalctl -u crew-agent)"]
+    end
   end
 
   describe "formatting the data disk" do
