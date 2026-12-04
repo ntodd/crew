@@ -702,6 +702,25 @@ defmodule Crew.Boxes.FlatcarTest do
         # A socket comes before basic.target, which this comes after.
         refute upgrade =~ "crew-vmctl.socket"
       end
+
+      # `systemctl kill -s KILL crew-agent-upgrade` kills its ExecStopPost
+      # too (seen on a box: "Control process exited, code=killed"), which
+      # left root's half on the release a move was going to and the agent
+      # on the one it started from. crew-root-units puts it back first,
+      # before crew-net, the agent and the cache, which run root's half.
+      test "puts a stopped move's root half back before root's units (#{name})" do
+        root = body(unquote(config), "crew-root-units.service")
+        reconcile = "ExecStartPre=/bin/sh /etc/crew-box/agent-install.sh reconcile\n"
+        assert root =~ reconcile
+
+        [pre, _] = String.split(root, reconcile)
+        refute pre =~ "ExecStart="
+
+        [before] = Regex.run(~r/^Before=(.*)$/m, root, capture: :all_but_first)
+
+        for u <- ~w(crew-net.service crew-agent.service crew-cache.service),
+            do: assert(u in String.split(before), u)
+      end
     end
 
     test "needs a release and a release key" do

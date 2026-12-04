@@ -1040,7 +1040,10 @@ defmodule Crew.Boxes.Flatcar do
   # One killed part way (at the timeout, or by the OOM killer) skips the
   # script's own cleanup, so ExecStopPost puts root's half back: systemd
   # runs it however ExecStart ended, and the units ordered after this
-  # wait for it (systemd.service(5)).
+  # wait for it (systemd.service(5)). Not when the whole unit is killed
+  # (systemctl kill -s KILL kills ExecStopPost as it starts), so
+  # crew-root-units, which crew-net, the agent and the cache come after,
+  # does it again first.
   # Not before crew-vmctl.socket: a socket comes before basic.target,
   # which this comes after; the agent, its only client, is ordered after
   # this.
