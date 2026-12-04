@@ -56,10 +56,6 @@ data=${CREW_BOX_DATA:-/srv/crew}
 # The script works from inside agent/ (enter_stage), so both are absolute.
 case "$etc:$data" in /*:/*) ;; *) fail "CREW_BOX_ETC and CREW_BOX_DATA must be absolute" ;; esac
 
-# CREW_BOX_NAME and CREW_BOX_TYPE.
-# shellcheck source=/dev/null
-. "$etc/box.env"
-
 agent="$data/agent"
 root_dir="$data/root"
 moving="$root_dir/moving"
@@ -88,6 +84,16 @@ reconcile() {
   rm -f "$moving"
 }
 reconcile
+
+# `agent-install.sh reconcile` does only that: crew-agent-upgrade's
+# ExecStopPost, which systemd runs however the install ended, killed at
+# its timeout or by the OOM killer included (when the shell's cleanup
+# doesn't run), and before the units ordered after it start.
+if [ "${1:-}" = reconcile ]; then exit 0; fi
+
+# CREW_BOX_NAME and CREW_BOX_TYPE.
+# shellcheck source=/dev/null
+. "$etc/box.env"
 
 # An Ignition brings no release when the control plane had none for the
 # box's arch; an installed box is then left as it is.

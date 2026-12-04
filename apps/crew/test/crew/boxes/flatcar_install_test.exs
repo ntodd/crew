@@ -750,6 +750,68 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     end
   end
 
+  # systemd kills the install at its timeout, or the OOM killer does,
+  # and the shell's cleanup never runs: crew-agent-upgrade's ExecStopPost
+  # runs `agent-install.sh reconcile`, before the units ordered after it.
+  describe "agent-install.sh reconcile" do
+    defp reconcile_only(etc, data, env \\ []) do
+      System.cmd("sh", [Path.join(etc, "agent-install.sh"), "reconcile"],
+        env: [{"CREW_BOX_ETC", etc}, {"CREW_BOX_DATA", data} | env],
+        stderr_to_stdout: true
+      )
+    end
+
+    test "puts back root's half of a move killed between the links", ctx do
+      full = scenario(ctx, "full")
+      firecracker_box(full, "0.2.0")
+      stubs = step_stubs(full, [])
+      assert {_, 0} = install(reprovision_etc(full), full.data, stubs.env)
+      steps = stubs.log |> File.read!() |> String.split("\n", trim: true)
+
+      # root/current's relink: GNU mv's -T, or BSD mv's -h on a Mac.
+      relink = ~r{^mv -f[Th] \S+/root/\.current\.new \S+/root/current$}
+      n = Enum.find_index(steps, &(&1 =~ relink)) + 1
+
+      sc = scenario(ctx, "killed")
+      agent = firecracker_box(sc, "0.2.0")
+      etc = reprovision_etc(sc)
+      install(etc, sc.data, step_stubs(sc, [{"STUB_STOP_AT", "#{n}"}]).env)
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(sc.data, "root/current")) == "0.3.0"
+      assert File.read!(Path.join(sc.data, "root/moving")) == "0.2.0 0.3.0\n"
+
+      # Only that: it fetches nothing, though release.env is there.
+      net = net_stubs(sc, [])
+      assert {out, 0} = reconcile_only(etc, sc.data, net.env)
+      assert out =~ "root's half is back on 0.2.0"
+      assert curl_calls(net) == []
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(sc.data, "root/current")) == "0.2.0"
+      refute File.exists?(Path.join(sc.data, "root/moving"))
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+    end
+
+    # Root ahead of the agent without a record of this script's: an
+    # online update's (root-install.sh), which has its own way back.
+    test "does nothing without a record", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = reprovision_etc(ctx)
+      assert {"", 0} = reconcile_only(etc, ctx.data)
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+
+      File.cp_r!(Path.join(ctx.data, "root/0.2.0"), Path.join(ctx.data, "root/0.2.5"))
+      File.rm!(Path.join(ctx.data, "root/current"))
+      File.ln_s!("0.2.5", Path.join(ctx.data, "root/current"))
+
+      # And it needs no release.env.
+      File.rm!(Path.join(etc, "release.env"))
+      assert {"", 0} = reconcile_only(etc, ctx.data)
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.5"
+      refute File.exists?(Path.join(etc, "release-applied"))
+    end
+  end
+
   defp stop_at(ctx, {n, how, next}) do
     sc = scenario(ctx, "#{how}-#{next}-#{n}")
     agent = firecracker_box(sc, "0.2.0")

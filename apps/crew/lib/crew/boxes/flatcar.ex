@@ -1037,6 +1037,10 @@ defmodule Crew.Boxes.Flatcar do
   # run, before anything runs the agent or root's half, whatever release
   # its Ignition brings. It runs without a release.env too (a reprovision
   # when the control plane had no release for the arch), for that alone.
+  # One killed part way (at the timeout, or by the OOM killer) skips the
+  # script's own cleanup, so ExecStopPost puts root's half back: systemd
+  # runs it however ExecStart ended, and the units ordered after this
+  # wait for it (systemd.service(5)).
   # Not before crew-vmctl.socket: a socket comes before basic.target,
   # which this comes after; the agent, its only client, is ordered after
   # this.
@@ -1055,6 +1059,7 @@ defmodule Crew.Boxes.Flatcar do
     Type=oneshot
     RemainAfterExit=yes
     ExecStart=/bin/sh /etc/crew-box/agent-install.sh
+    ExecStopPost=/bin/sh /etc/crew-box/agent-install.sh reconcile
     TimeoutStartSec=30min
     StandardOutput=journal
     StandardError=journal

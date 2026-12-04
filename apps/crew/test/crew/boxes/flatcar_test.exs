@@ -675,7 +675,10 @@ defmodule Crew.Boxes.FlatcarTest do
         for line <- [
               "Type=oneshot",
               "RemainAfterExit=yes",
-              "ExecStart=/bin/sh /etc/crew-box/agent-install.sh",
+              "ExecStart=/bin/sh /etc/crew-box/agent-install.sh\n",
+              # However ExecStart ended (killed at the timeout, say), and
+              # before anything ordered after this starts.
+              "ExecStopPost=/bin/sh /etc/crew-box/agent-install.sh reconcile\n",
               "RequiresMountsFor=/srv/crew",
               "After=network-online.target crew-quota.service tailscaled.service",
               "ConditionPathExists=/srv/crew/agent/current",
