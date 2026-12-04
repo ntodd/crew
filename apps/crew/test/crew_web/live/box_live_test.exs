@@ -854,6 +854,22 @@ defmodule CrewWeb.BoxLiveTest do
              )
     end
 
+    # A launcher installed before reimage waited for a move's download
+    # gives up after 10 minutes: the install command, run again, updates
+    # it, with no token, before the reimage.
+    test "a linux-vm box's says to update the launcher before the reimage", %{conn: conn} do
+      box = box_fixture(type: "linux-vm")
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      update = "curl -fsSL #{Crew.Config.base_url()}/agent/linux-vm.sh | sudo sh -s"
+      assert has_element?(view, "#reprovision-launcher-update", update)
+      assert has_element?(view, "#reprovision", "keeps the box, its disks and its enrollment")
+
+      html = render(view)
+
+      assert elem(:binary.match(html, "reprovision-launcher-update"), 0) <
+               elem(:binary.match(html, "crew-box reimage"), 0)
+    end
+
     test "a mac-vz box has none", %{conn: conn} do
       box = box_fixture(type: "mac-vz")
       {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")

@@ -1031,7 +1031,16 @@ defmodule CrewWeb.BoxLive.Show do
           <% end %>
           <.reset_command :if={!@reprovision_disk_error} box={@box} arch={@reprovision_arch} />
         <% else %>
-          <p class="mb-2 text-sm text-ink-2">On the host:</p>
+          <p class="mb-2 text-sm text-ink-2">
+            On the host, update its launcher first: an older one stops waiting for the box after 10 minutes, and a boot
+            that moves the box to a newer release can take longer. This keeps the box, its disks and its enrollment,
+            and asks for no join token.
+          </p>
+          <.command
+            id="reprovision-launcher-update"
+            command={"curl -fsSL #{Crew.Config.base_url()}/agent/linux-vm.sh | sudo sh -s"}
+          />
+          <p class="mb-2 mt-4 text-sm text-ink-2">Then reimage the box:</p>
           <.command
             id="reprovision-command"
             command={"sudo crew-box reimage #{reprovision_file(@box, @reprovision_arch)}"}
