@@ -587,6 +587,46 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.5"
     end
 
+    # The record says 0.3.0 is applied, but the data disk lost the move's
+    # last rename: the agent is on 0.2.0, root on 0.3.0, and root/moving
+    # records the move. The record is written only once agent/current is
+    # on the disk, so it can't be so; if it is, the move runs again.
+    test "moves again when the record outlived the move's last rename", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = reprovision_etc(ctx)
+      root = Path.join(ctx.data, "root")
+      File.cp_r!(Path.join(root, "0.2.0"), Path.join(root, "0.3.0"))
+      File.rm!(Path.join(root, "current"))
+      File.ln_s!("0.3.0", Path.join(root, "current"))
+      File.write!(Path.join(root, "moving"), "0.2.0 0.3.0\n")
+      File.write!(Path.join(etc, "release-applied"), "0.3.0\n")
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      assert File.read_link!(Path.join(root, "current")) == "0.3.0"
+      assert "cloud-hypervisor" in File.ls!(Path.join(root, "0.3.0/bin"))
+    end
+
+    # The record can't be written (a directory where its new copy goes):
+    # the move stands, and the next boot, finding the box on the release,
+    # writes it.
+    test "a record it can't write doesn't fail the move", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = reprovision_etc(ctx)
+      File.mkdir_p!(Path.join(etc, "release-applied.new"))
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      refute File.exists?(Path.join(etc, "release-applied"))
+
+      File.rm_rf!(Path.join(etc, "release-applied.new"))
+      assert {out, 0} = install(etc, ctx.data)
+      refute out =~ "downloading"
+      assert File.read!(Path.join(etc, "release-applied")) == "0.3.0\n"
+    end
+
     # The floor is recorded before anything moves: a move that stopped
     # after it is the same release again at the next boot.
     test "moves to the release root's floor already names", ctx do
@@ -736,11 +776,14 @@ defmodule Crew.Boxes.FlatcarInstallTest do
   # the box must be left on a pair that runs together, the release it had
   # or the new one, and the next boot must finish the move. After a power
   # cut, the next boot's Ignition may also be another one: one with an
-  # older release, the release the move started from, or none.
+  # older release, the release the move started from, or none. And a
+  # power cut may leave the data disk only what was synced, while the OS
+  # disk, another filesystem, keeps everything (`lost`).
   describe "a move that stops part way" do
     @stops [
       failure: :same,
       power_cut: :same,
+      lost: :same,
       power_cut: :older,
       power_cut: :start,
       power_cut: :none
@@ -839,31 +882,12 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     sc = scenario(ctx, "#{how}-#{next}-#{n}")
     agent = firecracker_box(sc, "0.2.0")
     etc = reprovision_etc(sc)
-    env = if how == :power_cut, do: "STUB_STOP_AT", else: "STUB_FAIL_AT"
-    {_, status} = install(etc, sc.data, step_stubs(sc, [{env, "#{n}"}]).env)
-    offline = net_stubs(sc, List.duplicate("6", 200)).env
-
-    # A power cut: the next boot runs this before the agent or root's
-    # half, and here the network isn't up. Its Ignition is the same one,
-    # or one that moves nothing.
-    pair =
-      case {how, next} do
-        {:failure, :same} ->
-          runs_together(sc, agent, status)
-
-        {:power_cut, :same} ->
-          {_, status} = install(etc, sc.data, offline)
-          runs_together(sc, agent, status)
-
-        {:power_cut, next} ->
-          {out, status} = install(next_etc(sc, next), sc.data, offline)
-          assert status == 0, out
-          pair(sc, agent)
-      end
+    status = cut(sc, etc, agent, n, how)
+    pair = next_boot(sc, etc, agent, status, how, next)
 
     # Once the box is on the Ignition's release, a boot of the same OS
     # disk has recorded it, a cut before that included.
-    if pair == :new and next == :same,
+    if pair == :new and how != :failure and next == :same,
       do: assert(File.read(Path.join(etc, "release-applied")) == {:ok, "0.3.0\n"})
 
     # And the boot after that, with the network, finishes the move, or
@@ -897,6 +921,53 @@ defmodule Crew.Boxes.FlatcarInstallTest do
   rescue
     e in ExUnit.AssertionError -> {{n, how, next}, Exception.message(e)}
   end
+
+  # The move, stopped after step n: by a failure, a power cut, or a power
+  # cut that leaves the data disk only what was synced. Its status.
+  defp cut(sc, etc, agent, n, how) do
+    durable = Path.join(sc.root, "durable")
+
+    env =
+      case how do
+        :failure -> [{"STUB_FAIL_AT", "#{n}"}]
+        :power_cut -> [{"STUB_STOP_AT", "#{n}"}]
+        :lost -> [{"STUB_STOP_AT", "#{n}"}, {"STUB_DURABLE", durable}]
+      end
+
+    if how == :lost, do: {_, 0} = System.cmd("cp", ["-a", sc.data, durable])
+    {_, status} = install(etc, sc.data, step_stubs(sc, env).env)
+
+    # The data disk comes back with what was synced; the OS disk with all
+    # of it. Its record of the release must never be ahead of the move.
+    if how == :lost do
+      File.rm_rf!(sc.data)
+      File.rename!(durable, sc.data)
+
+      refute File.read(Path.join(etc, "release-applied")) == {:ok, "0.3.0\n"} and
+               File.read_link(Path.join(agent, "current")) == {:ok, "0.2.0"},
+             "the record says applied, and the agent is on the release it had"
+    end
+
+    status
+  end
+
+  # After a power cut, the next boot runs this before the agent or root's
+  # half, and here the network isn't up. Its Ignition is the same one, or
+  # one that moves nothing. The pair it leaves.
+  defp next_boot(sc, _etc, agent, status, :failure, :same), do: runs_together(sc, agent, status)
+
+  defp next_boot(sc, etc, agent, _status, _cut, :same) do
+    {_, status} = install(etc, sc.data, offline(sc))
+    runs_together(sc, agent, status)
+  end
+
+  defp next_boot(sc, _etc, agent, _status, :power_cut, next) do
+    {out, status} = install(next_etc(sc, next), sc.data, offline(sc))
+    assert status == 0, out
+    pair(sc, agent)
+  end
+
+  defp offline(sc), do: net_stubs(sc, List.duplicate("6", 200)).env
 
   # The next boot's Ignition: an older release than the one the move
   # started from, that release, or no release at all (a control plane
@@ -966,6 +1037,15 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     File.write!(count, "0\n")
     File.write!(log, "")
 
+    # sync, with STUB_DURABLE set, copies the data directory there: what
+    # the data disk keeps of a power cut, if it keeps only what was synced.
+    durable = """
+    if [ -n "${STUB_DURABLE:-}" ]; then
+      #{System.find_executable("rm")} -rf "$STUB_DURABLE"
+      #{System.find_executable("cp")} -a "$CREW_BOX_DATA" "$STUB_DURABLE"
+    fi
+    """
+
     for name <- ~w(mv ln rm sync) do
       real = if name == "sync", do: ":", else: System.find_executable(name)
 
@@ -978,6 +1058,7 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       if [ "$n" = "${STUB_FAIL_AT:-}" ]; then exit 1; fi
       status=0
       #{real} "$@" || status=$?
+      #{if name == "sync", do: durable, else: ""}
       if [ "$n" = "${STUB_STOP_AT:-}" ]; then kill -KILL "$PPID"; fi
       exit "$status"
       """)

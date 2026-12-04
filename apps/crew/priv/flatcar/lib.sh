@@ -95,6 +95,19 @@ record_version_floor() {
   printf '%s\n' "$_floor" > "$_floor_file.new" && mv -f "$_floor_file.new" "$_floor_file"
 }
 
+# write_applied <etc dir> <version>: records in <etc>/release-applied
+# that release.env's release, <version>, is applied (agent-install.sh).
+# Written beside it and renamed into place, so a torn write never reads
+# as one. Fails, leaving none, when it can't be written.
+write_applied() {
+  if (printf '%s\n' "$2" > "$1/release-applied.new") 2>/dev/null &&
+    mv -f "$1/release-applied.new" "$1/release-applied" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$1/release-applied.new" 2>/dev/null || true
+  return 1
+}
+
 # exact_link <path>: sets $link to the link's target exactly. $(readlink)
 # would drop trailing newlines, and a target of "1.2.3\n" isn't 1.2.3.
 # shellcheck disable=SC2034 # $link is for the scripts that source this

@@ -67,7 +67,9 @@ moving="$root_dir/moving"
 # together. Only a move of this script's: root-install.sh's updates have
 # root ahead of the agent for a moment, and their own way back
 # (agent-rollback.sh). At the start of every run, whatever release.env
-# says, and after a move that failed.
+# says, and after a move that failed. $put_back names the release a move
+# it put back was moving to.
+put_back=""
 reconcile() {
   if [ ! -f "$moving" ] || [ -L "$moving" ]; then return 0; fi
   _from="" _to=""
@@ -79,6 +81,7 @@ reconcile() {
     # The cleanup runs this as `reconcile || true`, where set -e stops
     # nothing: the record stays for the next run unless root moved back.
     relink "$root_dir" current "$_from" || return 1
+    put_back=$_to
     echo "root's half is back on $_from"
   fi
   rm -f "$moving"
@@ -116,12 +119,19 @@ if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
 # along with it. From then on no boot of this OS disk moves the box to
 # it again, so an update an admin allowed back below it holds (root's
 # floor stays at the newest release). Recorded once agent/current has
-# moved, and by any run that finds the box on the release.env's release,
-# a move a power cut stopped in between included.
+# moved and is on the data disk, and by any run that finds the box on
+# the release.env's release, a move a power cut stopped in between
+# included. A record written though agent/current's move was lost (the
+# OS disk and the data disk are two filesystems) shows as a move to the
+# release that reconcile had to put back: then it isn't one. One that
+# can't be written isn't one either, and the next boot writes it.
 applied="$etc/release-applied"
-release_applied() { [ -f "$applied" ] && [ "$(head -n 1 "$applied")" = "$CREW_VERSION" ]; }
+release_applied() {
+  [ "$put_back" != "$CREW_VERSION" ] && [ -f "$applied" ] &&
+    [ "$(head -n 1 "$applied")" = "$CREW_VERSION" ]
+}
 record_applied() {
-  (printf '%s\n' "$CREW_VERSION" > "$applied") 2>/dev/null ||
+  write_applied "$etc" "$CREW_VERSION" ||
     echo "couldn't record in $applied that the release.env's release is applied"
 }
 
@@ -357,9 +367,17 @@ rm -f "$root_dir/previous" "$agent/previous" "$agent/update-pending" "$agent/cra
 if [ -z "$from" ]; then put_settings; fi
 sync
 relink "$agent" current "$CREW_VERSION"
-# Left behind, the next run drops it: agent/current is past its "from".
-rm -f "$moving" || true
-record_applied
+# agent/current on the data disk before root/moving goes and before the
+# OS disk says the release is applied: a power cut can keep a write to
+# one filesystem and lose an earlier one to the other. Unsynced, both
+# wait for the next boot, which finds the box on the release.
+if sync; then
+  # Left behind, the next run drops it: agent/current is past its "from".
+  rm -f "$moving" || true
+  record_applied
+else
+  echo "couldn't sync the data disk; the next boot records the move"
+fi
 if [ -n "$from" ] && ! put_settings; then
   say "couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
 fi
