@@ -24,14 +24,21 @@ departs.
 
 ### Job VM and host (the main boundary)
 
-**Firecracker boxes (`linux-metal`, `linux-vm`):**
+**Linux boxes (`linux-native`, `linux-metal`, `linux-vm`):**
 
-- KVM and Firecracker's small device model, started through the jailer:
-  a chroot per VM, a unique uid and gid (`200000 + lease`), a private
-  `/dev/kvm` and `tun` node, seccomp. systemd owns every limit
-  (`MemoryMax`, `TasksMax`, `RuntimeMaxSec`), and the VMM is the unit's
-  main process. `--no-api`: the whole configuration is a file, so there's
-  no API socket to protect.
+- KVM and Cloud Hypervisor, with its seccomp filters on. crew-vmctl
+  starts each VM in a transient unit in `crew-jobs.slice`, as the
+  lease's uid and gid (`200000 + lease`, with no passwd entry) with no
+  capabilities, `ProtectSystem=strict` and an empty read-only
+  `/srv/crew`. Bound into it are the crew-vmctl and Cloud Hypervisor
+  binaries, read-only, and the VM's jail directory, read-write: its
+  configuration, lease, console and stderr, in a directory of root's
+  where the VM's uid can create nothing, with the kernel read-only and
+  the clone read-write. Its devices are `/dev/kvm` and `/dev/net/tun`,
+  and the standard pseudo-devices `DevicePolicy=closed` admits besides
+  (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+  `/dev/urandom`). systemd owns every limit (`MemoryMax`, `CPUQuota`,
+  `TasksMax`, `RuntimeMaxSec`).
 - **The agent isn't root.** It runs as `_crewagent` with
   `NoNewPrivileges` and `ProtectSystem=strict`, and serves the guest API
   to hostile guests. Root work goes through `crew-vmctl`, socket-activated
@@ -43,29 +50,21 @@ departs.
   `/srv/crew` is opened with `openat2(RESOLVE_BENEATH | NO_SYMLINKS)`. The
   clone must have one link and belong to the connecting uid, and is
   hard-linked into the jail through the descriptor that was checked.
-  `fc.json` is decoded strictly (unknown fields refused) and rebuilt for
-  the chroot. The console and stderr files live in the root-owned jail,
-  because systemd opens them as root and follows symlinks. VM uids that
-  collide with `/etc/passwd`, `/etc/group` or a subordinate-id range are
-  refused.
+  From `vm.json` crew-vmctl takes only the VM's id, image, size,
+  deadline and lease, each checked. Beyond that the agent hands over
+  only `launch.json`: the kernel command line and the size's limits, at
+  most 8 KiB, decoded strictly (unknown fields and trailing data
+  refused), each value held to fixed bounds. crew-vmctl builds Cloud
+  Hypervisor's configuration itself, from those, the lease and its own
+  paths, so the agent picks no path, device, tap or MAC. The console and
+  stderr files live in the root-owned jail directory, because systemd
+  opens them as root and follows symlinks. VM uids that collide with
+  `/etc/passwd`, `/etc/group` or a subordinate-id range are refused.
 - **Root runs nothing the agent can write.** The agent updates itself in
-  `/srv/crew/agent`, so everything root runs (crew-vmctl, jailer,
-  Firecracker, the ruleset, the units) comes from a root-owned copy in
+  `/srv/crew/agent`, so everything root runs (crew-vmctl, Cloud
+  Hypervisor, the ruleset, the units) comes from a root-owned copy in
   `/srv/crew/root/<version>`, which a root step installs from a tarball
   whose signature it checks.
-- **Cleanup is durable.** A VM's lease stays held until its cleanup
-  succeeds; a failed cleanup is retried, and jails with no agent record
-  are reconciled. `pair-del` and `tap-del` refuse a lease another VM's
-  jail still holds.
-
-**Cloud Hypervisor boxes (`linux-native`):**
-
-- KVM and Cloud Hypervisor, with no jailer. crew-vmctl starts each VM in
-  a transient unit in `crew-jobs.slice`, as the lease's uid and gid with
-  no capabilities, `ProtectSystem=strict`, an empty read-only `/srv/crew`
-  with only the VMM, the VM's kernel and its clone bound in, and
-  `/dev/kvm` and `/dev/net/tun` as its only devices. Cloud Hypervisor's
-  seccomp filters are on.
 - **crew-vmctl drops to the lease itself** (`cloud-run-as`): lease ids
   have no passwd entry for systemd's `User=`, and Flatcar has no
   `setpriv`. The unit starts it as root with only `CAP_SETUID`,
@@ -81,18 +80,44 @@ departs.
   `/dev/net/tun`, `/dev/urandom` and the TAP's `tun_flags`, and on arm64
   read the host's CPU cache topology
   (`/sys/devices/system/cpu/cpu0/cache`), which Cloud Hypervisor copies
-  into the guest's device tree. Cloud
-  Hypervisor's own `landlock_enable` is on as well, but covers only the
-  threads that run the guest. Landlock doesn't restrict sockets: the
-  unit's `RestrictAddressFamilies=AF_UNIX` does.
-- **The guest's token isn't in `ps`.** The VM is configured over an API
-  socket the VMM inherits, and the socket's path is removed once the VM
-  boots.
+  into the guest's device tree. Cloud Hypervisor's own
+  `landlock_enable` is on as well, but covers only the threads that run
+  the guest. Without Landlock no VM starts.
+- **Sockets: Unix only, and not all of those.** `cloud-run`'s Landlock
+  rules govern files, not sockets. The unit's
+  `RestrictAddressFamilies=AF_UNIX` leaves the VMM Unix sockets and
+  nothing else: no IP, netlink or packet socket. A socket file it can
+  reach only as the file's permissions allow, in the unit's view of the
+  filesystem (an empty `/srv/crew` and `/run`, a private `/tmp`). The
+  abstract namespace isn't restricted: the unit shares the host's
+  network namespace, and nothing scopes abstract sockets, so the VMM
+  could connect to another service's abstract Unix socket on the host
+  (Known gaps).
+- **The guest's token isn't in `ps`.** It's on the guest's command line,
+  which crew-vmctl writes into the VM's configuration (0400, the VM's
+  uid's) in the root-owned jail. The VM is configured over an API socket
+  the VMM inherits, and the socket's path is removed once the VM boots.
 - **A guest that reboots or panics ends its VM.** Cloud Hypervisor would
   boot it again on its used disk; `cloud-run` watches the VMM's events
-  and kills it when the guest resets, as a Firecracker VM exits.
-- The agent, crew-vmctl's checks, what root runs and cleanup are as on
-  Firecracker boxes.
+  and kills it when the guest resets.
+- **Cleanup is durable.** A VM's lease stays held until its cleanup
+  succeeds; a failed cleanup is retried, and jails with no agent record
+  are reconciled. `pair-del` and `tap-del` refuse a lease another VM's
+  jail still holds.
+- **A shared host** (a native worker, marked by
+  `/etc/crew-box/native-worker`) is the operator's: crew-vmctl refuses
+  to reboot it, and its firewall shares the forward hook with the host's
+  own traffic (below). On a Flatcar box Crew owns the ruleset and may
+  reboot it.
+
+**Flatcar boxes not yet moved** run Firecracker and its jailer on the
+agent they have, Crew 0.3.2's or earlier, with that release's
+protections: a chroot per VM, the same per-lease uid and gid, a private
+`/dev/kvm` and `tun` node, seccomp, and `--no-api` with the whole
+configuration in a file. They get no agent updates, security fixes
+included, until an admin reprovisions them onto Cloud Hypervisor
+([upgrading.md](setup/upgrading.md#move-a-flatcar-box-from-firecracker-to-cloud-hypervisor)).
+Deployment lists them.
 
 **vz boxes (`mac-vz`):**
 
@@ -119,11 +144,13 @@ departs.
 ### Host VM and physical host
 
 On a `linux-vm` box, Flatcar runs in QEMU on Linux. KVM provides nested
-virtualization for the Firecracker job VMs inside it.
+virtualization for the Cloud Hypervisor job VMs inside it. A native
+worker has no host VM: its job VMs run on the host's own KVM, beside the
+host's other work, within the CPU and memory budget its operator set.
 
 ### Job VM and the network
 
-**On Firecracker boxes,** the `inet crew` nftables table (§14.2), loaded
+**On Linux boxes,** the `inet crew` nftables table (§14.2), loaded
 once at boot by `crew-net` and verified every 60 s:
 
 - One tap per VM, `crewt<n>`, unbridged, `disable_ipv6`, `rp_filter`.
@@ -147,6 +174,13 @@ once at boot by `crew-net` and verified every 60 s:
   site4 included. Two failed checks in a row force-stop every VM, and
   starts are refused until a check passes. crew-vmctl's `start` runs its
   own check too.
+- **On a shared host** the forward hook is also the host's. Crew's
+  forward chain accepts traffic that neither comes from nor goes to a
+  `crewt*` tap, so the host's own forwarding passes, and Crew's mangle
+  rules sit beside the host's policies; `nft-verify` checks that
+  variant. A VM's traffic meets the same rules as on a Flatcar box, but
+  the host's other base chains also see it, and a host rule can block
+  a guest's egress.
 
 **On vz boxes,** `crew-vz`'s netstack enforces the same matrix in Crew's
 own code (see Known gaps).
@@ -253,9 +287,14 @@ code.
    inside the VM. GitHub's log, once fetched, is shown as authoritative.
 5. **The guest API token is readable in the guest,** by design. It's
    per VM, and the guest API refuses another VM's token.
-6. **Nested virtualization isn't a supported Firecracker setup.**
-   `linux-vm` lets operators share a Linux host.
-   `linux-metal` is the hardened option, and repos can be pinned to it.
+6. **Nested virtualization is the less proven setup.** `linux-vm` runs
+   Cloud Hypervisor inside a Flatcar VM on the host's nested KVM, which
+   lets operators share a Linux host. The repo records nested runs only
+   from development (an arm64 Flatcar VM on a Mac), and Crew doesn't
+   rely on Cloud Hypervisor's project supporting nested use in
+   production. `linux-metal` is the hardened option, and repos can be
+   pinned to it. (Firecracker, which these boxes ran before, allows
+   nesting for development only.)
 7. **The vz driver's network isolation is Crew's own code:** the
    userspace stack in `crew-vz`. A bug there is an isolation bug. It runs
    sandboxed as `_crewvm`.
@@ -270,7 +309,14 @@ code.
     production; the release refuses the null driver without it.
 11. **crew-vmctl doesn't check that `root/current/bin` is root-owned**
     before using it; that rests on the install step.
-12. **Conformance mode** (`CREW_CONFORMANCE=1` in the agent's env) makes
+12. **A VMM can connect to abstract Unix sockets.** Its unit shares the
+    host's network namespace, and neither `RestrictAddressFamilies=AF_UNIX`
+    nor `cloud-run`'s Landlock rules, which govern only files, scope the
+    abstract namespace (Landlock can, from ABI 6; crew-vmctl doesn't ask
+    it to). A compromised VMM, as the lease's uid with no capabilities,
+    could connect to any service's abstract-namespace socket that accepts
+    it. On a shared host those services are the operator's.
+13. **Conformance mode** (`CREW_CONFORMANCE=1` in the agent's env) makes
     every VM on the box run the image's fixed check script
     (`/opt/crew/conformance/check`) instead of its job. Only the agent's
     own config turns it on: `vm.start` has no field for it, the command
@@ -316,7 +362,9 @@ through the parent; fill its disk with chunked downloads.
 **Against the root helper, as `_crewagent`:** make crew-vmctl touch a
 path outside `/srv/crew` (symlinks, hard links, renamed directories);
 start a VM whose uid matches a real user; delete another VM's tap; drop
-an egress address from site4; get root to run a binary the agent wrote.
+an egress address from site4; get root to run a binary the agent wrote;
+get a path, device or option into Cloud Hypervisor's configuration
+through `launch.json`.
 
 **Fork PRs:** get one past the hook: other event types, a null head
 repo, a renamed fork.
