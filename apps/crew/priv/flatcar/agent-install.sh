@@ -79,7 +79,9 @@ reconcile() {
     exact_link "$agent/current" && [ "$link" = "$_from" ] &&
     exact_link "$root_dir/current" && [ "$link" = "$_to" ] &&
     root_release "$root_dir" "$_from"; then
-    relink "$root_dir" current "$_from"
+    # The cleanup runs this as `reconcile || true`, where set -e stops
+    # nothing: the record stays for the next run unless root moved back.
+    relink "$root_dir" current "$_from" || return 1
     echo "root's half is back on $_from"
   fi
   rm -f "$moving"

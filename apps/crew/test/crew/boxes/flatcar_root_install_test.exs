@@ -127,6 +127,31 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
   defp result(ctx), do: File.read!(Path.join(ctx.data, "root/update.result"))
   defp root_current(ctx), do: File.read_link!(Path.join(ctx.data, "root/current"))
 
+  # cp, stubbed, writes half the VMM and fails: root's half isn't
+  # published, and the agent hears why.
+  test "refuses an update whose root half doesn't copy", ctx do
+    stub = Path.join(ctx.root, "cp-fails")
+    File.mkdir_p!(stub)
+
+    File.write!(Path.join(stub, "cp"), """
+    #!/bin/sh
+    case "$1" in
+      */bin/cloud-hypervisor) head -c 8 "$1" > "$2"; exit 1 ;;
+    esac
+    exec #{System.find_executable("cp")} "$@"
+    """)
+
+    File.chmod!(Path.join(stub, "cp"), 0o755)
+    stage(ctx, "0.4.0")
+    path = Enum.join([stub, ctx.bin, System.get_env("PATH")], ":")
+
+    assert {out, 1} = sh(ctx, "root-install.sh", [{"PATH", path}])
+    assert out =~ "crew-box: couldn't copy bin/cloud-hypervisor into root's half"
+    assert result(ctx) == "error #{@nonce} couldn't copy bin/cloud-hypervisor into root's half\n"
+    assert root_current(ctx) == "0.3.0"
+    refute File.exists?(Path.join(ctx.data, "root/0.4.0"))
+  end
+
   test "installs root's half from the staged tarballs, moves root/current and answers", ctx do
     stage(ctx, "0.4.0")
     assert {out, 0} = sh(ctx, "root-install.sh")

@@ -144,8 +144,10 @@ root_units="crew-vmctl.socket crew-vmctl@.service crew-net.service crew-net-site
 # agent tarball: crew-vmctl and Cloud Hypervisor (every Linux box's VMM;
 # the Firecracker and jailer a release may still carry stay behind), the
 # ruleset, and crew-vmctl's units pointed at /srv/crew/root/current.
-# Fails, saying why in $why, when the release lacks any of it or a unit
-# would run anything from the agent's directory.
+# Fails, saying why in $why, when the release lacks any of it, a unit
+# would run anything from the agent's directory, or a step fails: the
+# callers run it as `root_half ... || fail`, where set -e stops nothing
+# inside it, so every step is checked here.
 # shellcheck disable=SC2034 # $why is for the scripts that source this
 root_half() {
   bins="crew-vmctl cloud-hypervisor"
@@ -167,14 +169,26 @@ root_half() {
       return 1
     fi
   done
-  mkdir -p "$2/bin" "$2/etc/systemd"
+  if ! mkdir -p "$2/bin" "$2/etc/systemd"; then
+    why="couldn't make root's half in $2"
+    return 1
+  fi
   for b in $bins; do
-    cp "$1/bin/$b" "$2/bin/$b"
-    chmod 0755 "$2/bin/$b"
+    if ! cp "$1/bin/$b" "$2/bin/$b" || ! chmod 0755 "$2/bin/$b"; then
+      why="couldn't copy bin/$b into root's half"
+      return 1
+    fi
   done
-  cp "$1/etc/nft.conf" "$1/etc/connlimit.rules" "$2/etc/"
+  if ! cp "$1/etc/nft.conf" "$1/etc/connlimit.rules" "$2/etc/"; then
+    why="couldn't copy the ruleset into root's half"
+    return 1
+  fi
   for u in $root_units; do
-    sed 's|/srv/crew/agent/current/bin/|/srv/crew/root/current/bin/|g' "$1/etc/systemd/$u" > "$2/etc/systemd/$u"
+    if ! sed 's|/srv/crew/agent/current/bin/|/srv/crew/root/current/bin/|g' \
+      "$1/etc/systemd/$u" > "$2/etc/systemd/$u"; then
+      why="couldn't copy etc/systemd/$u into root's half"
+      return 1
+    fi
     if grep -q '/srv/crew/agent/' "$2/etc/systemd/$u"; then
       why="the release's $u takes something from the agent's directory, which root mustn't"
       return 1

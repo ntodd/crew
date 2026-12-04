@@ -571,6 +571,36 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.3.0"
     end
 
+    # Root's half is copied out of the release (lib.sh's root_half): a
+    # copy that fails part way (cp, stubbed, writes half the VMM and
+    # fails) stops the move before anything points at it.
+    test "a copy of root's half that fails leaves the box on the release it has", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      floor = File.read!(Path.join(ctx.data, "root/version-floor"))
+      stub = Path.join(ctx.root, "cp-fails")
+      File.mkdir_p!(stub)
+
+      File.write!(Path.join(stub, "cp"), """
+      #!/bin/sh
+      case "$1" in
+        */bin/cloud-hypervisor) head -c 8 "$1" > "$2"; exit 1 ;;
+      esac
+      exec #{System.find_executable("cp")} "$@"
+      """)
+
+      File.chmod!(Path.join(stub, "cp"), 0o755)
+      path = Enum.join([stub, ctx.bin, System.get_env("PATH")], ":")
+
+      assert {out, 1} = install(reprovision_etc(ctx), ctx.data, [{"PATH", path}])
+      assert out =~ "crew-box: couldn't copy bin/cloud-hypervisor into root's half"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+      assert File.read!(Path.join(ctx.data, "root/version-floor")) == floor
+      refute File.exists?(Path.join(ctx.data, "root/0.3.0"))
+      refute File.exists?(Path.join(agent, "0.3.0"))
+    end
+
     test "a release that doesn't check out leaves the box on the one it has", ctx do
       agent = firecracker_box(ctx, "0.2.0")
       files = put_in(ctx.files, ["agent", :sha256], String.duplicate("0", 64))
