@@ -265,8 +265,16 @@ enter_stage() {
 # token) writes them whole. Otherwise they're the box's, and only the
 # driver is this script's to set: Cloud Hypervisor, on every Linux box
 # (a Firecracker box's say firecracker).
+#
+# The box's are read whole into a file of root's here, with the read's
+# status checked and its size the old file's, and refused past 64 KiB
+# (they're a few lines) rather than cut; and the new ones keep every
+# other line. Otherwise they stay as they are ($unset; put_settings
+# fails, and the next boot tries again): a read cut short must never
+# become the box's settings.
 settings() {
   tidy=""
+  unset=""
   if ! ln -P ../env env.old 2>/dev/null && { [ -e ../env ] || [ -L ../env ]; }; then
     fail "couldn't read the agent's settings in $agent/env"
   fi
@@ -283,13 +291,24 @@ settings() {
       if [ "${CREW_DEV:-}" = 1 ]; then echo "CREW_DEV=1"; fi
       if [ -n "$CREW_JOIN_TOKEN" ]; then echo "CREW_JOIN_TOKEN=$CREW_JOIN_TOKEN"; fi
     } > env.new
-  else
-    head -c 65536 env.old | awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
+  elif ! head -c 65537 env.old > env.read || [ "$(wc -c < env.read)" -ne "$(wc -c < env.old)" ]; then
+    unset="couldn't read the agent's settings in $agent/env whole"
+  elif [ "$(wc -c < env.read)" -gt 65536 ]; then
+    unset="the agent's settings in $agent/env are over 64 KiB"
+  elif ! awk '/^CREW_DRIVER=/ { if (!set) print "CREW_DRIVER=cloud-hypervisor"; set = 1; next }
       { print }
-      END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' > env.new
-    if cmp -s env.new env.old; then rm -f env.new; else tidy=1; fi
+      END { if (!set) print "CREW_DRIVER=cloud-hypervisor" }' env.read > env.new ||
+    ! awk '!/^CREW_DRIVER=/' env.read > env.kept || ! awk '!/^CREW_DRIVER=/' env.new > env.check ||
+    ! cmp -s env.kept env.check; then
+    unset="couldn't rewrite the agent's settings in $agent/env"
+    rm -f env.new
+  elif cmp -s env.new env.read; then
+    rm -f env.new
+  else
+    tidy=1
   fi
   umask 022
+  if [ -n "$unset" ]; then echo "$unset; leaving them as they are"; fi
   if [ -f env.new ]; then
     if [ -n "$root" ]; then chown root:root env.new; fi
     chmod 0600 env.new
@@ -298,17 +317,20 @@ settings() {
 
 # put_settings: renames ./env.new onto agent/env, where systemd reads it:
 # onto the name, replacing whatever the agent left there, never through
-# a link to a directory into it (lib.sh's replace).
+# a link to a directory into it (lib.sh's replace). Fails when settings
+# couldn't make them.
 put_settings() {
+  [ -z "$unset" ] || return 1
   [ -f env.new ] || return 0
   replace env.new ../env || return 1
   if [ -n "$tidy" ]; then say "set CREW_DRIVER=cloud-hypervisor in the agent's settings"; fi
 }
+unset_settings="couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
 
 if [ -n "$settings_only" ]; then
   enter_stage
   settings
-  put_settings
+  put_settings || say "$unset_settings"
   exit 0
 fi
 
@@ -380,7 +402,5 @@ if sync; then
 else
   echo "couldn't sync the data disk; the next boot records the move"
 fi
-if [ -n "$from" ] && ! put_settings; then
-  say "couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
-fi
+if [ -n "$from" ] && ! put_settings; then say "$unset_settings"; fi
 say "installed the agent $CREW_VERSION"

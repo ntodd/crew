@@ -457,6 +457,56 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       refute File.exists?(Path.join(agent, "0.3.2"))
     end
 
+    # head, stubbed, reads the old settings and fails without a byte, or
+    # prints nothing: the box keeps its settings, and the console says the
+    # next boot tries again. Whether the box moves or is already on the
+    # release.
+    @unset "crew-box: couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; " <>
+             "the next boot tries again"
+
+    for {label, body} <- [{"fails", "exit 1"}, {"reads nothing", "exit 0"}],
+        {path, version} <- [{"a move", "0.2.0"}, {"a box on the release", "0.3.0"}] do
+      test "a read of the settings that #{label} leaves them, on #{path}", ctx do
+        agent = firecracker_box(ctx, unquote(version))
+        stub = Path.join(ctx.root, "head-stub")
+        File.mkdir_p!(stub)
+
+        File.write!(Path.join(stub, "head"), """
+        #!/bin/sh
+        case "$*" in -c\\ 6553*) #{unquote(body)} ;; esac
+        exec #{System.find_executable("head")} "$@"
+        """)
+
+        File.chmod!(Path.join(stub, "head"), 0o755)
+        path = Enum.join([stub, ctx.bin, System.get_env("PATH")], ":")
+
+        # On the release already: one with Cloud Hypervisor.
+        if unquote(version) == "0.3.0" do
+          root_bin = Path.join(ctx.data, "root/0.3.0/bin")
+          File.write!(Path.join(root_bin, "cloud-hypervisor"), "#!/bin/sh\n")
+          File.chmod!(Path.join(root_bin, "cloud-hypervisor"), 0o755)
+        end
+
+        assert {out, 0} = install(reprovision_etc(ctx), ctx.data, [{"PATH", path}])
+        assert out =~ @unset
+        assert File.read!(Path.join(agent, "env")) == @old_settings
+        assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      end
+    end
+
+    # Settings are a few lines: past 64 KiB they're left as they are, not
+    # cut there.
+    test "settings over 64 KiB are left as they are", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      big = @old_settings <> String.duplicate("# padding\n", 7000)
+      File.write!(Path.join(agent, "env"), big)
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert out =~ @unset
+      assert File.read!(Path.join(agent, "env")) == big
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+    end
+
     test "adds the driver to settings that lack it", ctx do
       agent = firecracker_box(ctx, "0.2.0")
       settings = String.replace(@old_settings, "CREW_DRIVER=firecracker\n", "")
