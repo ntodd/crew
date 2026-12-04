@@ -924,7 +924,11 @@ that history still shows.
   Firecracker release a box already runs, all the control plane had,
   leaves its settings alone. root reads the old settings
   from a hard link of its own and renames the new ones onto the name,
-  never through a link the agent left. Downloads are retried for up to
+  never through a link the agent left. It reads them whole into a file
+  of its own, with the read checked and its size matched, refuses more
+  than 64 KiB, and puts a rewrite in place only if every other line is
+  still there; otherwise the settings stay as they are and the next
+  boot tries again. Downloads are retried for up to
   five minutes while the network comes up, and a 404 isn't retried.
   `FlatcarInstallTest` runs the script against a Firecracker box's data
   disk, and stops a move after each step that changes it, by a power
@@ -1030,8 +1034,8 @@ that history still shows.
   `agent/env` and deletes `provision.env` and `/oem/config.ign`. Later
   boots (and a reprovisioned one) start the installed agent directly,
   and `crew-box-status` prints `crew-box: agent started`, which
-  `crew-box reimage` waits for. When `crew-agent-upgrade` failed it
-  first prints that the agent couldn't move to the Ignition's release
+  `crew-box reimage` waits for. When `crew-agent-upgrade` failed and
+  the agent isn't on the Ignition's release, it first prints that the agent couldn't move to the Ignition's release
   and where to look; that line begins `crew-box: the agent`, where
   every launcher's reimage stops, and this release's linux-vm.sh then
   exits with an error.
