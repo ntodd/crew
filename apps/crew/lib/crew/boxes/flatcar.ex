@@ -1033,8 +1033,10 @@ defmodule Crew.Boxes.Flatcar do
   # One that fails puts root's half back on the agent's release, so the
   # box starts on the pair it had, and the next boot tries the same
   # release again (crew-box-status says so on the consoles, ahead of the
-  # agent starting); one a power cut stops is finished, or put back, by
-  # the next boot's run, before anything runs the agent or root's half.
+  # agent starting); one a power cut stops is put back by the next boot's
+  # run, before anything runs the agent or root's half, whatever release
+  # its Ignition brings. It runs without a release.env too (a reprovision
+  # when the control plane had no release for the arch), for that alone.
   # Not before crew-vmctl.socket: a socket comes before basic.target,
   # which this comes after; the agent, its only client, is ordered after
   # this.
@@ -1046,7 +1048,6 @@ defmodule Crew.Boxes.Flatcar do
     Wants=network-online.target
     After=network-online.target crew-quota.service tailscaled.service
     Before=crew-root-units.service crew-net.service crew-agent.service crew-cache.service crew-root-install.service
-    ConditionPathExists=/etc/crew-box/release.env
     ConditionPathExists=/srv/crew/agent/current
     ConditionPathExists=!/etc/crew-box/provision.env
 

@@ -678,7 +678,6 @@ defmodule Crew.Boxes.FlatcarTest do
               "ExecStart=/bin/sh /etc/crew-box/agent-install.sh",
               "RequiresMountsFor=/srv/crew",
               "After=network-online.target crew-quota.service tailscaled.service",
-              "ConditionPathExists=/etc/crew-box/release.env",
               "ConditionPathExists=/srv/crew/agent/current",
               # A first boot's install is crew-provision's.
               "ConditionPathExists=!/etc/crew-box/provision.env",
@@ -686,6 +685,10 @@ defmodule Crew.Boxes.FlatcarTest do
             ] do
           assert upgrade =~ line, line
         end
+
+        # An Ignition without a release still runs it: it puts root's half
+        # back after a move a power cut stopped (agent-install.sh).
+        refute upgrade =~ "release.env"
 
         [before] = Regex.run(~r/^Before=(.*)$/m, upgrade, capture: :all_but_first)
 

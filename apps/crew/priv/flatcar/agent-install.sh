@@ -33,11 +33,13 @@
 # Both halves are put in place beside the ones the box runs and synced
 # before anything points at them. Then root/current moves, as
 # root-install.sh moves it for an update, and agent/current last: it's
-# also the completion marker. A move that fails before agent/current
-# puts root/current back, so the box starts on the release it had and
-# the next boot tries again. One a power cut stops is taken up by the
-# next boot's run, before anything runs the agent or root's half: it
-# finishes the move or, when it can't, puts root/current back.
+# also the completion marker. Before root/current moves, root/moving
+# names the release the move starts from and the one it moves to, on
+# the disk; it goes once agent/current has moved. A move that fails
+# before agent/current puts root/current back, so the box starts on the
+# release it had and the next boot tries again. One a power cut stops
+# is put back by the next boot's run, whatever release its Ignition
+# brings (or none), before anything runs the agent or root's half.
 #
 # CREW_BOX_ETC and CREW_BOX_DATA move /etc/crew-box and /srv/crew, for
 # the control plane's tests.
@@ -56,6 +58,40 @@ case "$etc:$data" in /*:/*) ;; *) fail "CREW_BOX_ETC and CREW_BOX_DATA must be a
 # CREW_BOX_NAME and CREW_BOX_TYPE.
 # shellcheck source=/dev/null
 . "$etc/box.env"
+
+agent="$data/agent"
+root_dir="$data/root"
+moving="$root_dir/moving"
+
+# reconcile: a move this script started and didn't finish (root/moving,
+# "<from> <to>"): while agent/current is still on the release it started
+# from and root/current on the one it moved to, root/current goes back,
+# if root has the release, so the box starts on a pair that runs
+# together. Only a move of this script's: root-install.sh's updates have
+# root ahead of the agent for a moment, and their own way back
+# (agent-rollback.sh). At the start of every run, whatever release.env
+# says, and after a move that failed.
+reconcile() {
+  if [ ! -f "$moving" ] || [ -L "$moving" ]; then return 0; fi
+  _from="" _to=""
+  read -r _from _to < "$moving" || true
+  if release_version "$_from" && release_version "$_to" &&
+    exact_link "$agent/current" && [ "$link" = "$_from" ] &&
+    exact_link "$root_dir/current" && [ "$link" = "$_to" ] &&
+    root_release "$root_dir" "$_from"; then
+    relink "$root_dir" current "$_from"
+    echo "root's half is back on $_from"
+  fi
+  rm -f "$moving"
+}
+reconcile
+
+# An Ignition brings no release when the control plane had none for the
+# box's arch; an installed box is then left as it is.
+if [ ! -e "$etc/release.env" ] && [ -e "$agent/current" ]; then
+  echo "the agent is installed, and the Ignition brings no release"
+  exit 0
+fi
 # CREW_VERSION, CREW_TARGET, CREW_{AGENT,CACHE}_{URL,SHA256,SIG},
 # CREW_AGENT_SOCKET_URL, CREW_RELEASE_PUBLIC_KEY,
 # CREW_RELEASE_KEY_FINGERPRINT and CREW_DEV.
@@ -65,9 +101,6 @@ case "$etc:$data" in /*:/*) ;; *) fail "CREW_BOX_ETC and CREW_BOX_DATA must be a
 CREW_JOIN_TOKEN=""
 # shellcheck source=/dev/null
 if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
-
-agent="$data/agent"
-root_dir="$data/root"
 
 # A move needs the release to be newer than the agent's current one and
 # not below root's floor (lib.sh), which stays at the newest release
@@ -149,20 +182,6 @@ get() {
   done
 }
 
-# put_back: while agent/current is still on the release the move started
-# from, root/current goes back to it too, if root has it, so the box
-# starts on a pair that runs together. After a move that failed, and
-# before one starts, in case a power cut stopped an earlier one between
-# the two links.
-put_back() {
-  [ -n "$from" ] || return 0
-  exact_link "$agent/current" && [ "$link" = "$from" ] || return 0
-  if exact_link "$root_dir/current" && [ "$link" = "$from" ]; then return 0; fi
-  root_release "$root_dir" "$from" || return 0
-  relink "$root_dir" current "$from"
-  echo "root's half is back on $from"
-}
-
 # Root's directory for the downloads and its half, on the data disk (not
 # /tmp, which is memory) and out of the agent's reach; and the one it
 # puts the agent's half together in, inside agent/ (enter_stage). Either
@@ -172,7 +191,7 @@ stage="$agent/.install.$$"
 cleanup() {
   _status=$?
   cd /
-  if [ "$_status" -ne 0 ]; then put_back || true; fi
+  if [ "$_status" -ne 0 ]; then reconcile || true; fi
   rm -rf "$tmp" "$stage" || true
 }
 mkdir -p "$root_dir"
@@ -255,10 +274,6 @@ if [ -n "$settings_only" ]; then
   exit 0
 fi
 
-# Part way through the links, a power cut stopped an earlier move: start
-# from the pair the box had.
-put_back
-
 # fetch <name> <url> <sha256> <signature>
 fetch() {
   say "downloading the $1 $CREW_VERSION ($CREW_TARGET)"
@@ -298,8 +313,9 @@ rm -rf "${root_dir:?}/${CREW_VERSION:?}"
 mv "$priv" "$root_dir/$CREW_VERSION"
 rm -rf "../$CREW_VERSION"
 replace release "../$CREW_VERSION"
-# Both halves on the disk, names and contents, before a link points at
-# them.
+# A move's record (reconcile), and both halves, on the disk, names and
+# contents, before a link points at them.
+if [ -n "$from" ]; then printf '%s %s\n' "$from" "$CREW_VERSION" > "$moving"; fi
 sync
 
 relink "$root_dir" current "$CREW_VERSION"
@@ -315,6 +331,8 @@ rm -f "$root_dir/previous" "$agent/previous" "$agent/update-pending" "$agent/cra
 if [ -z "$from" ]; then put_settings; fi
 sync
 relink "$agent" current "$CREW_VERSION"
+# Left behind, the next run drops it: agent/current is past its "from".
+rm -f "$moving" || true
 if [ -n "$from" ] && ! put_settings; then
   say "couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
 fi

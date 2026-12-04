@@ -419,6 +419,21 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       refute Enum.any?(File.ls!(agent), &String.starts_with?(&1, ".install."))
     end
 
+    # The control plane had no release for the arch, so the Ignition has
+    # no release.env: crew-agent-upgrade runs anyway, for a move a power
+    # cut stopped, and otherwise leaves the box as it is.
+    test "an Ignition without a release leaves the box as it is", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = render_etc(ctx.root, ctx.key, nil, %{mode: :reprovision, join_token: nil})
+      refute File.exists?(Path.join(etc, "release.env"))
+
+      assert {out, 0} = install(etc, ctx.data)
+      refute out =~ "crew-box:"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.0"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+    end
+
     # Neither release has Cloud Hypervisor: root's half refuses the new
     # one before anything moves.
     test "a newer release without Cloud Hypervisor leaves the box as it is", ctx do
@@ -638,8 +653,18 @@ defmodule Crew.Boxes.FlatcarInstallTest do
   # an mv, ln, rm or sync: by a power cut (nothing after the step runs,
   # the script's cleanup included) or by the step failing. Either way
   # the box must be left on a pair that runs together, the release it had
-  # or the new one, and the next boot must finish the move.
+  # or the new one, and the next boot must finish the move. After a power
+  # cut, the next boot's Ignition may also be another one: one with an
+  # older release, the release the move started from, or none.
   describe "a move that stops part way" do
+    @stops [
+      failure: :same,
+      power_cut: :same,
+      power_cut: :older,
+      power_cut: :start,
+      power_cut: :none
+    ]
+
     @tag timeout: 300_000
     test "leaves the box on one pair or the other, and the next boot moves it", ctx do
       full = scenario(ctx, "full")
@@ -650,38 +675,47 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert length(steps) > 10
 
       problems =
-        for(n <- 1..length(steps), how <- [:power_cut, :failure], do: {n, how})
+        for(n <- 1..length(steps), {how, next} <- @stops, do: {n, how, next})
         |> Task.async_stream(&stop_at(ctx, &1),
           timeout: :infinity,
           max_concurrency: System.schedulers_online()
         )
         |> Enum.flat_map(fn
-          {:ok, :ok} -> []
-          {:ok, {{n, how}, why}} -> ["#{how} after step #{n} (#{Enum.at(steps, n - 1)}): #{why}"]
+          {:ok, :ok} ->
+            []
+
+          {:ok, {{n, how, next}, why}} ->
+            ["#{how} after step #{n} (#{Enum.at(steps, n - 1)}), then #{next}: #{why}"]
         end)
 
       assert problems == []
     end
   end
 
-  defp stop_at(ctx, {n, how}) do
-    sc = scenario(ctx, "#{how}-#{n}")
+  defp stop_at(ctx, {n, how, next}) do
+    sc = scenario(ctx, "#{how}-#{next}-#{n}")
     agent = firecracker_box(sc, "0.2.0")
     etc = reprovision_etc(sc)
     env = if how == :power_cut, do: "STUB_STOP_AT", else: "STUB_FAIL_AT"
     {_, status} = install(etc, sc.data, step_stubs(sc, [{env, "#{n}"}]).env)
+    offline = net_stubs(sc, List.duplicate("6", 200)).env
 
     # A power cut: the next boot runs this before the agent or root's
-    # half, and here the network isn't up.
-    status =
-      if how == :power_cut do
-        {_, status} = install(etc, sc.data, net_stubs(sc, List.duplicate("6", 200)).env)
-        status
-      else
-        status
-      end
+    # half, and here the network isn't up. Its Ignition is the same one,
+    # or one that moves nothing.
+    case {how, next} do
+      {:failure, :same} ->
+        runs_together(sc, agent, status)
 
-    runs_together(sc, agent, status)
+      {:power_cut, :same} ->
+        {_, status} = install(etc, sc.data, offline)
+        runs_together(sc, agent, status)
+
+      {:power_cut, next} ->
+        {out, status} = install(next_etc(sc, next), sc.data, offline)
+        assert status == 0, out
+        pair(sc, agent)
+    end
 
     # And the boot after that, with the network, finishes the move.
     assert {out, 0} = install(etc, sc.data)
@@ -709,29 +743,48 @@ defmodule Crew.Boxes.FlatcarInstallTest do
 
     :ok
   rescue
-    e in ExUnit.AssertionError -> {{n, how}, Exception.message(e)}
+    e in ExUnit.AssertionError -> {{n, how, next}, Exception.message(e)}
+  end
+
+  # The next boot's Ignition: an older release than the one the move
+  # started from, that release, or no release at all (a control plane
+  # with none for the arch).
+  defp next_etc(sc, :older), do: reprovision_etc(sc, release(sc.files, %{version: "0.1.0"}))
+  defp next_etc(sc, :start), do: reprovision_etc(sc, release(sc.files, %{version: "0.2.0"}))
+
+  defp next_etc(sc, :none),
+    do: render_etc(sc.root, sc.key, nil, %{mode: :reprovision, join_token: nil})
+
+  # The pair runs together, and the run's status says which it is: a
+  # move that failed, or one that finished.
+  defp runs_together(sc, agent, status) do
+    case pair(sc, agent) do
+      :old -> assert status != 0, "it didn't move, and didn't fail"
+      :new -> assert status == 0, "it moved, and failed"
+    end
   end
 
   # The links name one release, and what it needs is there: the release
-  # the box had (the move failed) or the new one.
-  defp runs_together(sc, agent, status) do
+  # the box had (:old) or the new one (:new).
+  defp pair(sc, agent) do
     root = Path.join(sc.data, "root")
 
     case {File.read_link(Path.join(agent, "current")), File.read_link(Path.join(root, "current"))} do
       {{:ok, "0.2.0"}, {:ok, "0.2.0"}} ->
-        assert status != 0, "it didn't move, and didn't fail"
         assert File.read!(Path.join(agent, "0.2.0/bin/crew_agent")) =~ "crew_agent 0.2.0"
         assert "firecracker" in File.ls!(Path.join(root, "0.2.0/bin"))
         assert File.read!(Path.join(agent, "env")) == @old_settings
+        :old
 
       {{:ok, "0.3.0"}, {:ok, "0.3.0"}} ->
-        assert status == 0, "it moved, and failed"
         assert File.read!(Path.join(agent, "0.3.0/bin/crew_agent")) =~ "crew_agent 0.3.0"
         assert "cloud-hypervisor" in File.ls!(Path.join(root, "0.3.0/bin"))
         # Its settings may still say firecracker, which it reads as
         # cloud-hypervisor.
         assert File.read!(Path.join(agent, "env")) =~
                  ~r/CREW_DRIVER=(firecracker|cloud-hypervisor)\n/
+
+        :new
 
       pair ->
         flunk("the box would start on agent and root #{inspect(pair)}")
