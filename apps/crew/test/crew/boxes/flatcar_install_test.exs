@@ -131,6 +131,10 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     assert agent |> File.ls!() |> Enum.sort() == ["0.3.0", "current", "env"]
     assert {out, 0} = install(etc, ctx.data)
     assert out =~ "the agent is installed (0.3.0)"
+
+    # The OS disk's record that its Ignition's release is applied: no
+    # later boot of this OS disk moves the box to it again.
+    assert File.read!(Path.join(etc, "release-applied")) == "0.3.0\n"
   end
 
   # What root runs comes from a tree the agent can't write (it owns
@@ -559,6 +563,30 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert File.read!(Path.join(agent, "env")) == @old_settings
     end
 
+    # Moved to 0.3.0, the box is taken back to 0.2.5, a Cloud Hypervisor
+    # release, by an update an admin allowed: both halves on 0.2.5, and
+    # root's floor still 0.3.0. The OS disk's release.env still says
+    # 0.3.0, at the floor, but it's been applied: the boot leaves the box.
+    test "doesn't undo a downgrade an admin allowed after the move", ctx do
+      agent = firecracker_box(ctx, "0.2.0")
+      etc = reprovision_etc(ctx)
+      assert {_, 0} = install(etc, ctx.data)
+
+      for half <- [agent, Path.join(ctx.data, "root")] do
+        File.cp_r!(Path.join(half, "0.3.0"), Path.join(half, "0.2.5"))
+        File.rm!(Path.join(half, "current"))
+        File.ln_s!("0.2.5", Path.join(half, "current"))
+      end
+
+      assert File.read!(Path.join(ctx.data, "root/version-floor")) == "0.3.0\n"
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "the agent is installed (0.2.5)"
+      refute out =~ "crew-box:"
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.5"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.2.5"
+    end
+
     # The floor is recorded before anything moves: a move that stopped
     # after it is the same release again at the next boot.
     test "moves to the release root's floor already names", ctx do
@@ -733,22 +761,31 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     # A power cut: the next boot runs this before the agent or root's
     # half, and here the network isn't up. Its Ignition is the same one,
     # or one that moves nothing.
-    case {how, next} do
-      {:failure, :same} ->
-        runs_together(sc, agent, status)
+    pair =
+      case {how, next} do
+        {:failure, :same} ->
+          runs_together(sc, agent, status)
 
-      {:power_cut, :same} ->
-        {_, status} = install(etc, sc.data, offline)
-        runs_together(sc, agent, status)
+        {:power_cut, :same} ->
+          {_, status} = install(etc, sc.data, offline)
+          runs_together(sc, agent, status)
 
-      {:power_cut, next} ->
-        {out, status} = install(next_etc(sc, next), sc.data, offline)
-        assert status == 0, out
-        pair(sc, agent)
-    end
+        {:power_cut, next} ->
+          {out, status} = install(next_etc(sc, next), sc.data, offline)
+          assert status == 0, out
+          pair(sc, agent)
+      end
 
-    # And the boot after that, with the network, finishes the move.
+    # Once the box is on the Ignition's release, a boot of the same OS
+    # disk has recorded it, a cut before that included.
+    if pair == :new and next == :same,
+      do: assert(File.read(Path.join(etc, "release-applied")) == {:ok, "0.3.0\n"})
+
+    # And the boot after that, with the network, finishes the move, or
+    # finds it finished and installs nothing again.
     assert {out, 0} = install(etc, sc.data)
+    if pair == :new, do: refute(out =~ "downloading", out)
+    assert File.read!(Path.join(etc, "release-applied")) == "0.3.0\n"
     assert File.read_link!(Path.join(agent, "current")) == "0.3.0", out
     assert File.read_link!(Path.join(sc.data, "root/current")) == "0.3.0"
 
@@ -792,6 +829,8 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       :old -> assert status != 0, "it didn't move, and didn't fail"
       :new -> assert status == 0, "it moved, and failed"
     end
+
+    pair(sc, agent)
   end
 
   # The links name one release, and what it needs is there: the release

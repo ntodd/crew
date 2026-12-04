@@ -7,6 +7,7 @@
 #
 # With an agent installed, it installs the release in release.env only
 # when that's newer than the agent's and not below root's floor, and
+# hasn't been applied on this OS disk yet (release-applied), and
 # otherwise does nothing. That's how a reprovision (a new OS disk, whose
 # Ignition brings a release) moves a box onto a release its old OS
 # disk's scripts couldn't install, a Firecracker box onto Cloud
@@ -104,18 +105,34 @@ CREW_JOIN_TOKEN=""
 # shellcheck source=/dev/null
 if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
 
-# A move needs the release to be newer than the agent's current one and
-# not below root's floor (lib.sh), which stays at the newest release
-# root installed when an admin allows a downgrade. One at the floor
-# moves: the floor is recorded before anything moves, so a move that
-# stopped part way is the same release again at the next boot.
+# release-applied: the release in release.env is on the box, recorded
+# beside it in /etc/crew-box, which a reprovision or a reimage replaces
+# along with it. From then on no boot of this OS disk moves the box to
+# it again, so an update an admin allowed back below it holds (root's
+# floor stays at the newest release). Recorded once agent/current has
+# moved, and by any run that finds the box on the release.env's release,
+# a move a power cut stopped in between included.
+applied="$etc/release-applied"
+release_applied() { [ -f "$applied" ] && [ "$(head -n 1 "$applied")" = "$CREW_VERSION" ]; }
+record_applied() {
+  (printf '%s\n' "$CREW_VERSION" > "$applied") 2>/dev/null ||
+    echo "couldn't record in $applied that the release.env's release is applied"
+}
+
+# A move needs the release to be newer than the agent's current one, not
+# below root's floor (lib.sh), which stays at the newest release root
+# installed when an admin allows a downgrade, and not applied already.
+# One at the floor moves: the floor is recorded before anything moves,
+# so a move that stopped part way is the same release again at the next
+# boot.
 from=""
 settings_only=""
 if [ -e "$agent/current" ]; then
   installed=$(readlink "$agent/current" || true)
   floor=$(version_floor "$root_dir" 2>/dev/null) || floor=$installed
-  if release_version "$installed" && release_version "$floor" && release_version "$CREW_VERSION" &&
-    version_before "$installed" "$CREW_VERSION" && ! version_before "$CREW_VERSION" "$floor"; then
+  if ! release_applied && release_version "$installed" && release_version "$floor" &&
+    release_version "$CREW_VERSION" && version_before "$installed" "$CREW_VERSION" &&
+    ! version_before "$CREW_VERSION" "$floor"; then
     from=$installed
   else
     release_version "$installed" || installed="not a release"
@@ -128,6 +145,7 @@ if [ -e "$agent/current" ]; then
     # from before it (all the control plane had), whose agent knows no
     # cloud-hypervisor driver.
     [ "$installed" = "$CREW_VERSION" ] || exit 0
+    record_applied
     if ! root_release "$root_dir" "$installed" || [ ! -x "$root_dir/$installed/bin/cloud-hypervisor" ]; then
       exit 0
     fi
@@ -335,6 +353,7 @@ sync
 relink "$agent" current "$CREW_VERSION"
 # Left behind, the next run drops it: agent/current is past its "from".
 rm -f "$moving" || true
+record_applied
 if [ -n "$from" ] && ! put_settings; then
   say "couldn't set CREW_DRIVER=cloud-hypervisor in the agent's settings; the next boot tries again"
 fi
