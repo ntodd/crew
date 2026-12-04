@@ -56,8 +56,16 @@ defmodule Crew.Agents.Updates do
   @doc "The release target of a box's agent, from its join; nil before one."
   def target(%Box{os: os, arch: arch}), do: Releases.target(os, arch)
 
-  @doc "The version a box should run: its pin, or the newest for its target."
-  def target_version(%Box{desired_agent_version: pinned}) when is_binary(pinned), do: pinned
+  @doc """
+  The version a box should run: its pin, or the newest for its target.
+  Not a pin while the box's move to Cloud Hypervisor waits for an admin
+  (`Crew.Boxes.Box.moved_to_cloud_hypervisor?/1`): one set while it ran
+  Firecracker names a release without Cloud Hypervisor, which its agent
+  refuses, and accepting the move clears it.
+  """
+  def target_version(%Box{desired_agent_version: pinned} = box) when is_binary(pinned) do
+    if pin_holds?(box), do: pinned, else: target_version(%{box | desired_agent_version: nil})
+  end
 
   def target_version(%Box{} = box) do
     case target(box) do
@@ -321,13 +329,15 @@ defmodule Crew.Agents.Updates do
 
     %{
       version: version,
-      pinned: is_binary(box.desired_agent_version),
+      pinned: is_binary(box.desired_agent_version) and pin_holds?(box),
       target: target(box),
       state: state(box, version, last),
       last: last,
       error: if(last && last.status == "failed", do: last.error)
     }
   end
+
+  defp pin_holds?(box), do: not Box.moved_to_cloud_hypervisor?(box)
 
   defp state(_box, _version, %Operation{status: "dispatched"}), do: :updating
   defp state(_box, _version, %Operation{status: "running"}), do: :restarting

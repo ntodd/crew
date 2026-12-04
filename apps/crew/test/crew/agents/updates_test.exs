@@ -362,6 +362,35 @@ defmodule Crew.Agents.UpdatesTest do
                Boxes.pin_agent_version(ctx.admin, box, "0.2.0")
     end
 
+    # A pin from before the move (an older control plane let one be set on
+    # a Firecracker box) names a release without Cloud Hypervisor, which
+    # the moved box's agent downloads and refuses: twice, and the box is
+    # blocked on it. Accepting the move clears it; until then it doesn't
+    # hold, and the box follows the newest.
+    test "follows the newest, not a pin from before its move, until it's accepted", ctx do
+      register(ctx, "0.1.5", "linux-arm64")
+
+      box =
+        ctx.box
+        |> Ecto.Changeset.change(
+          desired_agent_version: "0.1.5",
+          capabilities: capabilities(driver: "cloud-hypervisor"),
+          needs_approval: true
+        )
+        |> Repo.update!()
+
+      box = rejoin(box, "0.2.0")
+      Updates.sweep()
+      refute_receive {:dispatch, _}, 50
+      assert Repo.all(Operation) == []
+      assert %{state: :current, version: "0.2.0", pinned: false} = Updates.status(box)
+
+      {:ok, box} = Boxes.approve_capabilities(ctx.admin, box, Boxes.report_digest(box))
+      assert is_nil(box.desired_agent_version)
+      Updates.sweep()
+      refute_receive {:dispatch, _}, 50
+    end
+
     test "is one by its pinned driver before it has reported", ctx do
       box = ctx.box |> Ecto.Changeset.change(capabilities: nil) |> Repo.update!()
       assert Crew.Boxes.Box.firecracker?(box)
