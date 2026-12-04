@@ -4,7 +4,8 @@ defmodule Crew.AgentReleaseFixtures do
   as CI publishes them: `crew-<component>-<version>-<target>.tar.gz`,
   each with its `.sha256` and `.sig`. The tarballs are tiny but real:
   the agent's has stand-ins for `bin/crew_agent`, `bin/crew-vmctl`,
-  `bin/jailer` and `bin/firecracker`, and crew-vmctl's real `etc/`
+  `bin/cloud-hypervisor`, and the `bin/jailer` and `bin/firecracker`
+  releases still carry, and crew-vmctl's real `etc/`
   (`native/crew-vmctl/etc`: the ruleset and the units); the cache's has
   `bin/crew_cache`.
   """
@@ -51,6 +52,7 @@ defmodule Crew.AgentReleaseFixtures do
     [
       {"bin/crew_agent", "#!/bin/sh\necho crew_agent #{version}\n"},
       {"bin/crew-vmctl", "#!/bin/sh\necho crew-vmctl #{version}\n"},
+      {"bin/cloud-hypervisor", "#!/bin/sh\necho cloud-hypervisor\n"},
       {"bin/jailer", "#!/bin/sh\necho jailer\n"},
       {"bin/firecracker", "#!/bin/sh\necho firecracker\n"},
       {"etc/nft.conf", File.read!(Path.join(@vmctl_etc, "nft.conf"))},
@@ -72,10 +74,9 @@ defmodule Crew.AgentReleaseFixtures do
 
     for component <- Keyword.get(opts, :components, ["agent", "cache"]), into: %{} do
       entries =
-        case {component, target} do
-          {"agent", "linux-" <> _} -> [{"bin/cloud-hypervisor", "VMM"} | agent_entries(version)]
-          {"agent", _} -> agent_entries(version)
-          {"cache", _} -> cache_entries(version)
+        case component do
+          "agent" -> agent_entries(version)
+          "cache" -> cache_entries(version)
         end
 
       bytes = tarball(entries)

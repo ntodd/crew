@@ -62,13 +62,17 @@ type Sys interface {
 
 // Server answers requests.
 type Server struct {
-	Paths           Paths
-	Net             VMNet
-	Sys             Sys
-	Now             func() time.Time
-	Version         string
-	CloudHypervisor bool // selected by the root-owned helper unit
+	Paths   Paths
+	Net     VMNet
+	Sys     Sys
+	Now     func() time.Time
+	Version string
 }
+
+// SharedHost is whether this host is shared (SharedHostMarker): it
+// decides the firewall's variant and whether Crew may reboot the host,
+// never the VMM, which is Cloud Hypervisor on every box.
+func (s *Server) SharedHost() bool { return s.Sys.Exists(SharedHostMarker) }
 
 // Response is the one line written back.
 type Response struct {
@@ -93,12 +97,14 @@ type VMStatus struct {
 }
 
 // Info is what the agent reports as driver_version and checks against
-// §11.3's requirements.
+// §11.3's requirements, and whether it may offer box.restart: Crew
+// reboots a box that's its own, never a shared host.
 type Info struct {
 	Vmctl        string `json:"vmctl"`
-	Firecracker  string `json:"firecracker"`
+	Firecracker  string `json:"firecracker,omitempty"` // no longer filled in: every box runs Cloud Hypervisor
 	CloudVersion string `json:"cloud-hypervisor,omitempty"`
 	Systemd      int    `json:"systemd"`
+	CanReboot    bool   `json:"can_reboot"`
 }
 
 const (
@@ -157,7 +163,7 @@ func (s *Server) handle(ctx context.Context, r Request, peer Peer) (Response, er
 	case "site4":
 		return Response{}, s.RefreshSite4(ctx)
 	case "reboot":
-		if s.CloudHypervisor {
+		if s.SharedHost() {
 			return Response{}, fail(ErrBadRequest, "host reboot is managed by the shared host operator")
 		}
 		return s.reboot(ctx, r.BootID, r.IsForce())
@@ -210,11 +216,7 @@ func (s *Server) start(ctx context.Context, vmID string, peer Peer) (Response, e
 	if err := s.prepareJail(Jail{VM: vm, Config: cfg, Owner: peer}); err != nil {
 		return Response{}, err
 	}
-	argv := SystemdRunArgv(vm, s.Paths, now)
-	if s.CloudHypervisor {
-		argv = cloudUnit(vm, s.Paths, now)
-	}
-	if _, err := s.Sys.Run(ctx, nil, argv...); err != nil {
+	if _, err := s.Sys.Run(ctx, nil, cloudUnit(vm, s.Paths, now)...); err != nil {
 		return Response{}, fail(ErrFailed, "systemd-run: %v", err)
 	}
 	st, err = s.status(ctx, vmID)
@@ -538,7 +540,7 @@ func (s *Server) verifyRuleset(ctx context.Context) error {
 	if err != nil {
 		return fail(ErrNftMismatch, "%v", err)
 	}
-	if s.Sys.Exists(NativeWorkerMarker) {
+	if s.SharedHost() {
 		ref.Mangle, err = ruleset.WithHostPolicies(ref.Mangle, string(mangle))
 		if err != nil {
 			return fail(ErrNftMismatch, "%v", err)
@@ -560,7 +562,7 @@ func loadMangle(ctx context.Context, sys Sys) error {
 		return err
 	}
 	build := ruleset.MangleScript
-	if sys.Exists(NativeWorkerMarker) {
+	if sys.Exists(SharedHostMarker) {
 		build = ruleset.SharedMangleScript
 	}
 	script, err := build(etc.ConnlimitRules, string(current))
@@ -668,18 +670,10 @@ func (s *Server) reboot(ctx context.Context, bootID string, force bool) (Respons
 	return Response{}, err
 }
 
-var versionRe = regexp.MustCompile(`v?(\d+\.\d+\.\d+)`)
-
 func (s *Server) info(ctx context.Context) *Info {
-	i := &Info{Vmctl: s.Version}
-	if s.CloudHypervisor {
-		if out, err := s.Sys.Run(ctx, nil, s.Paths.bin("cloud-hypervisor"), "--version"); err == nil {
-			i.CloudVersion = strings.TrimPrefix(firstLine(out), "cloud-hypervisor ")
-		}
-	} else if out, err := s.Sys.Run(ctx, nil, s.Paths.Firecracker(), "--version"); err == nil {
-		if m := versionRe.FindStringSubmatch(firstLine(out)); m != nil {
-			i.Firecracker = m[1]
-		}
+	i := &Info{Vmctl: s.Version, CanReboot: !s.SharedHost()}
+	if out, err := s.Sys.Run(ctx, nil, s.Paths.bin("cloud-hypervisor"), "--version"); err == nil {
+		i.CloudVersion = strings.TrimPrefix(firstLine(out), "cloud-hypervisor ")
 	}
 	if out, err := s.Sys.Run(ctx, nil, "systemctl", "--version"); err == nil {
 		f := strings.Fields(firstLine(out))

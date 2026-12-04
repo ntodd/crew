@@ -1,4 +1,6 @@
-// Command crew-vmctl is the Firecracker box's root helper (spec §10.8).
+// Command crew-vmctl is a Linux box's root helper (spec §10.8). Every
+// box runs its VMs under Cloud Hypervisor; /etc/crew-box/native-worker
+// marks a shared host (vmctl.SharedHostMarker).
 //
 //	crew-vmctl serve           one request on stdin (crew-vmctl@.service, socket-activated)
 //	crew-vmctl exited <vm_id>  a VM unit's ExecStopPost: record how it ended
@@ -67,7 +69,7 @@ func main() {
 	}
 	paths := vmctl.Paths{Data: *data}
 	sys := vmctl.NewSys(paths)
-	srv := &vmctl.Server{Paths: paths, Net: net, Sys: sys, Now: time.Now, Version: version, CloudHypervisor: sys.Exists(vmctl.NativeWorkerMarker)}
+	srv := &vmctl.Server{Paths: paths, Net: net, Sys: sys, Now: time.Now, Version: version}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	args := fs.Args()
 

@@ -191,13 +191,17 @@ func TestLeaseIDs(t *testing.T) {
 	}
 }
 
-func TestNativeForwarding(t *testing.T) {
+func TestSharedHostForwarding(t *testing.T) {
+	// crew-worker-enroll (packaging/debian/enroll.py) writes it.
+	if SharedHostMarker != "/etc/crew-box/native-worker" {
+		t.Fatalf("the marker moved: %s", SharedHostMarker)
+	}
 	sys := newFake()
 	original, err := networkScript(sys, "eth0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sys.exists["/etc/crew-box/native-worker"] = true
+	sys.exists[SharedHostMarker] = true
 	shared, err := networkScript(sys, "eth0")
 	if err != nil {
 		t.Fatal(err)

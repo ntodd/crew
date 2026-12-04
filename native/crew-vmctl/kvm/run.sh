@@ -1,11 +1,16 @@
 #!/bin/sh
 # Runs the agent's :kvm suite (apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs)
-# on this Linux host: real Firecracker VMs through crew-vmctl, as a box runs them.
+# on this Linux host: real Cloud Hypervisor VMs through crew-vmctl, as a box runs them.
 #
-#   sudo CREW_REAL_IMAGE_DIR=<dir> native/crew-vmctl/kvm/run.sh [--keep] [--conformance]
+#   sudo CREW_REAL_IMAGE_DIR=<dir> native/crew-vmctl/kvm/run.sh [--keep] [--conformance] [--shared-host]
 #
 # CREW_REAL_IMAGE_DIR holds the guest image: `Image` (arm64) or `kernel`, and
 # `rootfs.ext4`. On /srv/crew's filesystem it's reflinked, not copied.
+#
+# Every box runs Cloud Hypervisor, and crew-vmctl starts nothing else, so
+# this does too, on x86_64 or aarch64: the pinned build for this arch
+# (packaging/release/fetch-cloud-hypervisor.sh). Firecracker isn't
+# fetched: a box's root/ no longer has it (lib.sh's root_half).
 #
 # --conformance runs the driver conformance suite (spec §11.6,
 # apps/crew_agent/test/conformance/) instead of the :kvm suite, with
@@ -13,18 +18,20 @@
 # the conformance check (images/guest/conformance). These pass through:
 # CREW_CONFORMANCE_TARGETS, CREW_CONFORMANCE_EGRESS, CREW_CONFORMANCE_KIND,
 # CREW_CONFORMANCE_STARTS, and CREW_CONFORMANCE_ONLY (a test name, for
-# `mix test --only test:<name>`).
+# `mix test --only test:<name>`). --cloud-hypervisor, from when only the
+# conformance suite ran on it, is the same.
 #
-# --cloud-hypervisor runs the conformance suite on Cloud Hypervisor, as a
-# native worker runs it, on x86_64 or aarch64: the pinned build for this
-# arch (packaging/release/fetch-cloud-hypervisor.sh) in place of Firecracker.
-# It needs a disposable host and refuses --keep.
+# The host is a Flatcar box by default: Crew's alone, so crew-vmctl loads
+# the Crew-only ruleset and may reboot it. --shared-host makes it a native
+# worker's shared host for the run (/etc/crew-box/native-worker, crew-vmctl's
+# marker): the host keeps its own forwarding and mangle policies, and
+# crew-vmctl refuses reboot. That needs a disposable host (no /etc/crew-box,
+# no Crew tables, links or units) and refuses --keep.
 #
 # From a checkout of this repo, it:
 #   1. checks the host: root, /dev/kvm, systemd, nft, iptables-nft, ip, and
 #      /srv/crew an XFS that isn't a real box's (no agent/ or root/ but this script's);
-#   2. downloads the pinned Firecracker (../firecracker.env), or Cloud Hypervisor,
-#      for this arch and checks its SHA-256;
+#   2. downloads the pinned Cloud Hypervisor for this arch and checks its SHA-256;
 #   3. builds crew-vmctl (vendored, with no network);
 #   4. lays out /srv/crew/root/<version>/{bin,etc} and root/current as a box has them,
 #      checks the units in one boot transaction (systemd-analyze verify),
@@ -51,14 +58,15 @@ work=/var/lib/crew-kvm
 marker=$data/.crew-kvm-test
 units="crew-vmctl.socket crew-vmctl@.service crew-net.service crew-net-site4.service crew-net-site4.timer"
 docker_sock=/run/crew-kvm-docker.sock
+shared_marker=/etc/crew-box/native-worker
 keep=0
 conformance=0
-driver=firecracker
+shared=0
 for arg in "$@"; do
   case $arg in
     --keep) keep=1 ;;
-    --conformance) conformance=1 ;;
-    --cloud-hypervisor) driver=cloud-hypervisor; conformance=1 ;;
+    --conformance | --cloud-hypervisor) conformance=1 ;;
+    --shared-host) shared=1 ;;
     *) echo "kvm: unknown argument $arg" >&2 && exit 64 ;;
   esac
 done
@@ -94,8 +102,8 @@ case $image/ in
     die "keep the image out of $data/{agent,root,vms,images,jail}"
     ;;
 esac
-[ ! -e /etc/crew-box/native-worker ] || die "this is an enrolled native worker"
-if [ "$driver" = cloud-hypervisor ]; then
+[ ! -e "$shared_marker" ] || die "this is an enrolled native worker"
+if [ "$shared" = 1 ]; then
   for path in "$data/agent" "$data/root" "$data/images" "$data/vms" "$data/jail" "$data/vmctl" /run/crew "$marker"; do
     [ ! -e "$path" ] || die "$path already exists; use a clean test host"
   done
@@ -112,7 +120,7 @@ if [ "$driver" = cloud-hypervisor ]; then
     die "a Crew network interface is already present"
   fi
   [ ! -e /etc/crew-box ] || die "use a disposable host without /etc/crew-box"
-  [ "$keep" = 0 ] || die "--keep is unavailable for the native worker test"
+  [ "$keep" = 0 ] || die "--keep is unavailable with --shared-host"
 fi
 touch "$marker"
 mkdir -p "$work"
@@ -131,8 +139,10 @@ dock() { DOCKER_HOST=unix://$docker_sock docker "$@"; }
 # shellcheck disable=SC2329 # the EXIT trap's
 teardown() {
   status=$?
-  if [ "$driver" = cloud-hypervisor ] && [ -f /etc/crew-box/native-worker ]; then
-    rm -f /etc/crew-box/native-worker; rmdir /etc/crew-box || true
+  # The marker and /etc/crew-box are this run's: --shared-host refused a
+  # host that had /etc/crew-box.
+  if [ "$shared" = 1 ] && [ -f "$shared_marker" ]; then
+    rm -f "$shared_marker"; rmdir /etc/crew-box || true
   fi
   [ "$conformance" = 0 ] || "$here/cache.sh" down --if-ours || true
   if [ "$keep" = 0 ]; then
@@ -175,14 +185,13 @@ if [ "$native" = 0 ]; then
   done
 fi
 
-# -- 2. Firecracker ---------------------------------------------------------------
+# -- 2. Cloud Hypervisor -------------------------------------------------------------
 
-if [ "$driver" = cloud-hypervisor ]; then
-  "$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor" "$(uname -m)"
+"$repo/packaging/release/fetch-cloud-hypervisor.sh" "$work/cloud-hypervisor" "$(uname -m)"
+if [ "$shared" = 1 ]; then
+  say "a shared host for the run: $shared_marker"
   mkdir -m0700 /etc/crew-box
-  touch /etc/crew-box/native-worker
-else
-  "$vmctl_src/fetch-firecracker.sh" "$work/firecracker" "$(uname -m)"
+  touch "$shared_marker"
 fi
 
 # -- 3. crew-vmctl ------------------------------------------------------------------
@@ -226,12 +235,7 @@ project 10 jail
 project 12 agent
 project 12 images
 say "project quotas: vms/ and jail/ in 10, agent/ and images/ in 12"
-install -m 0755 "$work/bin/crew-vmctl" "$release/bin/"
-if [ "$driver" = cloud-hypervisor ]; then
-  install -m0755 "$work/cloud-hypervisor" "$release/bin/"
-else
-  install -m0755 "$work/firecracker/firecracker" "$work/firecracker/jailer" "$release/bin/"
-fi
+install -m 0755 "$work/bin/crew-vmctl" "$work/cloud-hypervisor" "$release/bin/"
 cp "$vmctl_src/etc/nft.conf" "$vmctl_src/etc/connlimit.rules" "$release/etc/"
 cp "$vmctl_src/etc/systemd/"* "$release/etc/systemd/"
 ln -sfn kvm-test "$data/root/current"
@@ -268,7 +272,7 @@ only=kvm
 if [ "$conformance" = 1 ]; then
   # Item 4's cache, on 10.199.0.1 as a box's (crew0 is crew-net's now).
   "$here/cache.sh" up
-  export CREW_CONFORMANCE_DRIVER="$driver" CREW_CONFORMANCE_CACHE_MGMT=http://127.0.0.1:7780
+  export CREW_CONFORMANCE_DRIVER=cloud-hypervisor CREW_CONFORMANCE_CACHE_MGMT=http://127.0.0.1:7780
   CREW_CONFORMANCE_CACHE_TOKEN=$(cat "$work/cache.token")
   export CREW_CONFORMANCE_CACHE_TOKEN
   paths=test/conformance

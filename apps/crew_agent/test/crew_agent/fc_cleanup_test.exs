@@ -19,11 +19,11 @@ defmodule CrewAgent.FirecrackerCleanupTest do
     root = "#{tmp}/cfcc#{System.unique_integer([:positive])}"
     data = Path.join(root, "data")
     File.mkdir_p!(Path.join(data, "vms"))
-    File.mkdir_p!(Path.join(root, "sys/fs/cgroup/system.slice"))
+    File.mkdir_p!(Path.join(root, "sys/fs/cgroup/crew.slice/crew-jobs.slice"))
 
     config = %{
       base
-      | driver: "firecracker",
+      | driver: "cloud-hypervisor",
         data_dir: data,
         vmctl_socket: Path.join(root, "vmctl.sock"),
         sys: Path.join(root, "sys")
@@ -38,7 +38,10 @@ defmodule CrewAgent.FirecrackerCleanupTest do
     image_id = CrewProtocol.uuid7()
     image = Path.join([data, "images", image_id])
     File.mkdir_p!(image)
-    for f <- ["kernel", "rootfs.ext4", "ready"], do: File.write!(Path.join(image, f), "")
+    # A kernel with a PVH entry, which an x86-64 box needs to call the
+    # image ready (CrewAgent.Images.usable/2).
+    File.write!(Path.join(image, "kernel"), CrewAgent.ElfFixtures.kernel())
+    for f <- ["rootfs.ext4", "ready"], do: File.write!(Path.join(image, f), "")
 
     {:ok, jails} = Agent.start_link(fn -> [] end)
     # crew-vmctl's cleanup fails until the test says otherwise.
@@ -166,7 +169,12 @@ defmodule CrewAgent.FirecrackerCleanupTest do
   end
 
   defp cgroup(ctx, vm_id),
-    do: Path.join([ctx.root, "sys/fs/cgroup/system.slice", "crew-vm-#{vm_id}.service"])
+    do:
+      Path.join([
+        ctx.root,
+        "sys/fs/cgroup/crew.slice/crew-jobs.slice",
+        "crew-vm-#{vm_id}.service"
+      ])
 
   defp start(ctx) do
     cmd =
@@ -506,6 +514,58 @@ defmodule CrewAgent.FirecrackerCleanupTest do
     assert free?(5031)
     Cleanup.reserve_leases()
     assert free?(5031)
+  end
+
+  # A Flatcar box moves from Firecracker to Cloud Hypervisor by a
+  # reprovision, which reboots it. The new agent starts on a data disk
+  # with what the old one left: VMs the reboot ended (vm.json and
+  # guest.json, no exit record, no unit), their jails as jailer laid them
+  # out, and a jail whose VM's directory was swept. crew-vmctl's cleanup
+  # removes a jailer's jail like its own (TestRemoveJailTakesAFirecrackerJail).
+  test "what a reprovision from Firecracker left is finished, cleaned up and its leases freed",
+       ctx do
+    ended = vm_record(ctx, 5040, [])
+    dir = Config.vm_dir(ctx.config, ended)
+    for f <- ["rootfs.ext4", "kernel", "fc.json"], do: File.write!(Path.join(dir, f), "")
+
+    File.write!(
+      Path.join(dir, "guest.json"),
+      Jason.encode!(%{
+        "token_sha256" => Base.encode64(:crypto.hash(:sha256, "token")),
+        "lease_index" => 5040,
+        "epoch" => "0123456789abcdef",
+        "log_n" => 3,
+        "log_seq" => 3,
+        "payload_fetched" => true,
+        "states" => ["booted", "runner_listening"]
+      })
+    )
+
+    swept = CrewProtocol.uuid7()
+
+    Agent.update(ctx.jails, fn _ ->
+      [%{"vm_id" => ended, "lease_index" => 5040}, %{"vm_id" => swept, "lease_index" => 5041}]
+    end)
+
+    :counters.put(ctx.works, 1, 1)
+    start_supervised!({Janitor, name: nil, every_ms: 60_000})
+
+    exited = await("vm.exited", &(&1.vm_id == ended), 10_000)
+    assert exited.payload.cleanup == "ok"
+    assert exited.payload.exit_status == 0
+    assert File.exists?(Path.join(dir, "exited.json"))
+    for f <- ["rootfs.ext4", "kernel", "fc.json"], do: refute(File.exists?(Path.join(dir, f)), f)
+    refute Cleanup.pending?(ctx.config, ended)
+
+    messages = flush()
+    cleaned = for {:cleanup, id} <- messages, do: id
+    assert ended in cleaned and swept in cleaned
+    # Nothing ran: no unit was started, and none needed stopping.
+    verbs = for {:vmctl, %{"verb" => verb}} <- messages, do: verb
+    assert "list" in verbs and "status" in verbs
+    refute "start" in verbs or "stop" in verbs
+    assert free?(5040)
+    assert free?(5041)
   end
 
   test "the janitor retries pending cleanups until they work", ctx do

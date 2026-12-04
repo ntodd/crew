@@ -35,6 +35,16 @@ release_version() {
   one_line "$1" '[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-[0-9A-Za-z.]{1,32})?'
 }
 
+# box_target: the release target this machine runs (linux-amd64 or
+# linux-arm64), or "unknown".
+box_target() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo linux-amd64 ;;
+    aarch64 | arm64) echo linux-arm64 ;;
+    *) echo unknown ;;
+  esac
+}
+
 # Order release versions by their numeric core and SemVer prerelease identifiers.
 version_before() {
   LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN {
@@ -56,17 +66,25 @@ version_before() {
   }'
 }
 
+# version_floor <root dir>: prints the newest release root has installed,
+# below which it installs nothing without an administrator's say-so
+# (record_version_floor). Boxes from before the floor start at the
+# version their root-owned current link names. Fails when root has
+# installed nothing.
+version_floor() {
+  if [ -f "$1/version-floor" ]; then
+    cat "$1/version-floor"
+  elif [ -L "$1/current" ]; then
+    readlink "$1/current"
+  else
+    return 1
+  fi
+}
+
 # Called only after verifying both release archives, before changing root/current.
-# Existing boxes start at the version their root-owned current link names.
 record_version_floor() {
   _floor_file="$1/version-floor"
-  if [ -f "$_floor_file" ]; then
-    _floor=$(cat "$_floor_file")
-  elif [ -L "$1/current" ]; then
-    _floor=$(readlink "$1/current")
-  else
-    _floor=$2
-  fi
+  _floor=$(version_floor "$1") || _floor=$2
   release_version "$_floor" || return 1
   if version_before "$2" "$_floor"; then
     [ "$(cat "$3/allow-downgrade" 2>/dev/null)" = "$2" ] || return 1
@@ -75,6 +93,22 @@ record_version_floor() {
     _floor=$2
   fi
   printf '%s\n' "$_floor" > "$_floor_file.new" && mv -f "$_floor_file.new" "$_floor_file"
+}
+
+# write_applied <etc dir> <version>: records in <etc>/release-applied
+# that release.env's release, <version>, is applied (agent-install.sh).
+# Written beside it and renamed into place, so a torn write never reads
+# as one, and synced before the caller goes on: it's on the OS disk, a
+# filesystem apart from the data disk's links, which may be on the disk
+# already. Fails, leaving none, when it can't be written.
+write_applied() {
+  if (printf '%s\n' "$2" > "$1/release-applied.new") 2>/dev/null &&
+    mv -f "$1/release-applied.new" "$1/release-applied" 2>/dev/null; then
+    sync
+    return
+  fi
+  rm -f "$1/release-applied.new" 2>/dev/null || true
+  return 1
 }
 
 # exact_link <path>: sets $link to the link's target exactly. $(readlink)
@@ -123,17 +157,16 @@ check_release() {
 root_units="crew-vmctl.socket crew-vmctl@.service crew-net.service crew-net-site4.service crew-net-site4.timer"
 
 # root_half <release> <out>: what root runs, copied out of an unpacked
-# agent tarball: crew-vmctl, jailer and Firecracker, the ruleset, and
-# crew-vmctl's units pointed at /srv/crew/root/current. Fails, saying why
-# in $why, when the release lacks any of it or a unit would run anything
-# from the agent's directory.
+# agent tarball: crew-vmctl and Cloud Hypervisor (every Linux box's VMM;
+# the Firecracker and jailer a release may still carry stay behind), the
+# ruleset, and crew-vmctl's units pointed at /srv/crew/root/current.
+# Fails, saying why in $why, when the release lacks any of it, a unit
+# would run anything from the agent's directory, or a step fails: the
+# callers run it as `root_half ... || fail`, where set -e stops nothing
+# inside it, so every step is checked here.
 # shellcheck disable=SC2034 # $why is for the scripts that source this
 root_half() {
-  if [ -f "${CREW_BOX_ETC:-/etc/crew-box}/native-worker" ]; then
-    bins="crew-vmctl cloud-hypervisor"
-  else
-    bins="crew-vmctl jailer firecracker"
-  fi
+  bins="crew-vmctl cloud-hypervisor"
   for b in crew_agent $bins; do
     if [ ! -x "$1/bin/$b" ]; then
       why="the release has no bin/$b"
@@ -152,28 +185,61 @@ root_half() {
       return 1
     fi
   done
-  mkdir -p "$2/bin" "$2/etc/systemd"
+  if ! mkdir -p "$2/bin" "$2/etc/systemd"; then
+    why="couldn't make root's half in $2"
+    return 1
+  fi
   for b in $bins; do
-    cp "$1/bin/$b" "$2/bin/$b"
-    chmod 0755 "$2/bin/$b"
-  done
-  cp "$1/etc/nft.conf" "$1/etc/connlimit.rules" "$2/etc/"
-  for u in $root_units; do
-    sed 's|/srv/crew/agent/current/bin/|/srv/crew/root/current/bin/|g' "$1/etc/systemd/$u" > "$2/etc/systemd/$u"
-    if grep -q '/srv/crew/agent/' "$2/etc/systemd/$u"; then
-      why="the release's $u takes something from the agent's directory, which root mustn't"
+    if ! cp "$1/bin/$b" "$2/bin/$b" || ! chmod 0755 "$2/bin/$b"; then
+      why="couldn't copy bin/$b into root's half"
       return 1
     fi
   done
+  if ! cp "$1/etc/nft.conf" "$1/etc/connlimit.rules" "$2/etc/"; then
+    why="couldn't copy the ruleset into root's half"
+    return 1
+  fi
+  for u in $root_units; do
+    if ! sed 's|/srv/crew/agent/current/bin/|/srv/crew/root/current/bin/|g' \
+      "$1/etc/systemd/$u" > "$2/etc/systemd/$u"; then
+      why="couldn't copy etc/systemd/$u into root's half"
+      return 1
+    fi
+    # 0 is a match, 1 none; anything else is grep failing, which is no
+    # answer.
+    _found=0
+    grep -q '/srv/crew/agent/' "$2/etc/systemd/$u" || _found=$?
+    case $_found in
+      0)
+        why="the release's $u takes something from the agent's directory, which root mustn't"
+        return 1
+        ;;
+      1) ;;
+      *)
+        why="couldn't check root's etc/systemd/$u"
+        return 1
+        ;;
+    esac
+  done
 }
+
+# replace <from> <to>: renames <from> onto the name <to> itself, in one
+# rename: a link there is replaced, never followed, and a directory
+# there is an error, never moved into.
+if mv --version >/dev/null 2>&1; then
+  replace() { mv -fT "$1" "$2"; }
+else
+  # BSD mv (the control plane's tests on a Mac) has no -T; its -h renames
+  # over a link to a directory, and only a directory itself is left.
+  replace() {
+    if [ -d "$2" ] && [ ! -L "$2" ]; then return 1; fi
+    mv -fh "$1" "$2"
+  }
+fi
 
 # relink <dir> <name> <target>: points <dir>/<name> at <target> with a new
 # link renamed over the old one, so it always exists.
 relink() {
   ln -sfn "$3" "$1/.$2.new"
-  if ! mv -Tf "$1/.$2.new" "$1/$2" 2>/dev/null; then
-    # BSD mv (the control plane's tests on a Mac) has no -T.
-    rm -f "$1/$2"
-    mv -f "$1/.$2.new" "$1/$2"
-  fi
+  replace "$1/.$2.new" "$1/$2"
 }

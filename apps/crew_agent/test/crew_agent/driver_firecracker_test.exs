@@ -31,9 +31,11 @@ defmodule CrewAgent.Driver.FirecrackerTest do
       File.write!(Path.join(root, path), body)
     end
 
+    # A Flatcar box: Cloud Hypervisor, with no native worker's budget.
     config = %{
       base
-      | driver: "firecracker",
+      | driver: "cloud-hypervisor",
+        worker: %{vcpus: nil, memory_mib: nil},
         data_dir: data,
         vmctl_socket: Path.join(root, "vmctl.sock"),
         sys: Path.join(root, "sys"),
@@ -98,7 +100,13 @@ defmodule CrewAgent.Driver.FirecrackerTest do
   end
 
   defp cgroup(ctx, vm_id, files) do
-    dir = Path.join([ctx.root, "sys/fs/cgroup/system.slice", "crew-vm-#{vm_id}.service"])
+    dir =
+      Path.join([
+        ctx.root,
+        "sys/fs/cgroup/crew.slice/crew-jobs.slice",
+        "crew-vm-#{vm_id}.service"
+      ])
+
     File.mkdir_p!(dir)
     for {name, body} <- files, do: File.write!(Path.join(dir, name), body)
     dir
@@ -376,7 +384,12 @@ defmodule CrewAgent.Driver.FirecrackerTest do
         %{"verb" => "info"} ->
           %{
             "ok" => true,
-            "info" => %{"vmctl" => "0.1.0", "firecracker" => "1.17.0", "systemd" => systemd}
+            "info" => %{
+              "vmctl" => "0.1.0",
+              "cloud-hypervisor" => "v54.1.0",
+              "systemd" => systemd,
+              "can_reboot" => true
+            }
           }
 
         %{"verb" => "nft-verify"} ->
@@ -388,13 +401,14 @@ defmodule CrewAgent.Driver.FirecrackerTest do
       vmctl(ctx, healthy())
       {:ok, caps} = Firecracker.capabilities()
 
-      assert caps.driver == "firecracker"
-      assert caps.driver_version == "firecracker 1.17.0, crew-vmctl 0.1.0"
+      assert caps.driver == "cloud-hypervisor"
+      assert caps.driver_version == "cloud-hypervisor v54.1.0, crew-vmctl 0.1.0"
       assert caps.vcpus == 8
       assert caps.memory_mib == 16_000
       assert caps.max_vcpus_per_vm == 8
-      assert caps.max_memory_mib_per_vm == 16_000 - 2048 - 800
-      assert caps.vmm_overhead_mib == 64
+      # Placement keeps 2048 + 800 for the host; 13,039 + 48 + 65 is the rest.
+      assert caps.max_memory_mib_per_vm == 13_039
+      assert caps.vmm_overhead_mib == 48
       assert caps.vm_area_mib > 0
       assert caps.firewall_ok
       assert caps.guest_arch in ["arm64", "x64"]
@@ -403,9 +417,48 @@ defmodule CrewAgent.Driver.FirecrackerTest do
       assert {:ok, _} = CrewProtocol.Event.new("box.capabilities", caps)
     end
 
-    # The control plane adds the page tables per VM
-    # (CrewProtocol.GuestMemory.page_tables_mib/2).
-    test "on Cloud Hypervisor, a fixed 48 MiB, and the largest VM the budget holds with page tables",
+    # A Flatcar box has no budget: placement keeps its default reserve
+    # for the host (Crew.Scheduler.Plan.allocatable_memory_mib/1), and the
+    # largest VM is what fits the rest. The control plane adds the page
+    # tables per VM (CrewProtocol.GuestMemory.page_tables_mib/2).
+    test "on a Flatcar box, a fixed 48 MiB, and the largest VM what the host's reserve leaves holds",
+         ctx do
+      vmctl(ctx, healthy())
+
+      caps_for = fn mib ->
+        File.write!(Path.join(ctx.root, "proc/meminfo"), "MemTotal: #{mib * 1024} kB\n")
+        {:ok, caps} = Firecracker.capabilities()
+        caps
+      end
+
+      for memory <- [4096, 12_345, 16_000, 65_536, 262_144] do
+        caps = caps_for.(memory)
+        assert caps.driver == "cloud-hypervisor"
+        assert caps.memory_mib == memory
+        assert caps.vmm_overhead_mib == 48
+        assert {:ok, _} = CrewProtocol.Event.new("box.capabilities", caps)
+        # Placement's default reserve, as the control plane counts it.
+        for_jobs = memory - (2048 + floor(0.05 * memory))
+
+        verdicts =
+          for size <- div(for_jobs * 9, 10)..for_jobs do
+            boot = GuestMemory.boot_mib(size)
+            boots? = boot <= caps.max_memory_mib_per_vm
+
+            fits? =
+              boot + caps.vmm_overhead_mib +
+                GuestMemory.page_tables_mib("cloud-hypervisor", size) <= for_jobs
+
+            assert boots? == fits?, "#{size} MiB on a #{memory} MiB Flatcar box"
+            boots?
+          end
+
+        assert true in verdicts and false in verdicts
+      end
+    end
+
+    # A native worker's budget is what it offers: its box has no reserve.
+    test "on a native worker, a fixed 48 MiB, and the largest VM the budget holds with page tables",
          ctx do
       vmctl(ctx, healthy())
 
@@ -492,7 +545,7 @@ defmodule CrewAgent.Driver.FirecrackerTest do
         %{"verb" => "info"} ->
           %{
             "ok" => true,
-            "info" => %{"vmctl" => "x", "firecracker" => "1.17.0", "systemd" => 260}
+            "info" => %{"vmctl" => "x", "cloud-hypervisor" => "v54.1.0", "systemd" => 260}
           }
 
         _ ->
@@ -750,7 +803,7 @@ defmodule CrewAgent.Driver.FirecrackerTest do
   end
 
   test "the guest's swiotlb is held to 8 MiB on every driver (CrewProtocol.GuestMemory)", ctx do
-    for driver <- ["firecracker", "vz"] do
+    for driver <- ["cloud-hypervisor", "vz"] do
       config = %{ctx.config | driver: driver}
 
       assert CrewAgent.VM.boot_args(config, CrewAgent.Net.lease(3), "id", "tok") =~
@@ -758,20 +811,9 @@ defmodule CrewAgent.Driver.FirecrackerTest do
     end
   end
 
-  test "the guest's console is Firecracker's 8250 UART, ttyS0, on both arches", ctx do
-    for arch <- ["x64", "arm64"] do
-      args = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok", arch)
-      assert args =~ ~r/^console=ttyS0 /
-      refute args =~ "ttyAMA0"
-      assert args =~ "quiet loglevel=4"
-      assert args =~ "crew.api=http://10.199.0.1:7777"
-    end
-  end
-
   test "Cloud Hypervisor's console is ttyS0 on x64 and its PL011, ttyAMA0, on arm64", ctx do
-    config = %{ctx.config | driver: "cloud-hypervisor"}
-    x64 = CrewAgent.VM.boot_args(config, CrewAgent.Net.lease(3), "id", "tok", "x64")
-    arm64 = CrewAgent.VM.boot_args(config, CrewAgent.Net.lease(3), "id", "tok", "arm64")
+    x64 = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok", "x64")
+    arm64 = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok", "arm64")
     assert x64 =~ ~r/^console=ttyS0 /
     assert arm64 =~ ~r/^console=ttyAMA0 /
     refute arm64 =~ "ttyS0"
@@ -787,33 +829,80 @@ defmodule CrewAgent.Driver.FirecrackerTest do
     end
   end
 
+  # Whether Crew may reboot the host is crew-vmctl's to say (info's
+  # can_reboot), not the driver's name: every Linux box is
+  # cloud-hypervisor, and a Flatcar box may be rebooted, a shared host not.
   describe "box.restart (§12.1)" do
-    test "goes through crew-vmctl reboot, which checks the boot id", ctx do
+    defp host(ctx, info, reboot \\ fn _ -> %{"ok" => true} end) do
+      vmctl(ctx, fn
+        %{"verb" => "info"} ->
+          %{
+            "ok" => true,
+            "info" =>
+              Map.merge(
+                %{"vmctl" => "x", "cloud-hypervisor" => "v54.1.0", "systemd" => 260},
+                info
+              )
+          }
+
+        %{"verb" => "reboot"} = req ->
+          reboot.(req)
+      end)
+    end
+
+    defp restart(boot \\ CrewProtocol.uuid(), force \\ false) do
+      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => boot, "force" => force})
+      CrewAgent.Handler.handle(cmd)
+    end
+
+    test "on a box crew-vmctl may reboot, goes through its reboot, which checks the boot id",
+         ctx do
       boot = CrewProtocol.uuid()
 
-      vmctl(ctx, fn
-        %{"verb" => "reboot", "boot_id" => ^boot, "force" => false} ->
+      host(ctx, %{"can_reboot" => true}, fn
+        %{"boot_id" => ^boot, "force" => false} ->
           %{"ok" => false, "error" => "busy", "detail" => "2 VMs are running"}
 
-        %{"verb" => "reboot", "boot_id" => ^boot, "force" => true} ->
+        %{"boot_id" => ^boot, "force" => true} ->
           %{"ok" => true}
 
-        %{"verb" => "reboot"} ->
+        _ ->
           %{"ok" => true, "already" => true}
       end)
 
       assert {:error, "busy", "2 VMs are running"} = Firecracker.reboot(boot, false)
       assert :ok = Firecracker.reboot(boot, true)
       assert {:ok, %{already: true}} = Firecracker.reboot(CrewProtocol.uuid(), false)
+      FakeVmctl.requests()
 
-      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => boot, "force" => true})
-      assert :ok = CrewAgent.Handler.handle(cmd)
+      assert :ok = restart(boot, true)
+      assert [%{"verb" => "info"}, %{"verb" => "reboot", "force" => true}] = FakeVmctl.requests()
+      assert {:error, "busy", _} = restart(boot, false)
+
+      payload = CrewAgent.Reporter.reboot_payload(Config.get())
+      assert payload.can_restart
+      assert {:ok, _} = CrewProtocol.Event.new("box.reboot", payload)
+    end
+
+    test "isn't offered on a shared host, nor where crew-vmctl doesn't say", ctx do
+      for info <- [%{"can_reboot" => false}, %{}] do
+        host(ctx, info)
+        assert {:error, "unsupported", _} = restart()
+        refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
+        refute Enum.any?(FakeVmctl.requests(), &(&1["verb"] == "reboot"))
+        stop_supervised!(FakeVmctl)
+      end
+    end
+
+    test "isn't offered while crew-vmctl can't be reached" do
+      assert {:error, "unreachable", _} = restart()
+      refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
     end
 
     test "isn't offered by the other drivers" do
-      {:ok, cmd} = CrewProtocol.Command.new("box.restart", %{"boot_id" => CrewProtocol.uuid()})
       Config.put(%{Config.get() | driver: "null"})
-      assert {:error, "unsupported", _} = CrewAgent.Handler.handle(cmd)
+      assert {:error, "unsupported", _} = restart()
+      refute CrewAgent.Reporter.reboot_payload(Config.get()).can_restart
     end
   end
 end

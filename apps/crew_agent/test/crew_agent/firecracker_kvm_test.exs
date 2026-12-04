@@ -1,14 +1,15 @@
 defmodule CrewAgent.FirecrackerKVMTest do
   @moduledoc """
-  Real Firecracker VMs on a Linux host with KVM: the agent's own start
-  path (image, clone, lease, fc.json) through a real crew-vmctl socket,
-  systemd unit and jailer, booting the guest image, whose crew-guest
-  fetches its payload from the guest API on 10.199.0.1:7777.
+  Real Cloud Hypervisor VMs on a Linux host with KVM, as every box runs
+  them: the agent's own start path (image, clone, lease, fc.json) through
+  a real crew-vmctl socket and systemd unit, booting the guest image,
+  whose crew-guest fetches its payload from the guest API on
+  10.199.0.1:7777.
 
-  `native/crew-vmctl/kvm/run.sh` sets the host up (the pinned Firecracker,
-  crew-vmctl, its units, crew-net) and runs this with `mix test --only
-  kvm`, as root: crew-vmctl requires the clone and kernel to be the
-  connecting uid's, and here that's root.
+  `native/crew-vmctl/kvm/run.sh` sets the host up (the pinned Cloud
+  Hypervisor, crew-vmctl, its units, crew-net) and runs this with `mix
+  test --only kvm`, as root: crew-vmctl requires the clone and kernel to
+  be the connecting uid's, and here that's root.
 
       CREW_REAL_IMAGE_DIR=<dir with Image or kernel, and rootfs.ext4>
   """
@@ -31,7 +32,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
 
     config = %{
       base
-      | driver: "firecracker",
+      | driver: "cloud-hypervisor",
         data_dir: data,
         vmctl_socket: System.get_env("CREW_VMCTL_SOCKET", "/run/crew/vmctl.sock"),
         dev: true,
@@ -131,7 +132,7 @@ defmodule CrewAgent.FirecrackerKVMTest do
     )
 
     assert caps.firewall_ok
-    assert caps.driver_version =~ ~r/^firecracker 1\.17\.0/
+    assert caps.driver_version =~ ~r/^cloud-hypervisor v?\d+\.\d+/
 
     # What each start pays for crew-vmctl's own check (README).
     ms =
@@ -294,8 +295,8 @@ defmodule CrewAgent.FirecrackerKVMTest do
     refute Map.get(booted.payload, :detail), "a first fetch has no detail"
 
     # The example JIT config isn't one GitHub issued: crew-guest refuses
-    # to start the runner and powers off, which Firecracker reports as a
-    # clean exit.
+    # to start the runner and powers off, which Cloud Hypervisor reports
+    # as a clean exit.
     exited = await("vm.exited", &(&1.vm_id == vm_id), 60_000)
 
     IO.puts(
@@ -321,11 +322,12 @@ defmodule CrewAgent.FirecrackerKVMTest do
     assert {:ok, %{rss_mib: rss}} = Firecracker.stats(vm_id)
     assert rss > 0
 
-    # jailer gives the chroot to the VM's uid and gid; the directory it's
-    # in stays root's (native/crew-vmctl/README.md).
+    # The jail stays root's; the clone in it is the VM's uid and gid,
+    # which the VMM runs as (native/crew-vmctl/README.md).
     jail = Path.join([ctx.config.data_dir, "jail", "firecracker", vm_id])
     assert %File.Stat{uid: 0, gid: 0} = File.stat!(jail)
-    assert %File.Stat{uid: uid, gid: gid} = File.stat!(Path.join(jail, "root"))
+    assert %File.Stat{uid: 0, gid: 0} = File.stat!(Path.join(jail, "root"))
+    assert %File.Stat{uid: uid, gid: gid} = File.stat!(Path.join(jail, "root/rootfs.ext4"))
     assert {uid, gid} == {200_000 + lease, 200_000 + lease}
 
     stopped = System.monotonic_time(:millisecond)

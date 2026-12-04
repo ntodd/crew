@@ -24,7 +24,8 @@ defmodule CrewAgent.ConformanceTest do
         CREW_VZ_BIN=$PWD/native/crew-vz/bin/crew-vz \\
         mix test --only conformance
 
-      # firecracker, on a Flatcar box as root
+      # cloud-hypervisor, on a Flatcar box (or with --shared-host, as a
+      # native worker's shared host) as root
       sudo CREW_REAL_IMAGE_DIR=... native/crew-vmctl/kvm/run.sh --conformance
 
   Settings:
@@ -32,7 +33,7 @@ defmodule CrewAgent.ConformanceTest do
   | Variable | |
   |---|---|
   | `CREW_REAL_IMAGE_DIR` | `Image` (or `kernel`) and `rootfs.ext4` |
-  | `CREW_CONFORMANCE_DRIVER` | `vz` or `firecracker` (default: the OS's) |
+  | `CREW_CONFORMANCE_DRIVER` | `vz` or `cloud-hypervisor` (default: the OS's) |
   | `CREW_VZ_BIN` | vz: crew-vz, built and signed |
   | `CREW_CONFORMANCE_CACHE_MGMT`, `CREW_CONFORMANCE_CACHE_TOKEN` | the box cache's management URL and token; without them item 4's cache half is skipped |
   | `CREW_CONFORMANCE_CACHE_ADDR` | vz: the cache VM's address (`CREW_VZ_CACHE_ADDR`) |
@@ -56,7 +57,7 @@ defmodule CrewAgent.ConformanceTest do
 
   setup_all do
     image_dir = System.get_env("CREW_REAL_IMAGE_DIR") || raise "CREW_REAL_IMAGE_DIR isn't set"
-    default = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "firecracker"
+    default = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "cloud-hypervisor"
     driver = System.get_env("CREW_CONFORMANCE_DRIVER", default)
     saved = Application.get_all_env(:crew_agent)
     box = box(driver, image_dir)

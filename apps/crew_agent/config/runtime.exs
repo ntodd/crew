@@ -14,7 +14,9 @@ if config_env() != :test do
     end
   end
 
-  os_driver = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "firecracker"
+  # Every Linux box runs Cloud Hypervisor. CREW_DRIVER=firecracker, left
+  # in an older box's agent/env, loads as it too (CrewAgent.Config).
+  os_driver = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "cloud-hypervisor"
 
   os_data_dir =
     if match?({:unix, :darwin}, :os.type()),

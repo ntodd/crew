@@ -19,12 +19,47 @@ defmodule CrewAgent.Images do
   @doc "Where a prepare builds the image. Not a UUID, so never in the inventory."
   def tmp_dir(config, image_id), do: Path.join(Config.images_dir(config), ".#{image_id}.tmp")
 
-  @doc "Whether the image is prepared here."
-  def ready?(config, image_id) do
+  @doc "Whether the image is prepared here, and this box can boot it (`usable/2`)."
+  def ready?(config, image_id),
+    do: prepared?(config, image_id) and usable(config, image_id) == :ok
+
+  # A prepare laid it out: kernel, root filesystem and the ready marker.
+  defp prepared?(config, image_id) do
     d = dir(config, image_id)
 
     File.exists?(Path.join(d, "rootfs.ext4")) and File.exists?(Path.join(d, "kernel")) and
       File.exists?(Path.join(d, "ready"))
+  end
+
+  @no_pvh "the image's kernel isn't an ELF vmlinux with a PVH entry, which Crew needs to boot " <>
+            "an x86-64 guest under Cloud Hypervisor (guest images up to 0.3.2 were built " <>
+            "without one): make a newer x64 image the default"
+
+  @doc """
+  Whether this box can boot the image's kernel: `:ok`, or `{:error,
+  why}` for the admin. Crew boots an x86-64 guest under Cloud
+  Hypervisor only from an ELF `vmlinux` with a PVH entry
+  (`CrewAgent.Images.Kernel`), which guest images up to 0.3.2 lack; on
+  arm64 it boots the `Image` as it is, and the other drivers take any
+  kernel.
+  """
+  def usable(config, image_id), do: kernel_usable(config, kernel(config, image_id))
+
+  @doc "`usable/2` for a kernel at `path`."
+  def kernel_usable(config, path) do
+    if config.driver in ["firecracker", "cloud-hypervisor"] and Config.guest_arch() == "x64" and
+         not CrewAgent.Images.Kernel.pvh?(path),
+       do: {:error, @no_pvh},
+       else: :ok
+  end
+
+  @doc "The images prepared here that this box can't boot, with why (`usable/2`)."
+  def unusable(config) do
+    for id <- ls(Config.images_dir(config)),
+        CrewProtocol.uuid?(id),
+        prepared?(config, id),
+        {:error, why} <- [usable(config, id)],
+        do: {id, why}
   end
 
   def kernel(config, image_id), do: Path.join(dir(config, image_id), "kernel")
@@ -86,9 +121,8 @@ defmodule CrewAgent.Images do
       config.dev and is_binary(config.dev_image_dir) ->
         prepare_from_dir(config, image, config.dev_image_dir)
 
-      ready?(config, image.id) ->
-        report(image.id, "ready", 100, nil)
-        :ok
+      prepared?(config, image.id) ->
+        report_prepared(config, image.id)
 
       true ->
         sweep(config, image.id)
@@ -139,15 +173,29 @@ defmodule CrewAgent.Images do
     |> Enum.max()
   end
 
-  @doc "Ready images in eviction order, including images prepared before access tracking."
+  @doc """
+  The images here in the order an image pressure report offers them for
+  eviction: first those prepared here that this box can't boot
+  (`unusable/1`, say a 0.3.2 x64 image after a move to Cloud
+  Hypervisor), which hold room their replacement may need; then the
+  ready ones, least recently used first. Images prepared before access
+  tracking count from their ready marker. A VM's image is the control
+  plane's to spare, and `image.remove` refuses one in use.
+  """
   def oldest_first(config) do
-    entries =
-      for %{id: id, state: "ready"} <- inventory(config) do
-        base = dir(config, id)
-        {mtime(Path.join(base, "last-used")) || mtime(Path.join(base, "ready")) || 0, id}
-      end
+    unusable = for {id, _why} <- unusable(config), do: id
+    ready = for %{id: id, state: "ready"} <- inventory(config), do: id
+    Enum.take(by_age(config, unusable) ++ by_age(config, ready), 100)
+  end
 
-    entries |> Enum.sort() |> Enum.take(100) |> Enum.map(&elem(&1, 1))
+  defp by_age(config, ids) do
+    ids
+    |> Enum.map(fn id ->
+      base = dir(config, id)
+      {mtime(Path.join(base, "last-used")) || mtime(Path.join(base, "ready")) || 0, id}
+    end)
+    |> Enum.sort()
+    |> Enum.map(&elem(&1, 1))
   end
 
   defp mtime(path) do
@@ -187,8 +235,7 @@ defmodule CrewAgent.Images do
          :ok <- File.chmod(Path.join(d, "kernel"), 0o444),
          :ok <- File.chmod(Path.join(d, "rootfs.ext4"), 0o440),
          :ok <- File.write(Path.join(d, "ready"), "") do
-      report(image.id, "ready", 100, nil)
-      :ok
+      report_prepared(config, image.id)
     else
       other ->
         report(image.id, "failed", 0, "copying the development image failed: #{inspect(other)}")
@@ -206,6 +253,20 @@ defmodule CrewAgent.Images do
       end
 
     System.cmd("cp", args, stderr_to_stdout: true)
+  end
+
+  # An image laid out here: ready, or failed with why this box can't
+  # boot it. Kept either way; an image.remove takes it.
+  defp report_prepared(config, image_id) do
+    case usable(config, image_id) do
+      :ok ->
+        report(image_id, "ready", 100, nil)
+        :ok
+
+      {:error, why} ->
+        report(image_id, "failed", 0, why)
+        {:error, "image_unusable", why}
+    end
   end
 
   @doc false

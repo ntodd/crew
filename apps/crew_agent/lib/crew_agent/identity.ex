@@ -81,9 +81,11 @@ defmodule CrewAgent.Identity do
     end
   end
 
-  # A native worker's CREW_BOX_NAME always comes from crew-worker-enroll (box.env), so
-  # the control plane can refuse a token for another box. Elsewhere it may be the
-  # hostname, which a token's name needn't match.
+  # A Linux box's CREW_BOX_NAME always comes from box.env, written with the name the
+  # join token was issued for: by crew-worker-enroll on a native worker, by the
+  # Ignition that carries the token on a Flatcar box. So the control plane can refuse
+  # a token for another box. A Mac's may be the hostname, which a token's name
+  # needn't match.
   defp enroll_name(%{driver: "cloud-hypervisor", box_name: name}) when is_binary(name),
     do: %{"box_name" => name}
 

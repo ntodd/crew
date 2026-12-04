@@ -32,7 +32,9 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 		"TimeoutStartSec=30",
 		"TimeoutStopSec=5",
 		"KillMode=control-group",
-		// 64 MiB over what placement counts. crew-jobs.slice holds the sum to the worker's budget.
+		// 64 MiB over what placement counts. On a native worker crew-jobs.slice holds the
+		// VMs' sum to the operator's budget; a Flatcar box's slice has no limit, and
+		// placement keeps the box's reserve for the host.
 		"MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M",
 		"MemorySwapMax=0",
 		"CPUQuota=" + strconv.Itoa(vm.VCPUs*100) + "%",

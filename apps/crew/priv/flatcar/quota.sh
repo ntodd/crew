@@ -31,7 +31,8 @@ dir 0755 root:root "$data"
 dir 0711 _crewagent:_crewagent "$data/agent"
 dir 0750 _crewagent:crewvm "$data/vms"
 dir 0750 _crewagent:_crewagent "$data/images"
-# jailer's chroots: crew-vmctl refuses one anyone but root can write.
+# The VMs' directories (crew-vmctl's JailDir): crew-vmctl refuses one
+# anyone but root can write.
 dir 0755 root:root "$data/jail"
 # What root runs (crew-agent-install): out of the agent's reach.
 dir 0755 root:root "$data/root"

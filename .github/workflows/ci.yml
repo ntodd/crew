@@ -421,8 +421,9 @@ jobs:
       - run: go vet ./crew-vmctl/...
       - run: go test -skip '^TestBecomeLease$' ./crew-vmctl/...
       # A Cloud Hypervisor VM's unit drops to the lease's ids itself: this
-      # one drops for real, so it runs as root.
+      # one drops for real, so it runs as root. So does the cleanup of a
+      # jail jailer left, with its device nodes and the VM's owners.
       - run: |
           go test -c -o "$RUNNER_TEMP/vmctl.test" ./crew-vmctl/vmctl
-          sudo CI=true "$RUNNER_TEMP/vmctl.test" -test.run '^TestBecomeLease$' -test.v
+          sudo CI=true "$RUNNER_TEMP/vmctl.test" -test.run '^(TestBecomeLease|TestRemoveJailTakesAFirecrackerJail)$' -test.v
 

@@ -62,6 +62,14 @@ agent's, and `nft.conf` names `10.200.0.0/16`). It clears its
 environment at start, and runs `ip`, `nft`, `iptables-nft-*`,
 `systemctl` and `systemd-run` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`.
 
+Every box runs its VMs under Cloud Hypervisor. `/etc/crew-box/native-worker`
+(root's; `crew-worker-enroll` writes it) marks a **shared host**, a
+Debian or Ubuntu machine Crew runs on beside other workloads: crew-net
+accepts the host's own forwarded traffic in Crew's forward chain and
+leaves the host's `mangle` policies to it, `nft-verify` checks it that
+way, and `reboot` is refused. A Flatcar box has no marker: the ruleset
+and `mangle` table are Crew's alone, and Crew may reboot it.
+
 ## Protocol
 
 One JSON object per connection, on one line, at most 4 KiB; one JSON
@@ -87,10 +95,10 @@ range's capacity less one (16,383 for a /16). `force` is a boolean.
 | `pair-add` / `pair-del` | `lease_index` (and `vm_id` to delete) | `crewt<n> . <guest>` in `inet crew`'s `vm_pairs`. Deleting one that's gone is fine. |
 | `nft-verify` | | Compares the loaded rules with the shipped ones (below): `nft_mismatch` on any difference. Then checks that `site4` holds everything crew-net puts there (more is fine): `site4_not_ready` if not. Answers `site4: {egress, prefixes}`, the egress address in it if crew-vmctl knows one. It only looks. |
 | `site4` | | Refills `site4` now, as crew-net's timer does. The agent asks when it learns a new egress address. |
-| `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. |
+| `reboot` | `boot_id`, `force` | `already: true` if the box is on another boot. Without `force`, `busy` while any `crew-vm-*` unit is live. Then `systemd-run --on-active=5 systemctl reboot`. Refused (`bad_request`) on a shared host, whose reboots are its operator's. |
 | `cleanup` | `vm_id` | SIGKILLs a live unit and waits for it, removes the pair and tap of the lease recorded at start, moves `console.log`, `fc.stderr` and `fc.log` into `vms/<vm_id>/` and removes the jail directory. Idempotent; fine for a VM that never started. |
 | `restart-cache` | | `systemctl restart --no-block crew-cache.service` (§20.2). |
-| `info` | | crew-vmctl's version, Firecracker's (`firecracker --version`) and systemd's, for `driver_version` and the systemd ≥ 252 check. |
+| `info` | | crew-vmctl's version, Cloud Hypervisor's (`cloud-hypervisor --version`, as `cloud-hypervisor`) and systemd's, for `driver_version` and the systemd ≥ 252 check; and `can_reboot`, false on a shared host, where `reboot` is refused, so the agent offers `box.restart` only where it's true. |
 
 Error codes: `bad_request`, `unknown_verb`, `invalid_config`,
 `already_launched`, `not_found`, `busy`, `nft_mismatch`,
@@ -310,15 +318,15 @@ hold everything crew-net puts there.
 
 `apps/crew_agent/test/crew_agent/firecracker_kvm_test.exs` (tag `:kvm`,
 excluded by default) boots the guest image through the agent's own start
-path, crew-vmctl's socket, a systemd unit and jailer:
+path, crew-vmctl's socket, a systemd unit and Cloud Hypervisor:
 
 - the host meets §11.3's requirements and the packet filter verifies;
 - a VM boots and crew-guest fetches its payload from `10.199.0.1:7777`;
   with the example JIT config crew-guest then refuses to start the runner
   and powers off, a clean exit (status 0);
 - a forced stop's `vm.exited` is `killed_stop`, status 137, within a
-  couple of seconds; jailer has given the chroot to the VM's uid, and
-  the directory around it is root's;
+  couple of seconds; the jail is root's, and the clone in it the VM's
+  uid's;
 - with its pair deleted the VM never reaches the guest API (`vm_pairs`
   fails closed), and with its server gone (the agent away) systemd's
   `RuntimeMaxSec` kills it at the deadline; adoption reports
@@ -345,7 +353,8 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/kvm-image native/crew-vmctl/kvm/run.sh   # --
   copied.
 - `/srv/crew` must be an XFS with reflink, and not a real box's: the
   script refuses an `agent/` or `root/` it didn't make.
-- It fetches and checks the pinned Firecracker, builds crew-vmctl,
+- It fetches and checks the pinned Cloud Hypervisor for the host's arch
+  (`packaging/release/fetch-cloud-hypervisor.sh`), builds crew-vmctl,
   installs both into `root/kvm-test` with `root/current` linking to it,
   sets up §12.4's XFS project quotas as a box's Ignition does (`vms/` and
   `jail/` in project 10, `agent/` and `images/` in 12; it remounts
@@ -359,20 +368,24 @@ sudo CREW_REAL_IMAGE_DIR=/srv/crew/kvm-image native/crew-vmctl/kvm/run.sh   # --
   with the socket's group root, since the tests run as root), starts
   crew-net and the socket, runs the suite, checks the host for anything
   left (units, taps, `vm_pairs` elements, jails) and takes it all down.
-- `--cloud-hypervisor` runs the conformance suite on Cloud Hypervisor
-  instead, on x86_64 or aarch64, with the pinned build for the host's
-  arch (`packaging/release/fetch-cloud-hypervisor.sh`). It wants a
-  disposable host (no `/etc/crew-box`, no Crew tables or links) and
-  refuses `--keep`.
+- `--conformance` (or `--cloud-hypervisor`, the same) runs the
+  conformance suite instead, on x86_64 or aarch64.
+- The host is a Flatcar box by default: no marker, so the Crew-only
+  ruleset, and `reboot` allowed. `--shared-host` writes
+  `/etc/crew-box/native-worker` for the run, as on a native worker: the
+  host keeps its forwarding and `mangle` policies, and `reboot` is
+  refused. It wants a disposable host (no `/etc/crew-box`, no Crew
+  tables, links or units) and refuses `--keep`.
 - With `go` and `mix` on PATH it uses them. Otherwise (Flatcar) it runs
   the pinned `golang` and `hexpm/elixir` images through a dockerd of its
   own (a transient unit, no iptables rules, no bridge), stopped at the
   end; the agent's container has the host's network, cgroups, `/srv/crew`
   and `/run/crew`. Caches are in `/var/lib/crew-kvm`.
 
-On the M3's Flatcar VM (arm64, nested virtualization, Flatcar 4757.2.3,
-systemd 260, nft 1.1.6) all eight pass; crew-guest fetches its payload
-about 2 s after `vm.start`, which is answered in about 170 ms.
+On Firecracker, before every box ran Cloud Hypervisor, on the M3's
+Flatcar VM (arm64, nested virtualization, Flatcar 4757.2.3, systemd 260,
+nft 1.1.6) all eight passed; crew-guest fetched its payload
+about 2 s after `vm.start`, which was answered in about 170 ms.
 
 ## What a box needs (the Ignition)
 

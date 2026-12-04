@@ -42,11 +42,18 @@ defmodule CrewAgent.Handler do
   def handle(%Command{type: "cache.purge", payload: %{scope: s}}),
     do: Cache.purge(Config.get(), s)
 
-  # Through crew-vmctl reboot on Firecracker boxes (§12.1).
+  # Through crew-vmctl reboot, on a Linux box crew-vmctl says Crew may
+  # reboot (§12.1): a Flatcar box, not a shared host.
   def handle(%Command{type: "box.restart", payload: p}) do
-    case Config.get() do
-      %Config{driver: "firecracker"} -> Firecracker.reboot(p.boot_id, p.force)
-      _ -> {:error, "unsupported", "box.restart isn't supported by this driver yet"}
+    config = Config.get()
+
+    with true <- config.driver in ["firecracker", "cloud-hypervisor"] || :no_vmctl,
+         {:ok, true} <- Firecracker.reboot_allowed(config) do
+      Firecracker.reboot(p.boot_id, p.force)
+    else
+      :no_vmctl -> {:error, "unsupported", "box.restart isn't supported by this driver yet"}
+      {:ok, false} -> {:error, "unsupported", "this host's reboots are its operator's"}
+      {:error, code, detail} -> {:error, code, detail}
     end
   end
 

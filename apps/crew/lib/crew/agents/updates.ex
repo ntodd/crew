@@ -13,6 +13,16 @@ defmodule Crew.Agents.Updates do
   hasn't failed it twice. `agent.update` carries the control plane's own
   URLs for the tarballs, their SHA-256s, sizes and signatures.
 
+  **Never to a box on Firecracker** (`Crew.Boxes.Box.firecracker?/1`): a
+  Flatcar box that hasn't been reprovisioned. Its agent's updater refuses
+  a release without Firecracker, which releases are dropping, and its OS
+  disk's scripts would install Firecracker's root half. It keeps working
+  on the release it has until a reprovision moves it to Cloud
+  Hypervisor, and its page says so (`:reprovision`). **Nor to one whose
+  driver isn't known yet** (`Crew.Boxes.Box.driver_known?/1`): joined,
+  but not reported, with no driver accepted, it may be such a box. Its
+  first report says, and the sweep sends what's due then.
+
   **How it settles** (the operation's status):
   - `dispatched`: sent. The agent answers once it has swapped releases
     (`restart: true`), which makes it `running` with
@@ -46,8 +56,16 @@ defmodule Crew.Agents.Updates do
   @doc "The release target of a box's agent, from its join; nil before one."
   def target(%Box{os: os, arch: arch}), do: Releases.target(os, arch)
 
-  @doc "The version a box should run: its pin, or the newest for its target."
-  def target_version(%Box{desired_agent_version: pinned}) when is_binary(pinned), do: pinned
+  @doc """
+  The version a box should run: its pin, or the newest for its target.
+  Not a pin while the box's move to Cloud Hypervisor waits for an admin
+  (`Crew.Boxes.Box.moved_to_cloud_hypervisor?/1`): one set while it ran
+  Firecracker names a release without Cloud Hypervisor, which its agent
+  refuses, and accepting the move clears it.
+  """
+  def target_version(%Box{desired_agent_version: pinned} = box) when is_binary(pinned) do
+    if pin_holds?(box), do: pinned, else: target_version(%{box | desired_agent_version: nil})
+  end
 
   def target_version(%Box{} = box) do
     case target(box) do
@@ -103,6 +121,8 @@ defmodule Crew.Agents.Updates do
 
   defp send_update(box) do
     with nil <- box.revoked_at,
+         true <- Box.driver_known?(box),
+         false <- Box.firecracker?(box),
          true <- Agents.online?(box.id),
          target when is_binary(target) <- target(box),
          version when is_binary(version) <- target_version(box),
@@ -290,7 +310,9 @@ defmodule Crew.Agents.Updates do
   - `:blocked`, it failed twice here;
   - `:missing`, the version's files aren't on this control plane (a pin
     to a version whose copies are gone), so it can't be sent;
-  - `:none`, nothing to run (no release for the box's target).
+  - `:none`, nothing to run (no release for the box's target);
+  - `:reprovision`, the box runs Firecracker, so nothing is sent until
+    a reprovision moves it to Cloud Hypervisor.
 
   `last` is the box's latest update, and `error` its failure if it failed.
   """
@@ -307,7 +329,7 @@ defmodule Crew.Agents.Updates do
 
     %{
       version: version,
-      pinned: is_binary(box.desired_agent_version),
+      pinned: is_binary(box.desired_agent_version) and pin_holds?(box),
       target: target(box),
       state: state(box, version, last),
       last: last,
@@ -315,12 +337,19 @@ defmodule Crew.Agents.Updates do
     }
   end
 
-  defp state(_box, nil, _last), do: :none
+  defp pin_holds?(box), do: not Box.moved_to_cloud_hypervisor?(box)
+
   defp state(_box, _version, %Operation{status: "dispatched"}), do: :updating
   defp state(_box, _version, %Operation{status: "running"}), do: :restarting
-  defp state(%Box{agent_version: version}, version, _last), do: :current
 
-  defp state(box, version, _last) do
+  defp state(box, version, last) do
+    if Box.firecracker?(box), do: :reprovision, else: release_state(box, version, last)
+  end
+
+  defp release_state(_box, nil, _last), do: :none
+  defp release_state(%Box{agent_version: version}, version, _last), do: :current
+
+  defp release_state(box, version, _last) do
     cond do
       version not in Releases.versions(target(box)) -> :missing
       version == box.failed_agent_version -> :blocked
