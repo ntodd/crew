@@ -370,6 +370,40 @@ defmodule Crew.Agents.UpdatesTest do
     end
   end
 
+  # A box that has joined but not yet reported its capabilities, and has
+  # no driver accepted: it may be a Firecracker agent, which refuses a
+  # release without Firecracker. Its first report says.
+  describe "a box whose driver isn't known yet" do
+    setup ctx do
+      register(ctx, "0.2.0", "linux-arm64")
+      %{box: linux_box(capabilities: nil) |> online()}
+    end
+
+    test "gets no update until it reports one", ctx do
+      assert is_nil(ctx.box.driver)
+      rejoin(ctx.box, "0.1.0")
+      Updates.sweep()
+      refute_receive {:dispatch, _}, 50
+      assert Repo.all(Operation) == []
+
+      {:ok, _} = Boxes.report_capabilities(ctx.box, capabilities(driver: "cloud-hypervisor"))
+      Updates.sweep()
+      assert update_command().payload.version == "0.2.0"
+    end
+
+    test "nor one that reports Firecracker", ctx do
+      {:ok, _} = Boxes.report_capabilities(ctx.box, capabilities(driver: "firecracker"))
+      Updates.sweep()
+      refute_receive {:dispatch, _}, 50
+    end
+
+    test "gets one by the driver an admin accepted, before it reports", ctx do
+      ctx.box |> Ecto.Changeset.change(driver: "cloud-hypervisor") |> Repo.update!()
+      Updates.sweep()
+      assert update_command().payload.version == "0.2.0"
+    end
+  end
+
   describe "pinning" do
     setup ctx do
       register(ctx, "0.2.0", "linux-arm64")

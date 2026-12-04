@@ -89,4 +89,14 @@ defmodule Crew.Boxes.Box do
     do: (caps || %{})["driver"] == "cloud-hypervisor"
 
   def moved_to_cloud_hypervisor?(_box), do: false
+
+  @doc """
+  Whether the box's driver is known: it has reported its capabilities,
+  or an admin accepted a driver. One that has joined but not reported
+  yet may be a Firecracker agent (`firecracker?/1` can't tell).
+  """
+  def driver_known?(%__MODULE__{capabilities: %{"driver" => driver}}) when is_binary(driver),
+    do: true
+
+  def driver_known?(%__MODULE__{driver: driver}), do: is_binary(driver)
 end

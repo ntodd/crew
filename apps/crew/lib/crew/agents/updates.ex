@@ -18,7 +18,10 @@ defmodule Crew.Agents.Updates do
   a release without Firecracker, which releases are dropping, and its OS
   disk's scripts would install Firecracker's root half. It keeps working
   on the release it has until a reprovision moves it to Cloud
-  Hypervisor, and its page says so (`:reprovision`).
+  Hypervisor, and its page says so (`:reprovision`). **Nor to one whose
+  driver isn't known yet** (`Crew.Boxes.Box.driver_known?/1`): joined,
+  but not reported, with no driver accepted, it may be such a box. Its
+  first report says, and the sweep sends what's due then.
 
   **How it settles** (the operation's status):
   - `dispatched`: sent. The agent answers once it has swapped releases
@@ -110,6 +113,7 @@ defmodule Crew.Agents.Updates do
 
   defp send_update(box) do
     with nil <- box.revoked_at,
+         true <- Box.driver_known?(box),
          false <- Box.firecracker?(box),
          true <- Agents.online?(box.id),
          target when is_binary(target) <- target(box),
