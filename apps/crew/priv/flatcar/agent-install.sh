@@ -88,8 +88,14 @@ if [ -e "$agent/current" ]; then
     # following the consoles takes "crew-box: the agent ..." as the end.
     echo "the agent is installed ($installed)"
     # On the release.env's release, a move that stopped after
-    # agent/current may have left the settings to change.
+    # agent/current may have left the settings to change. Only a release
+    # with Cloud Hypervisor's: the box may already run a release.env's
+    # from before it (all the control plane had), whose agent knows no
+    # cloud-hypervisor driver.
     [ "$installed" = "$CREW_VERSION" ] || exit 0
+    if ! root_release "$root_dir" "$installed" || [ ! -x "$root_dir/$installed/bin/cloud-hypervisor" ]; then
+      exit 0
+    fi
     settings_only=1
   fi
 fi

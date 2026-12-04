@@ -318,11 +318,28 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       agent
     end
 
+    # The Ignition's release: ctx.files' (0.3.0), or `files` as a release
+    # or `release/2`'s map.
     defp reprovision_etc(ctx, files \\ nil) do
-      render_etc(ctx.root, ctx.key, release(files || ctx.files), %{
-        mode: :reprovision,
-        join_token: nil
-      })
+      release =
+        case files || ctx.files do
+          %{version: _} = release -> release
+          files -> release(files)
+        end
+
+      render_etc(ctx.root, ctx.key, release, %{mode: :reprovision, join_token: nil})
+    end
+
+    # A signed release whose agent tarball lacks `path`.
+    defp release_without(ctx, version, path) do
+      files =
+        write_release(Path.join(ctx.root, "rel-#{version}"), ctx.key, version, "linux-arm64")
+
+      bytes = tarball(Enum.reject(agent_entries(version), fn {p, _} -> p == path end))
+      File.write!(files["agent"].path, bytes)
+      sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+      sig = CrewProtocol.Auth.sign_release(version, "linux-arm64", sha, ctx.key.private)
+      files |> put_in(["agent", :sha256], sha) |> put_in(["agent", :signature], sig)
     end
 
     test "moves a Firecracker box onto a newer release, and onto Cloud Hypervisor", ctx do
@@ -383,6 +400,42 @@ defmodule Crew.Boxes.FlatcarInstallTest do
                String.replace(@old_settings, "=firecracker", "=cloud-hypervisor")
 
       assert Enum.sort(File.ls!(agent)) == ["0.2.0", "0.3.0", "current", "env"]
+    end
+
+    # The control plane's store had only the release the box already
+    # runs, one from before Cloud Hypervisor: its agent knows no
+    # cloud-hypervisor driver, so its settings stay as they are.
+    test "leaves a Firecracker box on the release.env's release as it is", ctx do
+      agent = firecracker_box(ctx, "0.3.0")
+      floor = File.read!(Path.join(ctx.data, "root/version-floor"))
+
+      assert {out, 0} = install(reprovision_etc(ctx), ctx.data)
+      assert out =~ "the agent is installed (0.3.0)"
+      refute out =~ "crew-box:"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.3.0"
+      assert File.read!(Path.join(ctx.data, "root/version-floor")) == floor
+      refute Enum.any?(File.ls!(agent), &String.starts_with?(&1, ".install."))
+    end
+
+    # Neither release has Cloud Hypervisor: root's half refuses the new
+    # one before anything moves.
+    test "a newer release without Cloud Hypervisor leaves the box as it is", ctx do
+      agent = firecracker_box(ctx, "0.3.1")
+      floor = File.read!(Path.join(ctx.data, "root/version-floor"))
+      files = release_without(ctx, "0.3.2", "bin/cloud-hypervisor")
+
+      assert {out, 1} =
+               install(reprovision_etc(ctx, release(files, %{version: "0.3.2"})), ctx.data)
+
+      assert out =~ "crew-box: the release has no bin/cloud-hypervisor"
+      assert File.read_link!(Path.join(agent, "current")) == "0.3.1"
+      assert File.read_link!(Path.join(ctx.data, "root/current")) == "0.3.1"
+      assert File.read!(Path.join(agent, "env")) == @old_settings
+      assert File.read!(Path.join(ctx.data, "root/version-floor")) == floor
+      refute File.exists?(Path.join(ctx.data, "root/0.3.2"))
+      refute File.exists?(Path.join(agent, "0.3.2"))
     end
 
     test "adds the driver to settings that lack it", ctx do
