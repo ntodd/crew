@@ -67,9 +67,12 @@ moving="$root_dir/moving"
 # together. Only a move of this script's: root-install.sh's updates have
 # root ahead of the agent for a moment, and their own way back
 # (agent-rollback.sh). At the start of every run, whatever release.env
-# says, and after a move that failed. $put_back names the release a move
-# it put back was moving to.
-put_back=""
+# says, and after a move that failed.
+#
+# A release-applied (below) naming the release the move was going to
+# outlived the loss of agent/current's rename: it goes first, and is off
+# the OS disk before root/current moves back, so root/moving, still
+# there, has a run do it again after a cut in between.
 reconcile() {
   if [ ! -f "$moving" ] || [ -L "$moving" ]; then return 0; fi
   _from="" _to=""
@@ -80,8 +83,10 @@ reconcile() {
     root_release "$root_dir" "$_from"; then
     # The cleanup runs this as `reconcile || true`, where set -e stops
     # nothing: the record stays for the next run unless root moved back.
+    if [ "$(head -n 1 "$etc/release-applied" 2>/dev/null)" = "$_to" ]; then
+      rm -f "$etc/release-applied" && sync || return 1
+    fi
     relink "$root_dir" current "$_from" || return 1
-    put_back=$_to
     echo "root's half is back on $_from"
   fi
   rm -f "$moving"
@@ -122,14 +127,11 @@ if [ -f "$etc/provision.env" ]; then . "$etc/provision.env"; fi
 # moved and is on the data disk, and by any run that finds the box on
 # the release.env's release, a move a power cut stopped in between
 # included. A record written though agent/current's move was lost (the
-# OS disk and the data disk are two filesystems) shows as a move to the
-# release that reconcile had to put back: then it isn't one. One that
-# can't be written isn't one either, and the next boot writes it.
+# OS disk and the data disk are two filesystems) goes when reconcile
+# puts that move back. One that can't be written isn't one either, and
+# the next boot writes it.
 applied="$etc/release-applied"
-release_applied() {
-  [ "$put_back" != "$CREW_VERSION" ] && [ -f "$applied" ] &&
-    [ "$(head -n 1 "$applied")" = "$CREW_VERSION" ]
-}
+release_applied() { [ -f "$applied" ] && [ "$(head -n 1 "$applied")" = "$CREW_VERSION" ]; }
 record_applied() {
   write_applied "$etc" "$CREW_VERSION" ||
     echo "couldn't record in $applied that the release.env's release is applied"

@@ -591,7 +591,7 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     # last rename: the agent is on 0.2.0, root on 0.3.0, and root/moving
     # records the move. The record is written only once agent/current is
     # on the disk, so it can't be so; if it is, the move runs again.
-    test "moves again when the record outlived the move's last rename", ctx do
+    defp record_outlived_rename(ctx) do
       agent = firecracker_box(ctx, "0.2.0")
       etc = reprovision_etc(ctx)
       root = Path.join(ctx.data, "root")
@@ -600,12 +600,48 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       File.ln_s!("0.3.0", Path.join(root, "current"))
       File.write!(Path.join(root, "moving"), "0.2.0 0.3.0\n")
       File.write!(Path.join(etc, "release-applied"), "0.3.0\n")
+      {agent, etc, root}
+    end
 
-      assert {out, 0} = install(etc, ctx.data)
-      assert out =~ "crew-box: installed the agent 0.3.0"
+    defp moved(agent, root) do
       assert File.read_link!(Path.join(agent, "current")) == "0.3.0"
       assert File.read_link!(Path.join(root, "current")) == "0.3.0"
       assert "cloud-hypervisor" in File.ls!(Path.join(root, "0.3.0/bin"))
+    end
+
+    test "moves again when the record outlived the move's last rename", ctx do
+      {agent, etc, root} = record_outlived_rename(ctx)
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      moved(agent, root)
+    end
+
+    # Putting the move back takes the record with it, so a boot whose
+    # download then fails leaves the next one to move.
+    test "a record put back with its move stays gone when the download fails", ctx do
+      {agent, etc, root} = record_outlived_rename(ctx)
+      net = net_stubs(ctx, List.duplicate("6", 200))
+      assert {_, 1} = install(etc, ctx.data, net.env)
+      assert File.read_link!(Path.join(agent, "current")) == "0.2.0"
+      assert File.read_link!(Path.join(root, "current")) == "0.2.0"
+      refute File.exists?(Path.join(etc, "release-applied"))
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      moved(agent, root)
+    end
+
+    # The same put back by `agent-install.sh reconcile` alone (ExecStopPost,
+    # or crew-root-units' ExecStartPre), which reads no release.env.
+    test "a record put back by reconcile alone stays gone", ctx do
+      {agent, etc, root} = record_outlived_rename(ctx)
+      assert {_, 0} = reconcile_only(etc, ctx.data)
+      assert File.read_link!(Path.join(root, "current")) == "0.2.0"
+      refute File.exists?(Path.join(etc, "release-applied"))
+
+      assert {out, 0} = install(etc, ctx.data)
+      assert out =~ "crew-box: installed the agent 0.3.0"
+      moved(agent, root)
     end
 
     # The record can't be written (a directory where its new copy goes):
