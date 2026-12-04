@@ -879,12 +879,22 @@ that history still shows.
   `root/current` back on the agent's release, so the box starts on the
   pair it had, and `crew-box-status` says on the consoles that the move
   failed, ahead of the agent starting; the next boot tries the same
-  release again. One a power cut stops is finished, or put back, by the
-  next boot's run, before anything runs the agent or root's half. The
-  move sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`,
-  leaving the rest, once `agent/current` has moved (a Firecracker agent
-  doesn't know the driver; the new one reads `firecracker` as it), or at
-  the next boot if it stopped in between. root reads the old settings
+  release again. Before `root/current` moves, `root/moving` records the
+  release the move started from and the one it moves to, and it goes
+  once `agent/current` has moved. The next boot's run reads it first,
+  before it looks at the Ignition's release: a move a power cut stopped
+  between the two links is put back, whatever release that Ignition
+  brings, or none, before anything runs the agent or root's half; then
+  the move is tried again if the Ignition still brings a newer release.
+  Only a move this script started is put back: an update's own window
+  with root ahead of the agent is `crew-agent-rollback`'s. The move sets
+  `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving
+  the rest, once `agent/current` has moved (a Firecracker agent doesn't
+  know the driver; the new one reads `firecracker` as it), or at the
+  next boot if it stopped in between, and then only for an installed
+  release that has Cloud Hypervisor: an Ignition that brings the
+  Firecracker release a box already runs, all the control plane had,
+  leaves its settings alone. root reads the old settings
   from a hard link of its own and renames the new ones onto the name,
   never through a link the agent left. Downloads are retried for up to
   five minutes while the network comes up, and a 404 isn't retried.
@@ -915,6 +925,11 @@ that history still shows.
   approval's audit entry: a pin set while it ran Firecracker can name a
   release without Cloud Hypervisor, which its new updater refuses, and
   would keep newer releases from it. The box page's note says so.
+  Between the box's first Cloud Hypervisor report and that approval no
+  pin can be set (the page says to accept the move first), so one an
+  admin chose for the new driver isn't cleared with the old. And no
+  update is sent to a box before its driver is known, from a report or
+  an approval: an old agent that has only joined would refuse it.
 - **An x86-64 guest image needs a PVH entry** to boot under Cloud
   Hypervisor, which starts a `vmlinux` only there (Xen's
   `PHYS32_ENTRY` note); images up to 0.3.2 were built without
@@ -923,7 +938,14 @@ that history still shows.
   and an image without one isn't ready: the inventory says failed,
   `image.state` gives the reason, which the Images and box pages show,
   a VM start refuses it, and a prepare checks the kernel before it
-  downloads the root filesystem. arm64 boots the `Image` as it is.
+  downloads the root filesystem. The check follows the loader Cloud
+  Hypervisor 54.1 pins (linux-loader 0.14.0): the last `PT_NOTE`
+  segment decides, notes are walked at 4-byte alignment, and a kernel
+  the loader would refuse to load isn't ready either. Cloud Hypervisor
+  would also boot a bzImage, but Crew's images ship a `vmlinux`, so only
+  that counts. Under disk pressure an image the box can't boot is
+  evicted ahead of the ones it can, unless it's the default.
+  arm64 boots the `Image` as it is.
 - **crew-net's shipped units have an ordering cycle:** `crew-net.service`
   (default dependencies, so after `basic.target`) is `Before=` the socket,
   which (also with defaults) is before `sockets.target` and so before

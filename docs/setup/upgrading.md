@@ -252,7 +252,8 @@ capabilities.
    **Undrain**. Accepting also clears the box's agent pin, if it has
    one: a pin set while it ran Firecracker can name a release without
    Cloud Hypervisor, which its agent now refuses. From here it follows
-   the newest release, and you can pin it again.
+   the newest release, and you can pin it again. Until you accept, the
+   box page doesn't offer a pin.
 7. Check the box and its first job. Its capabilities name
    `cloud-hypervisor` with its version and crew-vmctl's, the firewall is
    verified, and the agent version is the release the Ignition brought.
@@ -281,9 +282,10 @@ says the box was reimaged. On the box,
 from GitHub that failed (a network that's still coming up is retried
 for up to five minutes, a 404 isn't) or a release that doesn't match its
 checksum or signature. A move that fails part way puts root's half back
-on the release the agent is on, so the box runs the pair it had, and one
-a power cut stops is finished, or put back, at the next boot before the
-agent starts. The move runs at every boot and tries the same release
+on the release the agent is on, so the box runs the pair it had. One a
+power cut stops is put back the same way at the next boot, before the
+agent starts, whatever Ignition the box has by then. The move runs at
+every boot and tries the same release
 again, so fix the cause and reboot the box (`sudo systemctl reboot`). If
 the Ignition brought no release, download it again once the control
 plane has one, and reprovision again.

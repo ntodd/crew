@@ -2141,7 +2141,7 @@ runs):
 | `crew-net.service` | `crew-vmctl net-up`, from `/srv/crew/root/current/bin`: creates the `crew0` dummy interface with `10.199.0.1/32`, then loads the release's ruleset (§14.2) once at boot, and `site4`. It's never reloaded on a timer. |
 | `crew-provision.service` | Oneshot, `Restart=on-failure`, runs `/bin/sh /etc/crew-box/provision.sh` (copy Foreman's `provision.sh`): joins the tailnet with the key file and deletes it, waits for `${CREW_URL}/healthz`, then starts `crew-agent-install.service`. After enrollment it deletes `/etc/crew-box/provision.env` and `/oem/config.ign`, and prints `crew-box: enrolled`. |
 | `crew-agent-install.service` | Oneshot, idempotent, `RequiresMountsFor=/srv/crew`. If `/srv/crew/agent/current` is missing, it runs `agent-install.sh`: downloads the agent and cache tarballs from the GitHub release URLs in `release.env`, checks their SHA-256 **and** their ed25519 signatures against the release key embedded in the Ignition, installs them, and writes `/srv/crew/agent/env` (0600). |
-| `crew-agent-upgrade.service` | Oneshot, on every boot but the first (it needs `release.env` and an installed agent, and no `provision.env`), ordered before the agent, crew-net, crew-cache and root's units. Runs the same `agent-install.sh`, which installs the Ignition's release only when it's newer than the installed agent and not below root's version floor (`root/version-floor`, §20.2), so never a downgrade. The floor is recorded before anything moves, so a move that stopped part way is the same release at the next boot. Both halves go in place and are synced, then `root/current` moves and `agent/current` last; then it sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the rest of it alone (the next boot does, if the move stopped first). A download is retried for up to five minutes while the network comes up, and a 404 isn't. A move that fails puts `root/current` back on the agent's release, so the box starts on the pair it had; `crew-box-status` says so on the consoles, and the next boot tries the same release again. One a power cut stops is finished, or put back, by the next boot's run before the agent starts. |
+| `crew-agent-upgrade.service` | Oneshot, on every boot but the first (it needs an installed agent, and no `provision.env`; without a `release.env`, when the control plane had no release for the box, it only puts back a stopped move), ordered before the agent, crew-net, crew-cache and root's units. Runs the same `agent-install.sh`, which installs the Ignition's release only when it's newer than the installed agent and not below root's version floor (`root/version-floor`, §20.2), so never a downgrade. The floor is recorded before anything moves, so a move that stopped part way is the same release at the next boot. Both halves go in place and are synced, then `root/current` moves and `agent/current` last; then it sets `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving the rest of it alone (the next boot does, if the move stopped first, and only for an installed release that has Cloud Hypervisor). A download is retried for up to five minutes while the network comes up, and a 404 isn't. A move that fails puts `root/current` back on the agent's release, so the box starts on the pair it had; `crew-box-status` says so on the consoles, and the next boot tries the same release again. Before `root/current` moves, `root/moving` names the release the move started from and the one it moves to; the next boot's run reads it before anything else and puts back a move a power cut stopped between the two links, whatever release the Ignition then brings, before the agent starts. |
 | `crew-agent.service`, `crew-agent-rollback.service` | Copy Foreman's, as `_crewagent` (§10.8) |
 | `crew-vmctl.socket`, `crew-vmctl@.service` | §10.8 |
 | `crew-jobs.slice` | Where crew-vmctl starts every VM's unit (§11.3). `MemorySwapMax=0` and no CPU or memory limit: placement keeps the host's reserve (§8.3). |
@@ -2300,7 +2300,8 @@ taken, for older instructions.
   and its disks. `--cpus` and `--memory` then apply from the next start.
 - **It prints the box's `crew-box: ` lines** from the serial log until
   `crew-box: enrolled` (worker) or `crew-box: cache ready` (cache), or gives up after 10 minutes and says how to
-  watch it.
+  watch it. `crew-box reimage` waits up to 40 minutes, since the boot
+  may move the agent to a new release first, and says so once after 10.
 - **`crew-box`** manages the box afterwards: `status`, `start`, `stop`,
   `restart`, `ssh`, `logs`, `reimage <ignition>` and `uninstall --yes`.
   `reimage` is for recovery and for the move to Cloud Hypervisor
@@ -2436,8 +2437,9 @@ taken, for older instructions.
 - **Under 5%:** kill the running VM whose clone has grown most
   (`st_blocks` × 512, the allocated size), and report `vm.exited`
   `killed_disk`. Repeat every 10 s until it's back above 5%.
-- **The image area under 10% free:** evict unused images, least recently
-  used first, never the box's usable or default image.
+- **The image area under 10% free:** evict unused images, first the
+  ones the box can't boot (an x86-64 image without a PVH entry), then
+  least recently used first, never the box's usable or default image.
 - **The cache** evicts within its own quota (§15.3).
 
 ## 13. Guest image and guest contract
