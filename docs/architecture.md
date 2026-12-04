@@ -1647,6 +1647,110 @@ a job, Docker started. The real runner can't listen without GitHub.
 - **Spoofed packets are dropped before conntrack:** the guest sees
   nothing come back; where they were dropped isn't inspected.
 
-### Results under Cloud Hypervisor
+### Results under Cloud Hypervisor (2026-12-04)
 
-<!-- Cloud Hypervisor conformance results go here, from the hardware run. -->
+Cloud Hypervisor 54.1 through crew-vmctl, on the tree that removed
+Firecracker (the suites ran at 9548d154; what came after changed the
+install scripts, the control plane and one bound in the agent's kernel
+check, not how a VM is started). Every item passes on all three, 8 of
+8 tests each.
+
+**arm64:** the M4 Max's Flatcar dev VM (4757.2.4, Linux 6.12.118, 6
+vCPUs, 12 GiB, nested under Virtualization.framework), as a Flatcar
+box. **x86-64:** a Flatcar 4757.2.3 VM (Linux 6.12.114, 8 vCPUs,
+14 GiB) under Cloud Hypervisor on a Debian 13 host (Threadripper
+9980X), once as a Flatcar box and once with `--shared-host`. Guest
+image 0.0.0-ci.123 for each arch. The suite ran with its own targets
+only: no `CREW_CONFORMANCE_TARGETS`, `CREW_CONFORMANCE_EGRESS` or
+`CREW_CONFORMANCE_KIND`, so item 4 has no kind cluster and item 5 no
+LAN or tailnet targets beyond the script's. Times are from `vm.start`
+as the agent took it.
+
+| # | arm64, Flatcar box | x86-64, Flatcar box | x86-64, shared host |
+|---|---|---|---|
+| 1 | **Pass.** Payload 2.3 s after `vm.start` (2.0 to 2.9 s over four runs) | **Pass.** 1.14 s | **Pass.** 1.12 s |
+| 2 | **Pass.** `nproc` matches; MemTotal 7, 6, 10 and 14 MiB short at 1, 2, 4 and 8 GiB | **Pass.** MemTotal 4 and 5 MiB over at 1 and 2 GiB, 4 and 6 short at 4 and 8 | **Pass**, the same |
+| 3 | **Pass**: `vda` is `disk_gib`, ext4 grown to all of it, written and synced | **Pass** | **Pass** |
+| 4 | **Pass** but kind and the private pull. DNS, `https://github.com`, two pulls through the cache (23 hits, its store warm), `docker run`, buildx, Node `fetch` and Python `requests` | **Pass**, the same | **Pass**, the same |
+| 5 | **Pass** for the script's targets: metadata, CGNAT, benchmark ranges, the vmnet, IPv6 loopback and neighbours, spoofed sources, the connection cap | **Pass**, the same | **Pass**, the same, with the shared host's firewall |
+| 6 | **Pass.** A second fetch is refused; another VM's token is 401, from inside and from the host's address | **Pass** | **Pass** |
+| 7 | **Pass.** Graceful 511 ms (408 in the run before); forced 126 ms | **Pass.** 204 ms; 79 ms | **Pass.** 205 ms; 75 ms |
+| 8 | **Pass.** No unit, tap, `vm_pairs` element, jail or clone; the record (`console.log`, `exited.json`, `guest.json`, `vm.json`, `vmm.stderr`) until the sweep | **Pass** | **Pass** |
+| 9 | **Pass.** The agent down 5.0 s: the VM adopted, a new epoch, 400 of 400 lines | **Pass** | **Pass** |
+| 10 | **Pass.** systemd's `RuntimeMaxSec`, 40.2 s into the agent's absence | **Pass.** 41.9 s | **Pass.** 41.9 s |
+| 11 | **Pass.** 20 at once (1 vCPU, 1 GiB): to payload p50 10.4 s, p95 11.1 s, max 11.2 s; to ready p50 31.7 s, p95 47.2 s (19.7 and 37.9 s in the run before; two other VMs were up on the Mac during this one) | **Pass.** To payload p50 4.5 s, p95 4.9 s, max 5.1 s; to ready p50 8.5 s, p95 8.8 s | **Pass.** To payload p50 4.5 s, p95 5.3 s, max 5.7 s; to ready p50 8.4 s, p95 8.9 s |
+| 12 | **Pass.** The guest wrote 8.8 MB to the console in the 15 minutes the check allows; `console.log` 8,388,608 bytes after, and at most 8,397,803 between passes. API flood: 3,976,355 bytes in 107 `vm.log` and one marker | **Pass.** 35.7 MB in 15 minutes; 8,388,608 after, at most 8,430,231 | **Pass.** 8,388,608 after, at most 8,433,397 |
+
+**Against Firecracker** on the same arm64 VM and image, from the base
+of this change: single boot 1.9 to 2.9 s; 20 at once to payload p50
+9.6 s, max 10.9 s, and to ready p50 85.5 s; graceful stop 307 ms,
+forced 76 ms. Cloud Hypervisor is level on boot, about 0.1 to 0.2 s
+slower to stop, and reaches ready in 20 concurrent guests in well under
+half the time (three more Firecracker rounds measured 82 to 88 s).
+There is no Firecracker run on the x86-64 VM to compare with.
+
+**Findings from these runs:**
+
+- **An arm64 guest with an odd number of MiB boots about seven times
+  slower** under Cloud Hypervisor on this nested VM: 2133 MiB took 13.6
+  and 14.8 s to its first API request where 2134, 2048 and 2176 took
+  1.9 s. Hence `cloudMemoryMiB` ("Linux driver notes"). Not seen on x86-64 or under Firecracker; not tried on arm64
+  hardware.
+- **The arm64 dev VM slows to a crawl after about 60 guest starts in
+  one boot,** with either VMM: from a fresh boot, three rounds of item
+  11 pass at about 10.5 s to payload and the fourth and fifth fail
+  (no guest fetches its payload in 180 s), under Cloud Hypervisor and
+  under Firecracker alike. All six vCPUs are then in guest time, with
+  no memory pressure, failed huge-page allocations or leftover units,
+  taps or cgroups on the Flatcar VM. Rebooting it clears it, and the
+  whole suite (about 45 guests) fits in one boot. The x86-64 VM ran
+  both suites back to back in one boot with no change. So it's the
+  nested rig on the Mac, not the driver; reboot the dev VM before a
+  recorded run.
+- **A laptop that sleeps mid-run** leaves the dev VM's clock behind and
+  its timings worthless; those runs were thrown away.
+
+**The move from Firecracker, on real boxes** (two arm64 Flatcar VMs on
+the M4 Max, enrolled with Crew 0.3.2's control plane and agent, each
+after a Firecracker job; the release under test built from this tree
+as 0.4.0 and signed with the test key):
+
+- **A reprovision in place** (`flatcar-reset` with the page's command):
+  the upgrade unit moved the agent from 0.3.2 to 0.4.0 in 5.7 s and
+  set the driver. The same box row, identity and SSH host keys; offline
+  1 min 44 s, 85 s of it Flatcar fetching the Tailscale extension.
+  After **Accept** and **Undrain** a job's VM booted 3 s after it
+  queued, as `crew-vmctl cloud-run-as` in `crew-jobs.slice`. A second
+  reboot did nothing in 35 ms and left `agent/env` as it was.
+- **With no network at that boot:** 61 attempts over 5 minutes, the
+  console's "couldn't move" line, and the box back on its 0.3.2 pair
+  under the new OS disk's units, where it rejoined and ran a
+  Firecracker job. The next boot with the network up finished the move.
+- **Power cut** (the VM killed) during the download, between the two
+  links, between them with no network at the next boot, and after both
+  links but before the settings: each next boot found the state the
+  design expects (root's half put back first when the links disagreed)
+  and the box ended on 0.4.0 with a Cloud Hypervisor job passing.
+- **A box pinned to 0.3.2 before the move** was sent that release
+  while it waited for approval, and its new agent refused it twice.
+  Fixed (a pin from before the move doesn't count until the move is
+  accepted) and checked on the same box.
+- `agent/0.3.2` and `root/0.3.2` stay on the data disk after a move,
+  with no link to them.
+
+**Not covered:**
+
+- **`linux-metal` on a physical machine.** Both architectures ran as
+  Flatcar VMs with nested KVM. The arm64 slowdowns above haven't been
+  tried on arm64 hardware.
+- **A `linux-vm` under QEMU,** which is what the launcher starts: the
+  x86-64 VM ran under Cloud Hypervisor.
+- **The move on x86-64.** It ran on arm64 only; the x86-64 runs
+  installed this tree directly. An x86-64 box also needs a guest image
+  with a PVH entry, which the agent's check was run against real
+  kernels for (the current build has one, 0.3.2's doesn't) but no
+  moved box.
+- **`crew-box reimage` and the live-image install:** the reprovisions
+  were `flatcar-reset`.
+- **Items 4 and 5 beyond the script's own targets,** as in the
+  Firecracker runs' gaps above, and kind.
