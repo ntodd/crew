@@ -194,7 +194,11 @@ capabilities.
 4. In the box page's **Reprovision** panel, choose the box's
    architecture. The panel names the release the Ignition brings (it
    should be the one you updated to); if it says this control plane has
-   no release for the target, the Ignition can't move the box. On a
+   no release for the target, the Ignition can't move the box. If it
+   names 0.3.2, stop: boxes follow the newest full release ahead of any
+   prerelease, so a control plane running a prerelease still hands out
+   0.3.2, which leaves a box on Firecracker and can't be installed on a
+   new one. Move boxes with a full release. On a
    `linux-metal` box, check the OS disk's `/dev/disk/by-id/` path (the
    page fills in the one the box was added with) and, on a box with a
    separate data disk, the data disk. Add a break-glass SSH key if you

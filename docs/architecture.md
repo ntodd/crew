@@ -975,6 +975,17 @@ that history still shows.
   that counts. Under disk pressure an image the box can't boot is
   evicted ahead of the ones it can, unless it's the default.
   arm64 boots the `Image` as it is.
+- **The control plane doesn't know which VMM a release ships.** A
+  release's rows hold its checksum, signature and path, nothing about
+  what's in the tarball. So the pin picker still offers a stored
+  Firecracker release to a Cloud Hypervisor box (its agent refuses it,
+  the page shows the failure, and clearing the pin puts it right), and
+  the version boxes follow passes over prereleases while a full release
+  is stored: were the first Cloud Hypervisor release a prerelease, with
+  0.3.2 still in the store, Ignitions would bring 0.3.2, which moves no
+  box and which a new box's install refuses. The first one has to be a
+  full release. Reading `bin/cloud-hypervisor` from the tarball when a
+  release is registered would settle both.
 - **crew-net's shipped units have an ordering cycle:** `crew-net.service`
   (default dependencies, so after `basic.target`) is `Before=` the socket,
   which (also with defaults) is before `sockets.target` and so before
