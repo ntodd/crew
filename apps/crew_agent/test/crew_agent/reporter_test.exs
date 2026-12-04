@@ -127,7 +127,7 @@ defmodule CrewAgent.ReporterTest do
 
     state = await("image.state").payload
     assert %{image_id: ^old, state: "failed"} = state
-    assert state.error =~ "no PVH entry"
+    assert state.error =~ "isn't an ELF vmlinux with a PVH entry"
     assert quiet?(pid, "image.state")
   end
 end

@@ -1,37 +1,61 @@
 defmodule CrewAgent.Images.Kernel do
   @moduledoc """
-  What a guest kernel offers Cloud Hypervisor. On x86-64 it loads an
-  uncompressed ELF `vmlinux` and starts it only at its PVH entry point,
-  which the kernel names in a PT_NOTE segment: Xen's
-  `XEN_ELFNOTE_PHYS32_ENTRY` (note name "Xen", type 18), present when the
-  kernel is built with `CONFIG_PVH`. Guest images up to 0.3.2 were built
+  Whether Cloud Hypervisor boots a guest kernel on x86-64 at its PVH
+  entry point, which the kernel names in a PT_NOTE segment: Xen's
+  `XEN_ELFNOTE_PHYS32_ENTRY` (note name "Xen", type 18), present when
+  it's built with `CONFIG_PVH`. Guest images up to 0.3.2 were built
   without it, for Firecracker, which starts the kernel at its ELF entry.
 
-  The kernel is tens of MiB, so only the ELF header, the program headers
-  and the note segments are read, each bounded, and nothing in the file
-  makes this raise: anything that isn't a well-formed little-endian
-  ELF64 file has no PVH entry.
+  Cloud Hypervisor v54.1 loads the kernel with linux-loader 0.14.0's
+  `Elf::load`, and these are its rules:
+
+  - the ELF header: the magic, little-endian, `e_phentsize` exactly 56,
+    `e_phoff` past the header and `e_entry` at 1 MiB or above
+    (HIGH_RAM_START). The class isn't looked at: the header is read as
+    ELF64's.
+  - every one of the `e_phnum` program headers is read whole, in turn;
+  - a PT_LOAD with bytes in the file is read whole;
+  - each PT_NOTE is walked for the note (`parse_elf_note`), and the last
+    one's answer is the one it boots by;
+  - notes are read at 4-byte alignment, whatever the segment's
+    `p_align`, one after another while the next starts inside the
+    segment's `p_filesz`; one that starts there is read from the file
+    wherever it ends;
+  - a PHYS32_ENTRY note named "Xen" with under 4 bytes of descriptor, a
+    note whose aligned sizes don't fit 32 bits, or anything that can't
+    be read fails the load.
+
+  When the ELF load fails Cloud Hypervisor tries the file as a bzImage,
+  which it boots without PVH; Crew ships only an uncompressed ELF
+  `vmlinux`, so that isn't followed here. Nor is whether the loadable
+  segments fit the VM's memory, which depends on its size. And the walk
+  gives up after 4096 notes, where a kernel has a dozen.
+
+  The kernel is tens of MiB, so only the headers and the notes are
+  read, and nothing in the file makes this raise.
   """
 
   import Bitwise
 
+  @pt_load 1
   @pt_note 4
   @phys32_entry 18
   @ehdr_size 64
   @phdr_size 56
-  # vmlinux has a handful of program headers and a notes segment of a
-  # few hundred bytes.
-  @max_phnum 64
-  @max_phentsize 256
-  @max_note_bytes 64 * 1024
+  @nhdr_size 12
+  @note_align 4
+  @high_ram_start 0x10_0000
+  @max_notes 4096
+  @u32_max 0xFFFF_FFFF
+  @u64_max 0xFFFF_FFFF_FFFF_FFFF
 
-  @doc "Whether the ELF file at `path` has Xen's PHYS32_ENTRY note, the PVH entry."
+  @doc "Whether Cloud Hypervisor boots the ELF kernel at `path` at its PVH entry."
   @spec pvh?(Path.t()) :: boolean()
   def pvh?(path) do
     case :file.open(path, [:read, :raw, :binary]) do
       {:ok, fd} ->
         try do
-          find_pvh(fd)
+          load(fd) == :present
         after
           :file.close(fd)
         end
@@ -43,68 +67,94 @@ defmodule CrewAgent.Images.Kernel do
     _ -> false
   end
 
-  defp find_pvh(fd) do
-    with {:ok, phoff, phentsize, phnum} <- header(fd),
-         {:ok, table} <- read_exact(fd, phoff, phentsize * phnum) do
-      table
-      |> phdrs(phentsize)
-      |> Enum.any?(&note_segment_has_pvh?(fd, &1))
+  # :present, :absent (the last note segment has no PVH note), :ignored
+  # (there's none), or :error (the load fails).
+  defp load(fd) do
+    with {:ok, size} <- :file.position(fd, :eof),
+         {:ok, phoff, phnum} <- header(fd),
+         {:ok, table} <- read_exact(fd, phoff, phnum * @phdr_size) do
+      Enum.reduce_while(phdrs(table), :ignored, &segment(fd, size, &1, &2))
     else
-      _ -> false
+      _ -> :error
     end
   end
 
-  # e_ident: the magic, ELFCLASS64, ELFDATA2LSB; then e_phoff, e_phentsize
-  # and e_phnum.
   defp header(fd) do
     case read_exact(fd, 0, @ehdr_size) do
       {:ok,
-       <<0x7F, "ELF", 2, 1, _::binary-size(10), _type::16, _machine::16, _version::32, _entry::64,
-         phoff::little-64, _shoff::64, _flags::32, _ehsize::16, phentsize::little-16,
-         phnum::little-16, _::binary>>}
-      when phentsize >= @phdr_size and phentsize <= @max_phentsize and phnum in 1..@max_phnum ->
-        {:ok, phoff, phentsize, phnum}
+       <<0x7F, "ELF", _class, 1, _::binary-size(10), _type::16, _machine::16, _version::32,
+         entry::little-64, phoff::little-64, _shoff::64, _flags::32, _ehsize::16,
+         @phdr_size::little-16, phnum::little-16, _::binary>>}
+      when entry >= @high_ram_start and phoff >= @ehdr_size ->
+        {:ok, phoff, phnum}
 
       _ ->
         :error
     end
   end
 
-  defp phdrs(table, phentsize) do
-    for <<entry::binary-size(^phentsize) <- table>>,
-        <<@pt_note::little-32, _flags::32, offset::little-64, _vaddr::64, _paddr::64,
-          filesz::little-64, _memsz::64, align::little-64, _::binary>> <- [entry],
-        do: {offset, filesz, align}
+  defp phdrs(table) do
+    for <<type::little-32, _flags::32, offset::little-64, _vaddr::64, paddr::little-64,
+          filesz::little-64, memsz::little-64, _align::64 <- table>>,
+        do: {type, offset, filesz, paddr, memsz}
   end
 
-  defp note_segment_has_pvh?(fd, {offset, size, align}) do
-    size <= @max_note_bytes and
-      case read_exact(fd, offset, size) do
-        {:ok, notes} -> pvh_note?(notes, if(align == 8, do: 8, else: 4))
-        _ -> false
-      end
+  defp segment(_fd, size, {@pt_load, offset, filesz, paddr, memsz}, found) when filesz > 0 do
+    if offset + filesz <= size and paddr + memsz <= @u64_max,
+      do: {:cont, found},
+      else: {:halt, :error}
   end
 
-  # Each note: namesz, descsz and type, then the name and the descriptor,
-  # each padded to the segment's alignment. A note whose sizes run past
-  # the segment ends the search.
-  defp pvh_note?(<<namesz::little-32, descsz::little-32, type::little-32, rest::binary>>, align) do
-    name_len = pad(namesz, align)
-    desc_len = pad(descsz, align)
-
-    case rest do
-      <<name::binary-size(^name_len), desc::binary-size(^desc_len), more::binary>> ->
-        (type == @phys32_entry and binary_part(name, 0, namesz) == "Xen\0" and descsz >= 4 and
-           byte_size(desc) >= 4) or pvh_note?(more, align)
-
-      _ ->
-        false
+  defp segment(fd, _size, {@pt_note, offset, filesz, _, _}, _found) do
+    case notes(fd, offset, filesz, 0, @max_notes) do
+      :error -> {:halt, :error}
+      found -> {:cont, found}
     end
   end
 
-  defp pvh_note?(_notes, _align), do: false
+  defp segment(_fd, _size, _phdr, found), do: {:cont, found}
 
-  defp pad(n, align), do: n + align - 1 &&& -align
+  defp notes(_fd, _offset, filesz, at, _left) when at >= filesz, do: :absent
+  defp notes(_fd, _offset, _filesz, _at, 0), do: :error
+
+  defp notes(fd, offset, filesz, at, left) do
+    with {:ok, <<namesz::little-32, descsz::little-32, type::little-32>>} <-
+           read_exact(fd, offset + at, @nhdr_size),
+         {:ok, pvh?} <- xen?(fd, offset + at + @nhdr_size, type, namesz) do
+      if pvh?,
+        do: entry(fd, offset + at + @nhdr_size + align(namesz), descsz),
+        else: next(fd, offset, filesz, at, left, namesz, descsz)
+    else
+      _ -> :error
+    end
+  end
+
+  # Only a PHYS32_ENTRY note with a 4-byte name has its name read.
+  defp xen?(fd, at, @phys32_entry, 4) do
+    with {:ok, name} <- read_exact(fd, at, 4), do: {:ok, name == "Xen\0"}
+  end
+
+  defp xen?(_fd, _at, _type, _namesz), do: {:ok, false}
+
+  defp next(fd, offset, filesz, at, left, namesz, descsz) do
+    {name, desc} = {align(namesz), align(descsz)}
+
+    if name > @u32_max or desc > @u32_max,
+      do: :error,
+      else: notes(fd, offset, filesz, at + @nhdr_size + name + desc, left - 1)
+  end
+
+  # The 32-bit entry address.
+  defp entry(_fd, _at, descsz) when descsz < 4, do: :error
+
+  defp entry(fd, at, _descsz) do
+    case read_exact(fd, at, 4) do
+      {:ok, _} -> :present
+      :error -> :error
+    end
+  end
+
+  defp align(n), do: n + @note_align - 1 &&& -@note_align
 
   # Exactly `size` bytes at `offset`, or :error: a file cut short is no
   # better than one without the note.

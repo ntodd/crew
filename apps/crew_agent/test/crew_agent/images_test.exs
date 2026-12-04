@@ -317,7 +317,7 @@ defmodule CrewAgent.ImagesTest do
                Enum.sort([%{id: old, state: "failed"}, %{id: new, state: "ready"}])
 
       assert {:error, why} = Images.usable(ctx.x64, old)
-      assert why =~ "no PVH entry"
+      assert why =~ "isn't an ELF vmlinux with a PVH entry"
       assert why =~ "0.3.2"
       assert why =~ "default"
       assert Images.usable(ctx.x64, new) == :ok
@@ -330,7 +330,7 @@ defmodule CrewAgent.ImagesTest do
       assert {:error, "image_unusable", message} =
                Images.prepare(%{id: old}, ctx.x64, @fast)
 
-      assert message =~ "no PVH entry"
+      assert message =~ "isn't an ELF vmlinux with a PVH entry"
       assert [%{state: "failed", error: ^message}] = image_events(old)
       # Kept: it's the box's, and an image.remove takes it.
       assert File.exists?(Images.kernel(ctx.x64, old))
@@ -341,8 +341,8 @@ defmodule CrewAgent.ImagesTest do
       f = fixture(ctx, kernel: ElfFixtures.kernel(pvh: false), arch: "x64")
 
       assert {:error, "image_unusable", message} = Images.prepare(f.image, ctx.x64, @fast)
-      assert message =~ "no PVH entry"
-      assert_failed(ctx, f, "no PVH entry", ctx.x64)
+      assert message =~ "isn't an ELF vmlinux with a PVH entry"
+      assert_failed(ctx, f, "isn't an ELF vmlinux with a PVH entry", ctx.x64)
       assert_received {:request, "kernel", _, _}
       refute_received {:request, "rootfs", _, _}
     end

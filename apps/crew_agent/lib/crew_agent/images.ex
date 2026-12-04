@@ -31,16 +31,17 @@ defmodule CrewAgent.Images do
       File.exists?(Path.join(d, "ready"))
   end
 
-  @no_pvh "the image's kernel has no PVH entry, which Cloud Hypervisor needs to boot it on " <>
-            "x86-64 (guest images up to 0.3.2 were built without one): make a newer x64 image " <>
-            "the default"
+  @no_pvh "the image's kernel isn't an ELF vmlinux with a PVH entry, which Crew needs to boot " <>
+            "an x86-64 guest under Cloud Hypervisor (guest images up to 0.3.2 were built " <>
+            "without one): make a newer x64 image the default"
 
   @doc """
   Whether this box can boot the image's kernel: `:ok`, or `{:error,
-  why}` for the admin. Cloud Hypervisor starts an x86-64 kernel only at
-  its PVH entry (`CrewAgent.Images.Kernel`), which guest images up to
-  0.3.2 lack; on arm64 it boots the `Image` as it is, and the other
-  drivers take any kernel.
+  why}` for the admin. Crew boots an x86-64 guest under Cloud
+  Hypervisor only from an ELF `vmlinux` with a PVH entry
+  (`CrewAgent.Images.Kernel`), which guest images up to 0.3.2 lack; on
+  arm64 it boots the `Image` as it is, and the other drivers take any
+  kernel.
   """
   def usable(config, image_id), do: kernel_usable(config, kernel(config, image_id))
 
