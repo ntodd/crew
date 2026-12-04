@@ -994,6 +994,20 @@ defmodule CrewWeb.BoxLiveTest do
       assert has_element?(view, "#driver-moved")
       refute has_element?(view, "#driver-moved", "pin")
     end
+
+    # Accepting the move clears the pin, so none is offered until then.
+    test "offers no pin until the move is accepted", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      refute has_element?(view, "#pin-agent")
+      assert has_element?(view, "#pin-after-approval", "once its move to Cloud Hypervisor")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert has_element?(view, "#pin-agent")
+      refute has_element?(view, "#pin-after-approval")
+    end
   end
 
   describe "the agent's version (§20.2)" do

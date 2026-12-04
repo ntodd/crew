@@ -340,6 +340,28 @@ defmodule Crew.Agents.UpdatesTest do
       assert update_command().payload.version == "0.2.0"
     end
 
+    # Accepting the move clears the pin (Boxes.approve_capabilities/3), so
+    # one set in between would be lost: there's none until it's accepted.
+    test "can't be pinned while its move to Cloud Hypervisor waits for an admin", ctx do
+      box =
+        ctx.box
+        |> Ecto.Changeset.change(
+          capabilities: capabilities(driver: "cloud-hypervisor"),
+          needs_approval: true
+        )
+        |> Repo.update!()
+
+      assert {:error, %Ecto.Changeset{} = cs} = Boxes.pin_agent_version(ctx.admin, box, "0.2.0")
+      assert [message] = errors_on(cs).desired_agent_version
+      assert message =~ "accept its move to Cloud Hypervisor first"
+      assert is_nil(Repo.reload!(box).desired_agent_version)
+
+      {:ok, box} = Boxes.approve_capabilities(ctx.admin, box, Boxes.report_digest(box))
+
+      assert {:ok, %{desired_agent_version: "0.2.0"}} =
+               Boxes.pin_agent_version(ctx.admin, box, "0.2.0")
+    end
+
     test "is one by its pinned driver before it has reported", ctx do
       box = ctx.box |> Ecto.Changeset.change(capabilities: nil) |> Repo.update!()
       assert Crew.Boxes.Box.firecracker?(box)

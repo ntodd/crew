@@ -597,9 +597,17 @@ defmodule CrewWeb.BoxLive.Show do
             <span class="font-mono text-xs">{Releases.store_dir()}</span>
             and restart the control plane.
           </p>
+          <p
+            :if={Scope.admin?(@current_scope) and Boxes.Box.moved_to_cloud_hypervisor?(@box)}
+            id="pin-after-approval"
+            class="mt-3 text-sm text-ink-2"
+          >
+            Pin a version once its move to Cloud Hypervisor is accepted: accepting it clears any pin.
+          </p>
           <form
             :if={
-              Scope.admin?(@current_scope) and @versions != [] and not Boxes.Box.firecracker?(@box)
+              Scope.admin?(@current_scope) and @versions != [] and not Boxes.Box.firecracker?(@box) and
+                not Boxes.Box.moved_to_cloud_hypervisor?(@box)
             }
             id="pin-agent"
             phx-submit="pin_agent"

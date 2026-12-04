@@ -1207,23 +1207,33 @@ defmodule Crew.Boxes do
 
   # Clearing a pin is always fine (validate_change skips nil). A box on
   # Firecracker gets no updates (Crew.Agents.Updates), so it's pinned to
-  # none.
+  # none; nor is one whose move to Cloud Hypervisor waits for an admin,
+  # since accepting it clears the pin (accept_capabilities/2).
   defp validate_pin(changeset, box) do
     Ecto.Changeset.validate_change(changeset, :desired_agent_version, fn _, version ->
-      case Box.firecracker?(box) || Crew.Agents.Updates.target(box) do
-        true ->
+      target = Crew.Agents.Updates.target(box)
+
+      cond do
+        Box.firecracker?(box) ->
           [
             desired_agent_version:
               "the box still runs Firecracker; reprovision it to move it to Cloud Hypervisor first"
           ]
 
-        nil ->
+        Box.moved_to_cloud_hypervisor?(box) ->
+          [
+            desired_agent_version:
+              "accept its move to Cloud Hypervisor first; accepting it clears the pin"
+          ]
+
+        is_nil(target) ->
           [desired_agent_version: "the box hasn't joined yet, so its target isn't known"]
 
-        target ->
-          if version in Crew.Agents.Releases.versions(target),
-            do: [],
-            else: [desired_agent_version: "there's no #{version} release for #{target}"]
+        version in Crew.Agents.Releases.versions(target) ->
+          []
+
+        true ->
+          [desired_agent_version: "there's no #{version} release for #{target}"]
       end
     end)
   end
