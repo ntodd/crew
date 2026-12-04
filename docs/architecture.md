@@ -871,7 +871,15 @@ that history still shows.
   moves the box again: a downgrade an admin allowed afterwards, which
   leaves the floor where it was, isn't undone at the next reboot. A
   first install writes the record too, and so does a run that finds the
-  agent already on the Ignition's release.
+  agent already on the Ignition's release. The record is on a different
+  disk from the links it speaks for, so it's written only after
+  `agent/current` has moved and the data disk is synced, by a rename (a
+  torn write never reads as applied), and one whose move the next boot
+  had to put back is ignored. `crew-root-install` writes it as well
+  whenever it installs an update's root half: from the first update on,
+  the control plane decides the box's release, not the Ignition, so a
+  boot-time move that failed and an update that then got the box there
+  don't leave a later downgrade to be undone.
 - **A move changes the box over in an order that leaves a pair that
   runs together.** Both halves go in place beside the ones the box runs
   and are synced first: root's from its own directory in `root/`, the
@@ -888,7 +896,8 @@ that history still shows.
   failed, ahead of the agent starting; the next boot tries the same
   release again. Before `root/current` moves, `root/moving` records the
   release the move started from and the one it moves to, and it goes
-  once `agent/current` has moved. The next boot's run reads it first,
+  once `agent/current` has moved and the data disk is synced. The next
+  boot's run reads it first,
   before it looks at the Ignition's release: a move a power cut stopped
   between the two links is put back, whatever release that Ignition
   brings, or none, before anything runs the agent or root's half; then
@@ -898,7 +907,11 @@ that history still shows.
   runs the same check as `ExecStopPost` (`agent-install.sh reconcile`),
   which systemd runs however the script ended and counts in the unit's
   ordering, so a run that was killed between the links (a timeout, the
-  OOM killer) is put back before that boot starts anything. An Ignition
+  OOM killer) is put back before that boot starts anything. Killing the
+  whole unit (`systemctl kill -s KILL`) kills that hook as it starts,
+  which a real box showed, so `crew-root-units`, which crew-net, the
+  agent and the cache come after, runs the check again as
+  `ExecStartPre`. An Ignition
   saved from before this release has no such unit: a stopped move is
   finished with this release's Ignition, not an older file. The move sets
   `CREW_DRIVER=cloud-hypervisor` in the existing `agent/env`, leaving
@@ -1379,7 +1392,8 @@ plane, `CrewAgent.Updater` on the agent, `crew-root-install` and
   (`/etc/crew-box/release-key.pem`, which the Ignition now writes in the
   reprovision mode too), installs the root half with the first install's
   code (`lib.sh`'s `root_half`), moves `root/current`, puts the units in
-  place, and answers `ok <nonce> <version>` or `error <nonce> <why>` in
+  place, records the Ignition's release as applied when the box has a
+  `release.env` (above), and answers `ok <nonce> <version>` or `error <nonce> <why>` in
   `root/update.result`. The agent waits for its nonce (3 minutes at
   most), then moves its own `current` and restarts crew-cache through
   `crew-vmctl restart-cache`.
@@ -1731,6 +1745,17 @@ as 0.4.0 and signed with the test key):
   links but before the settings: each next boot found the state the
   design expects (root's half put back first when the links disagreed)
   and the box ended on 0.4.0 with a Cloud Hypervisor job passing.
+- **The script killed between the two links,** the box left running:
+  the unit's `ExecStopPost` put root's half back 3 ms before crew-net
+  and `crew-root-units` started, the box ran its 0.3.2 pair, and the
+  next boot finished the move. Killing the whole unit
+  (`systemctl kill -s KILL`) killed the hook as well and that boot ran
+  root 0.4.0 with the 0.3.2 agent; fixed (`crew-root-units` runs the
+  check first) and run again on the same box.
+- **A downgrade an admin allowed** after a move (to 0.4.1, then pinned
+  back to 0.4.0, the floor left at 0.4.1) stayed across a reboot. With
+  `release-applied` removed by hand the same reboot moved the box to
+  0.4.1 again, so the record is what holds it.
 - **A box pinned to 0.3.2 before the move** was sent that release
   while it waited for approval, and its new agent refused it twice.
   Fixed (a pin from before the move doesn't count until the move is
