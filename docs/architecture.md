@@ -1779,6 +1779,12 @@ as 0.4.0 and signed with the test key):
   while it waited for approval, and its new agent refused it twice.
   Fixed (a pin from before the move doesn't count until the move is
   accepted) and checked on the same box.
+- **The scripts as they ended up** (09efb337), on a fresh box: the
+  move in place changed only `CREW_DRIVER` in `agent/env`, left
+  `release-applied` at 0.4.0 and no `root/moving`, and the box was
+  offline about 35 s; an update from the control plane to 0.4.1 was
+  confirmed in 6 s with the record rewritten by `crew-root-install`; a
+  reboot then moved nothing, and a job passed at each stage.
 - `agent/0.3.2` and `root/0.3.2` stay on the data disk after a move,
   with no link to them.
 
