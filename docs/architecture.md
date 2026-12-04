@@ -1746,7 +1746,7 @@ as 0.4.0 and signed with the test key):
   design expects (root's half put back first when the links disagreed)
   and the box ended on 0.4.0 with a Cloud Hypervisor job passing.
 - **The script killed between the two links,** the box left running:
-  the unit's `ExecStopPost` put root's half back 3 ms before crew-net
+  the unit's `ExecStopPost` put root's half back about 4 ms before crew-net
   and `crew-root-units` started, the box ran its 0.3.2 pair, and the
   next boot finished the move. Killing the whole unit
   (`systemctl kill -s KILL`) killed the hook as well and that boot ran
