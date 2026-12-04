@@ -308,6 +308,70 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     assert {_, 1} = sh(ctx, "root-install.sh")
   end
 
+  # The agent's own half of an update (CrewAgent.Updater): its release
+  # beside the others, and agent/current moved to it.
+  defp agent_takes(ctx, version) do
+    agent = Path.join(ctx.data, "agent")
+
+    unless File.dir?(Path.join(agent, version)),
+      do: File.cp_r!(Path.join(agent, "0.3.0"), Path.join(agent, version))
+
+    File.rm!(Path.join(agent, "current"))
+    File.ln_s!(version, Path.join(agent, "current"))
+  end
+
+  defp applied(ctx), do: File.read(Path.join(ctx.etc, "release-applied"))
+
+  # A reprovision brings 0.4.0, whose move at boot fails; an ordinary
+  # update brings the box to 0.4.0 anyway, and an admin then allows one
+  # back to 0.3.0, with root's floor at 0.4.0. The OS disk's release is
+  # the control plane's to decide from the first update on: the boot
+  # after the downgrade leaves the box on 0.3.0.
+  test "an update takes over from the Ignition's release, so a boot keeps a downgrade", ctx do
+    release_env = Path.join(ctx.etc, "release.env")
+
+    File.write!(
+      release_env,
+      release_env
+      |> File.read!()
+      |> String.replace(~s(CREW_VERSION="0.3.0"), ~s(CREW_VERSION="0.4.0"))
+      |> String.replace(~s(CREW_AGENT_URL="file://), ~s(CREW_AGENT_URL="file:///missing))
+    )
+
+    File.rm!(Path.join(ctx.etc, "provision.env"))
+    assert {out, 1} = sh(ctx, "agent-install.sh")
+    assert out =~ "couldn't download the agent"
+    assert applied(ctx) == {:ok, "0.3.0\n"}
+
+    stage(ctx, "0.4.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    agent_takes(ctx, "0.4.0")
+    assert applied(ctx) == {:ok, "0.4.0\n"}
+
+    File.write!(Path.join(ctx.etc, "allow-downgrade"), "0.3.0\n")
+    stage(ctx, "0.3.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    agent_takes(ctx, "0.3.0")
+    assert root_current(ctx) == "0.3.0"
+    assert File.read!(Path.join(ctx.data, "root/version-floor")) == "0.4.0\n"
+
+    assert {out, 0} = sh(ctx, "agent-install.sh")
+    assert out =~ "the agent is installed (0.3.0)"
+    refute out =~ "downloading"
+    assert File.read_link!(Path.join(ctx.data, "agent/current")) == "0.3.0"
+    assert root_current(ctx) == "0.3.0"
+  end
+
+  # A box without an Ignition's release has nothing to take over.
+  test "an update records nothing without a release.env", ctx do
+    File.rm!(Path.join(ctx.etc, "release.env"))
+    File.rm!(Path.join(ctx.etc, "release-applied"))
+    stage(ctx, "0.4.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    assert root_current(ctx) == "0.4.0"
+    assert {:error, :enoent} = applied(ctx)
+  end
+
   test "without a nonce there's no one to answer, and nothing is done", ctx do
     stage(ctx, "0.4.0", fields: [NONCE: "nope"])
     assert {_, 1} = sh(ctx, "root-install.sh")

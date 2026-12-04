@@ -124,9 +124,25 @@ check_release agent "$tmp/agent.tar.gz" "$version" "$target" "$agent_sha" "$agen
 check_release cache "$tmp/cache.tar.gz" "$version" "$target" "$cache_sha" "$cache_sig" \
   "$etc/release-key.pem" "$tmp" || refuse "$why"
 
+# taken_over: from an update on, the control plane decides the box's
+# release, not the OS disk's Ignition, so the release in its release.env
+# counts as applied (agent-install.sh, lib.sh's write_applied): no boot
+# of this OS disk moves the box to it after an update an admin allows
+# back below it, whether or not the boot's own move ever finished. A
+# box still on Firecracker gets no updates (Crew.Agents.Updates), so its
+# boot keeps trying the move. Without a release.env, there's nothing to
+# record.
+taken_over() {
+  # shellcheck source=/dev/null
+  _ignition=$(. "$etc/release.env" 2>/dev/null && printf '%s' "${CREW_VERSION:-}") || return 0
+  release_version "$_ignition" || return 0
+  write_applied "$etc" "$_ignition" || say "couldn't record in $etc/release-applied that the Ignition's release is applied"
+}
+
 old=$(readlink "$root_dir/current" 2>/dev/null || true)
 if [ "$old" = "$version" ]; then
   say "root's half of $version is already installed"
+  taken_over
   answer ok "$version"
   exit 0
 fi
@@ -187,5 +203,6 @@ for d in "$root_dir"/*; do
   if release_version "$name"; then rm -rf "${root_dir:?}/$name"; fi
 done
 
+taken_over
 say "installed root's half of $version"
 answer ok "$version"
