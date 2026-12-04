@@ -874,8 +874,10 @@ that history still shows.
   agent already on the Ignition's release. The record is on a different
   disk from the links it speaks for, so it's written only after
   `agent/current` has moved and the data disk is synced, by a rename (a
-  torn write never reads as applied), and one whose move the next boot
-  had to put back is ignored. `crew-root-install` writes it as well
+  torn write never reads as applied) that is synced in turn, and when a
+  move has to be put back a record naming its target is removed, and
+  that synced, before root's half goes back: it stays gone if that
+  boot's download fails or only the check ran. `crew-root-install` writes it as well
   whenever it installs an update's root half: from the first update on,
   the control plane decides the box's release, not the Ignition, so a
   boot-time move that failed and an update that then got the box there
@@ -1404,7 +1406,9 @@ plane, `CrewAgent.Updater` on the agent, `crew-root-install` and
   reprovision mode too), installs the root half with the first install's
   code (`lib.sh`'s `root_half`), moves `root/current`, puts the units in
   place, records the Ignition's release as applied when the box has a
-  `release.env` (above), and answers `ok <nonce> <version>` or `error <nonce> <why>` in
+  `release.env` (above; on the disk before it answers, and if it can't
+  be written root's half goes back and the answer is an error), and
+  answers `ok <nonce> <version>` or `error <nonce> <why>` in
   `root/update.result`. The agent waits for its nonce (3 minutes at
   most), then moves its own `current` and restarts crew-cache through
   `crew-vmctl restart-cache`.
