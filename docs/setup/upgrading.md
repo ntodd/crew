@@ -239,6 +239,14 @@ capabilities.
      `lsblk` that the OS disk doesn't hold the data device. On a one-disk
      `linux-metal` box Crew's data is partition 10 of the OS disk: this
      Ignition keeps it, and installing Flatcar any other way erases it.
+     That includes an install that stops half way: if the machine loses
+     power after `flatcar-install` has written the disk and before it
+     has copied the Ignition in, the next boot from that disk has no
+     partition 10 and Flatcar grows its root filesystem over the data.
+     On a one-disk box you can reach over SSH, use the in-place reset
+     below instead, which never rewrites the partition table. If you do
+     use the live image there, don't let the machine boot from its disk
+     until the command has finished.
    - **In place, over SSH,** on a `linux-metal` box or a `linux-vm` built
      by hand, without the live image: copy the file to the box and run
      there
