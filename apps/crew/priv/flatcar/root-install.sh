@@ -131,18 +131,20 @@ check_release cache "$tmp/cache.tar.gz" "$version" "$target" "$cache_sha" "$cach
 # back below it, whether or not the boot's own move ever finished. A
 # box still on Firecracker gets no updates (Crew.Agents.Updates), so its
 # boot keeps trying the move. Without a release.env, there's nothing to
-# record.
+# record. The record is on the disk before root answers ok, or root
+# doesn't: the agent takes ok as the update done.
 taken_over() {
   # shellcheck source=/dev/null
   _ignition=$(. "$etc/release.env" 2>/dev/null && printf '%s' "${CREW_VERSION:-}") || return 0
   release_version "$_ignition" || return 0
-  write_applied "$etc" "$_ignition" || say "couldn't record in $etc/release-applied that the Ignition's release is applied"
+  write_applied "$etc" "$_ignition"
 }
+not_taken="couldn't record in $etc/release-applied that the Ignition's release is applied"
 
 old=$(readlink "$root_dir/current" 2>/dev/null || true)
 if [ "$old" = "$version" ]; then
   say "root's half of $version is already installed"
-  taken_over
+  taken_over || refuse "$not_taken"
   answer ok "$version"
   exit 0
 fi
@@ -189,6 +191,7 @@ CREW_BOX_DATA="$data" sh "$etc/root-units.sh" || back "the release's units didn'
 if ruleset_changed; then
   "$root_dir/current/bin/crew-vmctl" net-up || back "crew-vmctl net-up failed with $version's ruleset"
 fi
+taken_over || back "$not_taken"
 
 # Only the release this installation replaced can be selected for a root
 # rollback. Agent bookkeeping can neither select nor retain older versions.
@@ -203,6 +206,5 @@ for d in "$root_dir"/*; do
   if release_version "$name"; then rm -rf "${root_dir:?}/$name"; fi
 done
 
-taken_over
 say "installed root's half of $version"
 answer ok "$version"

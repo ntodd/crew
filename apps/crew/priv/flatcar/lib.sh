@@ -98,11 +98,14 @@ record_version_floor() {
 # write_applied <etc dir> <version>: records in <etc>/release-applied
 # that release.env's release, <version>, is applied (agent-install.sh).
 # Written beside it and renamed into place, so a torn write never reads
-# as one. Fails, leaving none, when it can't be written.
+# as one, and synced before the caller goes on: it's on the OS disk, a
+# filesystem apart from the data disk's links, which may be on the disk
+# already. Fails, leaving none, when it can't be written.
 write_applied() {
   if (printf '%s\n' "$2" > "$1/release-applied.new") 2>/dev/null &&
     mv -f "$1/release-applied.new" "$1/release-applied" 2>/dev/null; then
-    return 0
+    sync
+    return
   fi
   rm -f "$1/release-applied.new" 2>/dev/null || true
   return 1

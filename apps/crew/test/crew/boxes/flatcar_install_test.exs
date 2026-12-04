@@ -814,12 +814,14 @@ defmodule Crew.Boxes.FlatcarInstallTest do
   # cut, the next boot's Ignition may also be another one: one with an
   # older release, the release the move started from, or none. And a
   # power cut may leave the data disk only what was synced, while the OS
-  # disk, another filesystem, keeps everything (`lost`).
+  # disk, another filesystem, keeps everything (`lost`), or the other way
+  # round (`lost_os`).
   describe "a move that stops part way" do
     @stops [
       failure: :same,
       power_cut: :same,
       lost: :same,
+      lost_os: :same,
       power_cut: :older,
       power_cut: :start,
       power_cut: :none
@@ -833,6 +835,12 @@ defmodule Crew.Boxes.FlatcarInstallTest do
       assert {_, 0} = install(reprovision_etc(full), full.data, stubs.env)
       steps = stubs.log |> File.read!() |> String.split("\n", trim: true)
       assert length(steps) > 10
+
+      # The record is on the OS disk before anything goes on.
+      record =
+        Enum.find_index(steps, &(&1 =~ ~r{^mv -f \S+/release-applied\.new \S+/release-applied$}))
+
+      assert record && Enum.at(steps, record + 1) =~ ~r/^sync/, inspect(steps)
 
       problems =
         for(n <- 1..length(steps), {how, next} <- @stops, do: {n, how, next})
@@ -959,25 +967,17 @@ defmodule Crew.Boxes.FlatcarInstallTest do
   end
 
   # The move, stopped after step n: by a failure, a power cut, or a power
-  # cut that leaves the data disk only what was synced. Its status.
+  # cut after which one disk has only what was synced. Its status.
   defp cut(sc, etc, agent, n, how) do
-    durable = Path.join(sc.root, "durable")
+    {disk, durable} = losing(sc, etc, how)
+    if disk, do: {_, 0} = System.cmd("cp", ["-a", disk, durable])
+    {_, status} = install(etc, sc.data, step_stubs(sc, cut_env(how, n, durable)).env)
 
-    env =
-      case how do
-        :failure -> [{"STUB_FAIL_AT", "#{n}"}]
-        :power_cut -> [{"STUB_STOP_AT", "#{n}"}]
-        :lost -> [{"STUB_STOP_AT", "#{n}"}, {"STUB_DURABLE", durable}]
-      end
-
-    if how == :lost, do: {_, 0} = System.cmd("cp", ["-a", sc.data, durable])
-    {_, status} = install(etc, sc.data, step_stubs(sc, env).env)
-
-    # The data disk comes back with what was synced; the OS disk with all
-    # of it. Its record of the release must never be ahead of the move.
-    if how == :lost do
-      File.rm_rf!(sc.data)
-      File.rename!(durable, sc.data)
+    # One disk comes back with what was synced, the other with all of it.
+    # The OS disk's record of the release must never be ahead of the move.
+    if disk do
+      File.rm_rf!(disk)
+      File.rename!(durable, disk)
 
       refute File.read(Path.join(etc, "release-applied")) == {:ok, "0.3.0\n"} and
                File.read_link(Path.join(agent, "current")) == {:ok, "0.2.0"},
@@ -986,6 +986,19 @@ defmodule Crew.Boxes.FlatcarInstallTest do
 
     status
   end
+
+  # The disk a cut loses unsynced writes on, and where the sync stub
+  # keeps what was synced of it.
+  defp losing(sc, _etc, :lost), do: {sc.data, Path.join(sc.root, "durable")}
+  defp losing(sc, etc, :lost_os), do: {etc, Path.join(sc.root, "durable-etc")}
+  defp losing(_sc, _etc, _how), do: {nil, nil}
+
+  defp cut_env(:failure, n, _durable), do: [{"STUB_FAIL_AT", "#{n}"}]
+  defp cut_env(:power_cut, n, _durable), do: [{"STUB_STOP_AT", "#{n}"}]
+  defp cut_env(:lost, n, durable), do: [{"STUB_STOP_AT", "#{n}"}, {"STUB_DURABLE", durable}]
+
+  defp cut_env(:lost_os, n, durable),
+    do: [{"STUB_STOP_AT", "#{n}"}, {"STUB_DURABLE_ETC", durable}]
 
   # After a power cut, the next boot runs this before the agent or root's
   # half, and here the network isn't up. Its Ignition is the same one, or
@@ -1073,14 +1086,19 @@ defmodule Crew.Boxes.FlatcarInstallTest do
     File.write!(count, "0\n")
     File.write!(log, "")
 
-    # sync, with STUB_DURABLE set, copies the data directory there: what
-    # the data disk keeps of a power cut, if it keeps only what was synced.
-    durable = """
-    if [ -n "${STUB_DURABLE:-}" ]; then
-      #{System.find_executable("rm")} -rf "$STUB_DURABLE"
-      #{System.find_executable("cp")} -a "$CREW_BOX_DATA" "$STUB_DURABLE"
-    fi
-    """
+    # sync, with STUB_DURABLE set, copies the data directory there (with
+    # STUB_DURABLE_ETC, /etc/crew-box's): what that disk keeps of a power
+    # cut, if it keeps only what was synced.
+    durable =
+      for {var, dir} <- [{"STUB_DURABLE", "CREW_BOX_DATA"}, {"STUB_DURABLE_ETC", "CREW_BOX_ETC"}],
+          into: "" do
+        """
+        if [ -n "${#{var}:-}" ]; then
+          #{System.find_executable("rm")} -rf "$#{var}"
+          #{System.find_executable("cp")} -a "$#{dir}" "$#{var}"
+        fi
+        """
+      end
 
     for name <- ~w(mv ln rm sync) do
       real = if name == "sync", do: ":", else: System.find_executable(name)

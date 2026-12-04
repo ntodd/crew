@@ -372,6 +372,56 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     assert {:error, :enoent} = applied(ctx)
   end
 
+  # The record is on the OS disk, a filesystem apart from the data disk's
+  # links: it's synced before root answers ok, which the agent takes as
+  # the update done (mv and sync logged, in order).
+  test "the record is on the disk before root answers ok", ctx do
+    log = Path.join(ctx.root, "calls.log")
+    stubs = Path.join(ctx.root, "order-stubs")
+    File.mkdir_p!(stubs)
+
+    for name <- ~w(mv sync) do
+      run = if name == "sync", do: "exit 0", else: ~s(exec #{System.find_executable(name)} "$@")
+
+      File.write!(Path.join(stubs, name), """
+      #!/bin/sh
+      echo "#{name} $*" >> "#{log}"
+      #{run}
+      """)
+
+      File.chmod!(Path.join(stubs, name), 0o755)
+    end
+
+    stage(ctx, "0.4.0")
+    path = Enum.join([stubs, ctx.bin, System.get_env("PATH")], ":")
+    assert {_, 0} = sh(ctx, "root-install.sh", [{"PATH", path}])
+    assert applied(ctx) == {:ok, "0.3.0\n"}
+
+    calls = log |> File.read!() |> String.split("\n", trim: true)
+
+    record =
+      Enum.find_index(calls, &(&1 =~ ~r{^mv -f \S+/release-applied\.new \S+/release-applied$}))
+
+    answer =
+      Enum.find_index(calls, &(&1 =~ ~r{^mv -f \S+/update\.result\.new \S+/update\.result$}))
+
+    assert record && answer && record < answer, inspect(calls)
+
+    assert Enum.any?(Enum.slice(calls, record..answer), &(String.trim(&1) == "sync")),
+           inspect(calls)
+  end
+
+  # A directory where the record's new copy goes: root can't record it,
+  # so it doesn't answer ok, and its half goes back.
+  test "an update whose record can't be written fails, and root goes back", ctx do
+    File.mkdir_p!(Path.join(ctx.etc, "release-applied.new"))
+    stage(ctx, "0.4.0")
+    assert {out, 1} = sh(ctx, "root-install.sh")
+    assert out =~ "couldn't record in #{ctx.etc}/release-applied"
+    assert result(ctx) =~ ~r/^error #{@nonce} couldn't record/
+    assert root_current(ctx) == "0.3.0"
+  end
+
   test "without a nonce there's no one to answer, and nothing is done", ctx do
     stage(ctx, "0.4.0", fields: [NONCE: "nope"])
     assert {_, 1} = sh(ctx, "root-install.sh")
