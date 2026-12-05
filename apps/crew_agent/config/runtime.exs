@@ -14,7 +14,9 @@ if config_env() != :test do
     end
   end
 
-  os_driver = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "firecracker"
+  # Every Linux box runs Cloud Hypervisor. CREW_DRIVER=firecracker, left
+  # in an older box's agent/env, loads as it too (CrewAgent.Config).
+  os_driver = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "cloud-hypervisor"
 
   os_data_dir =
     if match?({:unix, :darwin}, :os.type()),
@@ -33,6 +35,10 @@ if config_env() != :test do
     join_token: System.get_env("CREW_JOIN_TOKEN"),
     box_name: System.get_env("CREW_BOX_NAME"),
     driver: driver,
+    worker: %{
+      vcpus: int.("CREW_WORKER_VCPUS", nil),
+      memory_mib: int.("CREW_WORKER_MEMORY_MIB", nil)
+    },
     data_dir: System.get_env("CREW_DATA_DIR", os_data_dir),
     service_ip: System.get_env("CREW_SERVICE_IP", "10.199.0.1"),
     vm_net: System.get_env("CREW_VM_NET", "10.200.0.0/16"),
@@ -43,8 +49,10 @@ if config_env() != :test do
     vzd_socket: System.get_env("CREW_VZD_SOCKET"),
     # crew-vmctl's socket (§10.8, native/crew-vmctl).
     vmctl_socket: System.get_env("CREW_VMCTL_SOCKET", "/run/crew/vmctl.sock"),
-    vz_host_reserve_vcpus: int.("CREW_VZ_HOST_RESERVE_VCPUS", 2),
-    vz_host_reserve_mib: int.("CREW_VZ_HOST_RESERVE_MIB", 8192),
+    vz_host_reserve: %{
+      vcpus: int.("CREW_VZ_HOST_RESERVE_VCPUS", 2),
+      mib: int.("CREW_VZ_HOST_RESERVE_MIB", 8192)
+    },
     vz_vm_area_gib: int.("CREW_VZ_VM_AREA_GIB", 400),
     vz_cache: %{
       addr: System.get_env("CREW_VZ_CACHE_ADDR"),

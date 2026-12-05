@@ -31,7 +31,8 @@ dir 0755 root:root "$data"
 dir 0711 _crewagent:_crewagent "$data/agent"
 dir 0750 _crewagent:crewvm "$data/vms"
 dir 0750 _crewagent:_crewagent "$data/images"
-# jailer's chroots: crew-vmctl refuses one anyone but root can write.
+# The VMs' directories (crew-vmctl's JailDir): crew-vmctl refuses one
+# anyone but root can write.
 dir 0755 root:root "$data/jail"
 # What root runs (crew-agent-install): out of the agent's reach.
 dir 0755 root:root "$data/root"
@@ -72,5 +73,8 @@ if project 10 "$data/vms" "$data/jail" &&
   xfs_quota -x -c "limit -p bhard=${rest_mib}m 12" "$data"; then
   echo "data disk: ${total_mib} MiB; clones ${clone_mib}, cache ${cache_mib}, agent and images ${rest_mib}"
 else
+  if [ -f /etc/crew-box/native-worker ]; then
+    fail "couldn't set or verify the native worker's disk quotas"
+  fi
   say "couldn't set the data disk's quotas; one area filling up can starve the others (journalctl -u crew-quota)"
 fi

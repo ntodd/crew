@@ -31,7 +31,7 @@ hostvm-dev:
 	CGO_ENABLED=1 $(GO) build -trimpath -o hostvm-dev/hostvm-dev ./hostvm-dev
 	codesign --force -s - --entitlements entitlements.plist hostvm-dev/hostvm-dev
 
-# The Firecracker boxes' root helper (§10.8): static, so it runs on Flatcar.
+# The Linux boxes' root helper (§10.8): static, so it runs on Flatcar.
 crew-vmctl:
 	for arch in amd64 arm64; do \
 		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" \

@@ -165,6 +165,32 @@ defmodule CrewWeb.BoxLiveTest do
     refute has_element?(view, "#needs-approval")
   end
 
+  test "a Cloud Hypervisor box's VMM overhead says it grows with the VM", %{conn: conn} do
+    box = box_fixture(name: "debian01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "48 MiB + 0.5% of boot size VMM overhead a VM")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "48 + 0.5% of boot size")
+    # The per-VM maximum is a boot size: the guest reserve is in it.
+    assert has_element?(view, "#capabilities", "Most memory a VM boots with (MiB)")
+  end
+
+  test "a Firecracker box's VMM overhead is flat", %{conn: conn} do
+    box = box_fixture(name: "flatcar01", capabilities: nil, pinned_capabilities: nil)
+    caps = capabilities(driver: "firecracker", vmm_overhead_mib: 64)
+    {:ok, box} = Boxes.report_capabilities(box, caps)
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#needs-approval", "64 MiB VMM overhead a VM")
+    refute has_element?(view, "#needs-approval", "+ 0.5% of boot size")
+    view |> element("#approve-capabilities") |> render_click()
+    assert has_element?(view, "#capabilities", "64")
+    refute has_element?(view, "#capabilities", "+ 0.5% of boot size")
+  end
+
   test "accepting a report that changed meanwhile accepts nothing", %{conn: conn} do
     box = box_fixture(name: "racy", capabilities: nil, pinned_capabilities: nil)
     {:ok, box} = Boxes.report_capabilities(box, capabilities())
@@ -182,6 +208,22 @@ defmodule CrewWeb.BoxLiveTest do
     view |> element("#revoke-box") |> render_click()
     assert_redirect(view, ~p"/boxes")
     assert Boxes.get!(box.id).revoked_at
+  end
+
+  test "a native worker's revoke panel shows the command to re-enroll its host", %{conn: conn} do
+    native = box_fixture(type: "linux-native", name: "build01")
+    {:ok, view, _} = live(conn, ~p"/boxes/#{native.id}")
+    assert has_element?(view, "#danger", "add a box with a new name")
+
+    assert has_element?(
+             view,
+             "#danger #reenroll-command",
+             "sudo crew-worker-enroll --reenroll build01 #{Crew.Config.base_url()} NEW_NAME"
+           )
+
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box_fixture().id}")
+    refute has_element?(view, "#reenroll-command")
+    refute has_element?(view, "#danger", "--reenroll")
   end
 
   test "the box page updates live when metrics arrive", %{conn: conn} do
@@ -215,7 +257,13 @@ defmodule CrewWeb.BoxLiveTest do
 
     [vm] =
       Crew.VMs.create_placements([
-        %{class: {repo.id, ["crew-m"]}, box: box, size: size, image_id: nil}
+        %{
+          class: {repo.id, ["crew-m"]},
+          box: box,
+          size: size,
+          image_id: nil,
+          vmm_overhead_mib: Crew.VMCase.overhead_mib(box, size)
+        }
       ])
 
     Phoenix.PubSub.broadcast(Crew.PubSub, "box:#{box.id}", {:box_changed, box.id})
@@ -228,6 +276,31 @@ defmodule CrewWeb.BoxLiveTest do
   end
 
   describe "adding a box" do
+    test "enrolls a native Linux box without Flatcar provisioning", %{conn: conn} do
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      view |> form("#add-box", %{"box" => %{"box_type" => "linux-native"}}) |> render_change()
+      refute has_element?(view, "#flatcar-fields")
+
+      html =
+        view
+        |> form("#add-box", %{"box" => %{"box_name" => "debian01", "box_type" => "linux-native"}})
+        |> render_submit()
+
+      assert has_element?(view, "#join-command", "sudo crew-worker-enroll")
+      refute has_element?(view, "#ignition-download")
+      [token] = Regex.run(~r/cj_[A-Za-z0-9_-]+/, html)
+      {public, _} = CrewProtocol.Auth.generate_keypair()
+
+      assert {:ok,
+              %{
+                type: "linux-native",
+                reserve_vcpus: 0,
+                reserve_memory_mib: 0,
+                cpu_overcommit: 1.0
+              }} =
+               Boxes.enroll(token, %{"public_key" => Base.encode64(public)})
+    end
+
     test "makes a join token and shows the mac-vz steps", %{conn: conn} do
       {:ok, view, _} = live(conn, ~p"/boxes/new")
 
@@ -330,6 +403,27 @@ defmodule CrewWeb.BoxLiveTest do
       |> render_submit()
 
       assert has_element?(view, "#join-command", "--release-key #{Base.encode64(key.public)}")
+    end
+
+    # Every Linux box runs Cloud Hypervisor; the three types differ in how
+    # Crew gets onto the machine, and placement treats them differently.
+    test "the Linux types say how each is installed, and that all run Cloud Hypervisor", %{
+      conn: conn
+    } do
+      {:ok, view, _} = live(conn, ~p"/boxes/new")
+      label = &"#add-box label:has(input[value=#{&1}])"
+      assert has_element?(view, label.("linux-native"), "crew-worker package")
+      assert has_element?(view, label.("linux-vm"), "Flatcar in a VM")
+      assert has_element?(view, label.("linux-metal"), "Flatcar on a dedicated machine")
+
+      for type <- ~w(linux-native linux-vm linux-metal),
+          do: refute(has_element?(view, label.(type), "Cloud Hypervisor"), type)
+
+      assert has_element?(
+               view,
+               "#linux-vmm",
+               "All three Linux types run job VMs with Cloud Hypervisor"
+             )
     end
 
     test "mac-vz is the only Mac worker offered", %{conn: conn} do
@@ -760,10 +854,175 @@ defmodule CrewWeb.BoxLiveTest do
              )
     end
 
+    # A launcher installed before reimage waited for a move's download
+    # gives up after 10 minutes: the install command, run again, updates
+    # it, with no token, before the reimage.
+    test "a linux-vm box's says to update the launcher before the reimage", %{conn: conn} do
+      box = box_fixture(type: "linux-vm")
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      update = "curl -fsSL #{Crew.Config.base_url()}/agent/linux-vm.sh | sudo sh -s"
+      assert has_element?(view, "#reprovision-launcher-update", update)
+      assert has_element?(view, "#reprovision", "keeps the box, its disks and its enrollment")
+
+      html = render(view)
+
+      assert elem(:binary.match(html, "reprovision-launcher-update"), 0) <
+               elem(:binary.match(html, "crew-box reimage"), 0)
+    end
+
     test "a mac-vz box has none", %{conn: conn} do
       box = box_fixture(type: "mac-vz")
       {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
       refute has_element?(view, "#reprovision")
+    end
+
+    # flatcar-reset (Flatcar's own) re-runs Ignition at the next boot over
+    # a root filesystem it empties, without the live image. A launcher's VM
+    # is given its Ignition by the launcher, so it's reimaged instead.
+    test "bare metal can also be reprovisioned in place, over SSH", %{conn: conn, admin: admin} do
+      box = metal_box(admin, %{"os_disk" => @os_disk})
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+
+      assert has_element?(
+               view,
+               "#reprovision-reset-command",
+               "sudo flatcar-reset --ignition-file crew-rack2-amd64-reprovision.ign " <>
+                 "--keep-paths '/etc/ssh/ssh_host_.*' && sudo systemctl reboot"
+             )
+
+      # Only the Ignition's keys get in afterwards.
+      assert has_element?(view, "#reprovision", "break-glass key")
+
+      view |> form("#reprovision-form", %{"arch" => "arm64"}) |> render_change()
+      assert has_element?(view, "#reprovision-reset-command", "crew-rack2-arm64-reprovision.ign")
+    end
+
+    test "a VM built by hand too, but not a launcher's", %{conn: conn} do
+      box = box_fixture(type: "linux-vm")
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+
+      assert has_element?(
+               view,
+               "#reprovision-reset-command",
+               "sudo flatcar-reset --ignition-file crew-#{box.name}-arm64-reprovision.ign"
+             )
+
+      assert has_element?(view, "#reprovision", "not a VM the launcher made")
+    end
+  end
+
+  # A Flatcar box that hasn't been reprovisioned since Crew moved Linux
+  # boxes to Cloud Hypervisor: it works on the agent it has, which gets no
+  # updates, and a reprovision moves it (agent-install.sh).
+  describe "a box still on Firecracker" do
+    setup do
+      key = Crew.ImageFixtures.keypair()
+      Crew.ImageFixtures.trust(key)
+      dir = Crew.AgentReleaseFixtures.tmp_dir("firecracker-box-releases")
+      Crew.AgentReleaseFixtures.write_release(dir, key, "0.3.0", "linux-amd64")
+      Crew.Agents.Releases.register_bundle(dir)
+
+      box =
+        box_fixture(
+          name: "flatcar01",
+          type: "linux-vm",
+          capabilities: capabilities(driver: "firecracker", guest_arch: "x86_64")
+        )
+        |> Ecto.Changeset.change(os: "linux", arch: "x64", agent_version: "0.2.0")
+        |> Crew.Repo.update!()
+
+      %{box: box}
+    end
+
+    test "its page says to reprovision it, and offers no update", %{conn: conn, box: box} do
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#needs-reprovision", "still runs Firecracker")
+      assert has_element?(view, "#needs-reprovision a[href='#reprovision']")
+      assert has_element?(view, "#agent-update-state", "Needs reprovisioning")
+      refute has_element?(view, "#pin-agent")
+    end
+
+    test "its reprovision section is the way to Cloud Hypervisor", %{conn: conn, box: box} do
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      migration = "#reprovision-migration"
+      assert has_element?(view, migration, "Cloud Hypervisor")
+      # The release the Ignition brings, for the arch the form names.
+      assert has_element?(view, migration, "0.3.0")
+      assert has_element?(view, migration, "Drain it first")
+      assert has_element?(view, migration, "keeps its name, identity and data")
+      assert has_element?(view, migration, "accept")
+      # Draining first leaves it drained after the change is accepted.
+      assert has_element?(view, migration, "undrain it")
+      assert has_element?(view, "#reprovision-command", "crew-box reimage")
+    end
+
+    test "the Deployment page lists it", %{conn: conn, box: box} do
+      other = box_fixture(name: "debian01", type: "linux-native")
+      {:ok, view, _} = live(conn, ~p"/admin")
+      assert has_element?(view, "#firecracker-boxes", "Cloud Hypervisor")
+      assert has_element?(view, "#firecracker-boxes a[href='/boxes/#{box.id}']", "flatcar01")
+      refute has_element?(view, "#firecracker-boxes", other.name)
+    end
+
+    # Reprovisioned, the agent reports the new driver; the pinned one
+    # stays until an admin accepts it (Crew.Boxes.report_capabilities/2).
+    test "once it reports Cloud Hypervisor, an admin accepts the change", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+      assert box.needs_approval and box.driver == "firecracker"
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      refute has_element?(view, "#needs-reprovision")
+      refute has_element?(view, "#reprovision-migration")
+      assert has_element?(view, "#needs-approval", "from Firecracker to Cloud Hypervisor")
+      assert has_element?(view, "#needs-approval", "cloud-hypervisor")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert Boxes.get!(box.id).driver == "cloud-hypervisor"
+      refute has_element?(view, "#needs-approval")
+
+      {:ok, view, _} = live(conn, ~p"/admin")
+      refute has_element?(view, "#firecracker-boxes")
+    end
+
+    # A pin from before the move names a release without Cloud
+    # Hypervisor (Crew.Boxes.approve_capabilities/3).
+    test "accepting the move clears the agent pin, and the note says so", %{
+      conn: conn,
+      box: box
+    } do
+      box = box |> Ecto.Changeset.change(desired_agent_version: "0.2.0") |> Crew.Repo.update!()
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#driver-moved", "clears the agent's pin to 0.2.0")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert is_nil(Boxes.get!(box.id).desired_agent_version)
+    end
+
+    test "the note says nothing of a pin the box hasn't got", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      assert has_element?(view, "#driver-moved")
+      refute has_element?(view, "#driver-moved", "pin")
+    end
+
+    # Accepting the move clears the pin, so none is offered until then.
+    test "offers no pin until the move is accepted", %{conn: conn, box: box} do
+      caps = capabilities(driver: "cloud-hypervisor", guest_arch: "x86_64", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+
+      {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+      refute has_element?(view, "#pin-agent")
+      assert has_element?(view, "#pin-after-approval", "once its move to Cloud Hypervisor")
+
+      view |> element("#approve-capabilities") |> render_click()
+      assert has_element?(view, "#pin-agent")
+      refute has_element?(view, "#pin-after-approval")
     end
   end
 

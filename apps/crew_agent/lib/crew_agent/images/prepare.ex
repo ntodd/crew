@@ -8,9 +8,12 @@ defmodule CrewAgent.Images.Prepare do
      compressed rootfs's SHA-256 and size.
   2. **Room:** the images directory's filesystem must hold the kernel, the
      compressed rootfs and the rootfs it decompresses to, plus 1 GiB.
-  3. **Download** both into `images/.<id>.tmp/` (`CrewAgent.Images.Download`).
-  4. **Verify** them against the manifest, and **convert:** decompress the
-     rootfs (streamed: it's gigabytes), checking what comes out against
+  3. **Download** both into `images/.<id>.tmp/` (`CrewAgent.Images.Download`),
+     the kernel first. It's checked as soon as it's here, before the
+     rootfs's gigabytes: its SHA-256, then whether this box can boot it
+     (`CrewAgent.Images.kernel_usable/2`: an x86-64 box needs a PVH entry).
+  4. **Verify** the rootfs against the manifest, and **convert:** decompress
+     it (streamed: it's gigabytes), checking what comes out against
      `rootfs_ext4_sha256` and `rootfs_ext4_size`.
   5. **Lay out** `kernel`, `rootfs.ext4`, `manifest.json` (the signed
      bytes) and `manifest.sig`, all 0444, then `ready`, and rename the
@@ -73,8 +76,9 @@ defmodule CrewAgent.Images.Prepare do
          :ok <- check_space(config, image, manifest, opts),
          :ok <- clear(tmp),
          {:ok, kernel_sha} <- download(image, :kernel, tmp, opts),
+         :ok <- check_kernel(config, image, kernel_sha, tmp),
          {:ok, rootfs_sha} <- download(image, :rootfs, tmp, opts),
-         :ok <- check_downloads(image, kernel_sha, rootfs_sha),
+         :ok <- check_rootfs(image, rootfs_sha),
          :ok <- convert(image, manifest, tmp) do
       lay_out(config, image, bytes, tmp)
     end
@@ -223,21 +227,26 @@ defmodule CrewAgent.Images.Prepare do
 
   # -- 4. verify and convert ---------------------------------------------------
 
-  defp check_downloads(image, kernel_sha, rootfs_sha) do
+  defp check_kernel(config, image, sha, tmp) do
+    if sha == image.kernel.sha256 do
+      case Images.kernel_usable(config, part(tmp, :kernel)) do
+        :ok -> :ok
+        {:error, why} -> {:error, "image_unusable", why}
+      end
+    else
+      {:error, "checksum_mismatch",
+       "the kernel's SHA-256 is #{sha}, not the manifest's #{image.kernel.sha256}"}
+    end
+  end
+
+  defp check_rootfs(image, sha) do
     tick("verifying", 0)
 
-    cond do
-      kernel_sha != image.kernel.sha256 ->
+    if sha == image.rootfs.sha256,
+      do: :ok,
+      else:
         {:error, "checksum_mismatch",
-         "the kernel's SHA-256 is #{kernel_sha}, not the manifest's #{image.kernel.sha256}"}
-
-      rootfs_sha != image.rootfs.sha256 ->
-        {:error, "checksum_mismatch",
-         "the root filesystem's SHA-256 is #{rootfs_sha}, not the manifest's #{image.rootfs.sha256}"}
-
-      true ->
-        :ok
-    end
+         "the root filesystem's SHA-256 is #{sha}, not the manifest's #{image.rootfs.sha256}"}
   end
 
   defp convert(image, m, tmp) do

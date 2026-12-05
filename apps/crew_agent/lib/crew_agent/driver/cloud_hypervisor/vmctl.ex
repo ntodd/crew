@@ -1,4 +1,4 @@
-defmodule CrewAgent.Driver.Firecracker.Vmctl do
+defmodule CrewAgent.Driver.CloudHypervisor.Vmctl do
   @moduledoc """
   A client for crew-vmctl's socket (§10.8, `native/crew-vmctl/README.md`):
   one JSON request per connection, one line back. systemd starts a
