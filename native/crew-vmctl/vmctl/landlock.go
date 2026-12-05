@@ -22,11 +22,19 @@ type pathRule struct {
 	access uint64
 }
 
-// cloudRules is every file Cloud Hypervisor opens for a job: itself, the
-// kernel and the clone, KVM, the job's TAP and where it asks whether the
-// TAP has several queues, and the entropy it hands the guest.
-func cloudRules(p Paths, dir, tap string) []pathRule {
-	return []pathRule{
+// cpuCaches is the host's CPU cache topology. Cloud Hypervisor on arm64
+// copies it into the guest's device tree, reading each file it finds
+// there and panicking on one it can't read. A variable for the tests.
+var cpuCaches = "/sys/devices/system/cpu/cpu0/cache"
+
+// cloudRules is every file Cloud Hypervisor opens for a job on arch (a
+// GOARCH): itself, the kernel and the clone, KVM, the job's TAP and where
+// it asks whether the TAP has several queues, the entropy it hands the
+// guest, and on arm64 the CPU caches, as its own landlock_enable grants.
+// A kernel without them has none to read, and gets no rule: a rule for a
+// missing path refuses the start.
+func cloudRules(p Paths, dir, tap, arch string) []pathRule {
+	rules := []pathRule{
 		{p.bin("cloud-hypervisor"), fsRead | fsExecute},
 		{filepath.Join(dir, "kernel"), fsRead},
 		{filepath.Join(dir, "rootfs.ext4"), fsRead | fsWrite},
@@ -35,6 +43,10 @@ func cloudRules(p Paths, dir, tap string) []pathRule {
 		{"/dev/urandom", fsRead},
 		{filepath.Join("/sys/class/net", tap, "tun_flags"), fsRead},
 	}
+	if _, err := os.Stat(cpuCaches); arch == "arm64" && err == nil {
+		rules = append(rules, pathRule{cpuCaches, fsRead})
+	}
+	return rules
 }
 
 // startConfined starts cmd from a thread confined to rules. A process

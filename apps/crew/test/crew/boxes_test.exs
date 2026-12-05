@@ -422,6 +422,47 @@ defmodule Crew.BoxesTest do
       assert Enum.any?(Crew.Audit.recent(), &(&1.action == "box.capabilities_approved"))
     end
 
+    # A pin set while the box ran Firecracker names a release without
+    # Cloud Hypervisor, which the box's new updater refuses: kept, it
+    # would block the box's updates once it reported the move.
+    test "accepting the move from Firecracker to Cloud Hypervisor clears the agent pin", %{
+      admin: admin
+    } do
+      box =
+        box_fixture(type: "linux-vm", capabilities: capabilities(driver: "firecracker"))
+        |> Ecto.Changeset.change(desired_agent_version: "0.2.0", failed_agent_version: "0.2.0")
+        |> Repo.update!()
+
+      caps = capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+      assert box.needs_approval and box.desired_agent_version == "0.2.0"
+
+      {:ok, box} = Boxes.approve_capabilities(admin, box, Boxes.report_digest(box))
+      assert box.driver == "cloud-hypervisor"
+      assert is_nil(box.desired_agent_version)
+      assert is_nil(box.failed_agent_version)
+      assert is_nil(Boxes.get!(box.id).desired_agent_version)
+
+      [event] = Enum.filter(Crew.Audit.recent(), &(&1.action == "box.capabilities_approved"))
+      assert event.metadata["driver"] == "cloud-hypervisor"
+      assert event.metadata["cleared_agent_pin"] == "0.2.0"
+    end
+
+    test "accepting any other change keeps the agent pin", %{admin: admin} do
+      box =
+        box_fixture(type: "linux-vm", capabilities: capabilities(driver: "cloud-hypervisor"))
+        |> Ecto.Changeset.change(desired_agent_version: "0.2.0")
+        |> Repo.update!()
+
+      caps = capabilities(driver: "cloud-hypervisor", vcpus: 64)
+      {:ok, box} = Boxes.report_capabilities(box, caps)
+      {:ok, box} = Boxes.approve_capabilities(admin, box, Boxes.report_digest(box))
+      assert box.desired_agent_version == "0.2.0"
+
+      [event] = Enum.filter(Crew.Audit.recent(), &(&1.action == "box.capabilities_approved"))
+      refute Map.has_key?(event.metadata, "cleared_agent_pin")
+    end
+
     test "firewall and virtualisation come from the report" do
       box = box_fixture()
 

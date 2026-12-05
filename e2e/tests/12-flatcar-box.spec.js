@@ -2,7 +2,7 @@
 // box's Ignition for a join token, a Flatcar VM with nested
 // virtualization boots it on this Mac (native/hostvm-dev, through
 // e2e/hostvm/up.sh), installs the signed agent and cache tarballs from
-// the control plane, enrolls, and runs a job VM under Firecracker from
+// the control plane, enrolls, and runs a job VM under Cloud Hypervisor from
 // the real guest image. The control plane stays on loopback: the box
 // reaches it through an SSH tunnel into the VM (its 127.0.0.1:4100),
 // opened once the VM's sshd answers. Needs a lot, so it runs only with
@@ -36,7 +36,7 @@ test.afterAll(() => {
   }
 })
 
-test("a Flatcar box enrolls and runs a job VM under Firecracker", async ({page, request}) => {
+test("a Flatcar box enrolls and runs a job VM under Cloud Hypervisor", async ({page, request}) => {
   test.setTimeout(1_800_000)
   await signIn(page)
   await fakePost(request, "/__fake/repos", {names: ["fc"]})
@@ -71,7 +71,7 @@ test("a Flatcar box enrolls and runs a job VM under Firecracker", async ({page, 
   const card = page.locator("[id^=box-]", {hasText: "fc-e2e"})
   await expect(card).toContainText("Online", {timeout: 900_000})
   await card.click()
-  await expect(page.locator("#capabilities")).toContainText("firecracker")
+  await expect(page.locator("#capabilities")).toContainText("cloud-hypervisor")
   // The first verdict comes before the box learns its egress address.
   await expect(page.locator("#capabilities")).toContainText("Firewall verified", {timeout: 120_000})
   await approveBox(page, "fc-e2e")
@@ -84,8 +84,8 @@ test("a Flatcar box enrolls and runs a job VM under Firecracker", async ({page, 
   await expect(page.locator("#rollout-arm64")).toContainText("fc-e2e")
   await expect(page.locator("#rollout-arm64 li", {hasText: "fc-e2e"})).toContainText("ready", {timeout: 600_000})
 
-  // A job: a Firecracker VM boots, and crew-guest fetches its payload.
-  const {jobs} = await fakePost(request, "/__fake/runs", {repo: "mona/fc", workflow: "On Firecracker", jobs: [{name: "fc", labels: ["crew-s"]}]})
+  // A job: a Cloud Hypervisor VM boots, and crew-guest fetches its payload.
+  const {jobs} = await fakePost(request, "/__fake/runs", {repo: "mona/fc", workflow: "On Cloud Hypervisor", jobs: [{name: "fc", labels: ["crew-s"]}]})
   await expect.poll(async () => (await fakeState(request)).runners.find(r => r.labels.includes("crew-s"))?.name ?? "", {timeout: 120_000}).toMatch(/^crew-/)
   await page.goto("/boxes")
   await page.locator("[id^=box-]", {hasText: "fc-e2e"}).click()

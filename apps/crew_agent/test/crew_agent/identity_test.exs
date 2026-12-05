@@ -60,15 +60,17 @@ defmodule CrewAgent.IdentityTest do
     {sent, result}
   end
 
-  test "a native worker names the box it enrolls as, and says why it's refused", %{tmp_dir: tmp} do
+  # Every Linux box, Flatcar or a native worker, runs as cloud-hypervisor
+  # (a Flatcar box's CREW_DRIVER=firecracker loads as it: ConfigTest).
+  test "a Linux box names the box it enrolls as, and says why it's refused", %{tmp_dir: tmp} do
     {sent, result} = enroll_refused("cloud-hypervisor", tmp)
     assert sent["box_name"] == "build03"
     assert result == {:error, "enrollment refused (HTTP 409): this join token is for another box"}
     refute File.exists?(Path.join(tmp, "agent/identity.json"))
   end
 
-  test "other agents enroll without a name", %{tmp_dir: tmp} do
-    for driver <- ~w(firecracker vz) do
+  test "a Mac, or the null driver, enrolls without a name", %{tmp_dir: tmp} do
+    for driver <- ~w(vz null) do
       {sent, _} = enroll_refused(driver, tmp)
       refute Map.has_key?(sent, "box_name")
     end

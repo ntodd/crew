@@ -2,8 +2,8 @@
 # Builds a Linux box's agent and cache tarballs (spec §20.1 items 3 and 4):
 #
 #   crew-agent-<version>-<target>.tar.gz   the crew_agent release (bin/crew_agent),
-#                                          crew-vmctl, the pinned firecracker and
-#                                          jailer, etc/nft.conf, etc/connlimit.rules
+#                                          crew-vmctl, the pinned cloud-hypervisor,
+#                                          etc/nft.conf, etc/connlimit.rules
 #                                          and etc/systemd/
 #   crew-cache-<version>-<target>.tar.gz   the crew_cache release (bin/crew_cache)
 #
@@ -23,8 +23,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$root/images/guest/versions.env"
 
 case $target in
-  linux-amd64) platform=linux/amd64 goarch=amd64 fcarch=x86_64 ;;
-  linux-arm64) platform=linux/arm64 goarch=arm64 fcarch=aarch64 ;;
+  linux-amd64) platform=linux/amd64 goarch=amd64 arch=x86_64 ;;
+  linux-arm64) platform=linux/arm64 goarch=arm64 arch=aarch64 ;;
   *) echo "build-linux: no target $target" >&2; exit 1 ;;
 esac
 
@@ -59,16 +59,10 @@ done
 # crew-vmctl, static, from the vendored module.
 make -C "$root/native" crew-vmctl VERSION="$version" >/dev/null
 
-# Firecracker and its jailer, pinned and checked (they run on the box, never here).
-"$root/native/crew-vmctl/fetch-firecracker.sh" "$work/firecracker" "$fcarch"
-
 agent="$work/crew_agent"
 install -m 0755 "$root/native/crew-vmctl/bin/linux-$goarch/crew-vmctl" "$agent/bin/crew-vmctl"
-install -m 0755 "$work/firecracker/firecracker" "$agent/bin/firecracker"
-install -m 0755 "$work/firecracker/jailer" "$agent/bin/jailer"
-if [ "$target" = linux-amd64 ]; then
-  "$root/packaging/release/fetch-cloud-hypervisor.sh" "$agent/bin/cloud-hypervisor"
-fi
+# Cloud Hypervisor, pinned and checked (it runs on the box, never here).
+"$root/packaging/release/fetch-cloud-hypervisor.sh" "$agent/bin/cloud-hypervisor" "$arch"
 mkdir -p "$agent/etc/systemd"
 install -m 0644 "$root/native/crew-vmctl/etc/nft.conf" "$root/native/crew-vmctl/etc/connlimit.rules" "$agent/etc/"
 install -m 0644 "$root/native/crew-vmctl/etc/systemd/"* "$agent/etc/systemd/"

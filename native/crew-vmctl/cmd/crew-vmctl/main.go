@@ -1,9 +1,16 @@
-// Command crew-vmctl is the Firecracker box's root helper (spec §10.8).
+// Command crew-vmctl is a Linux box's root helper (spec §10.8). Every
+// box runs its VMs under Cloud Hypervisor; /etc/crew-box/native-worker
+// marks a shared host (vmctl.SharedHostMarker).
 //
 //	crew-vmctl serve           one request on stdin (crew-vmctl@.service, socket-activated)
 //	crew-vmctl exited <vm_id>  a VM unit's ExecStopPost: record how it ended
 //	crew-vmctl net-up          crew-net.service: crew0, the packet filter, site4
 //	crew-vmctl site4           crew-net-site4.service: refill site4
+//	crew-vmctl cloud-run-as <uid> <gid> <vm_id>
+//	                           a Cloud Hypervisor VM's unit, as root: become
+//	                           the lease's ids with no capabilities, exec cloud-run
+//	crew-vmctl cloud-run <vm_id>
+//	                           then, never as root: start and watch the VMM
 //	crew-vmctl version
 //
 // Its settings come from its own units, never from the agent:
@@ -62,7 +69,7 @@ func main() {
 	}
 	paths := vmctl.Paths{Data: *data}
 	sys := vmctl.NewSys(paths)
-	srv := &vmctl.Server{Paths: paths, Net: net, Sys: sys, Now: time.Now, Version: version, CloudHypervisor: sys.Exists(vmctl.NativeWorkerMarker)}
+	srv := &vmctl.Server{Paths: paths, Net: net, Sys: sys, Now: time.Now, Version: version}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	args := fs.Args()
 
@@ -103,6 +110,11 @@ func main() {
 			log.Error("site4", "err", err)
 			os.Exit(1)
 		}
+	case args[0] == "cloud-run-as" && len(args) == 4:
+		// It execs cloud-run as the lease, so it only returns on failure.
+		err := vmctl.RunCloudAs(paths, args[1], args[2], args[3], env["NOTIFY_SOCKET"])
+		fmt.Fprintln(os.Stderr, "crew-vmctl:", err)
+		os.Exit(1)
 	case args[0] == "nft-reference" && len(args) == 3 && args[1] == "--uplink":
 		out, err := vmctl.NftReference(ctx, srv.Sys, args[2])
 		if err != nil {

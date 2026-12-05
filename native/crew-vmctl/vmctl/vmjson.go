@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// MaxFile is the largest vm.json or fc.json crew-vmctl reads.
+// MaxFile is the largest file of the agent's crew-vmctl reads.
 const MaxFile = 64 << 10
 
 // Bounds on what a VM may be given. Sizes are checked by the control
@@ -25,7 +25,7 @@ func BootMiB(memoryMiB int) int { return memoryMiB + 48 + memoryMiB*37/2000 }
 
 // CloudOverheadMiB is what placement counts for a Cloud Hypervisor VM on
 // top of what it boots with: the 48 MiB the agent reports as its
-// vmm_overhead_mib (CrewAgent.Driver.Firecracker) and 0.5% of the boot
+// vmm_overhead_mib (CrewAgent.Driver.CloudHypervisor) and 0.5% of the boot
 // size for the host's page tables
 // (CrewProtocol.GuestMemory.page_tables_mib/2). With every guest page
 // touched, direct I/O and no huge pages, the unit's cgroup held this much
@@ -92,5 +92,5 @@ func ParseVM(body []byte, vmID string, net VMNet, now time.Time) (VM, error) {
 		Deadline: deadline, Lease: lease}, nil
 }
 
-// Firecracker's rule, and §7.1's.
+// §7.1's rule: one vCPU, or an even number of them.
 func validVCPUs(n int) bool { return n == 1 || (n >= 2 && n <= MaxVCPUs && n%2 == 0) }

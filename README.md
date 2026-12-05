@@ -53,8 +53,8 @@ A fleet can mix types.
 | Type | Host | Job VMs | Job architecture | Shares the machine |
 | --- | --- | --- | --- | --- |
 | `linux-native` | Debian 13 or Ubuntu 24.04 on x86-64 | Cloud Hypervisor on the host's KVM | x64 | Yes, within a CPU and memory budget you set |
-| `linux-metal` | Flatcar installed on the machine | Firecracker on the host's KVM | The host's, x64 or arm64 | No. Installing Flatcar erases the OS disk |
-| `linux-vm` | Flatcar in a VM on a Linux host with nested KVM | Firecracker inside that VM | x64 | Yes, up to the CPUs and memory you give the VM |
+| `linux-metal` | Flatcar installed on the machine | Cloud Hypervisor on the host's KVM | The host's, x64 or arm64 | No. Installing Flatcar erases the OS disk |
+| `linux-vm` | Flatcar in a VM on a Linux host with nested KVM | Cloud Hypervisor inside that VM | x64 | Yes, up to the CPUs and memory you give the VM |
 | `mac-vz` | macOS 14 or later on Apple silicon | Virtualization.framework | arm64 | Yes, alongside macOS |
 
 - **`linux-native`** suits a Debian or Ubuntu machine that also does other
@@ -70,16 +70,20 @@ A fleet can mix types.
   another distribution, an older release, or an appliance such as TrueNAS
   SCALE where you can't install packages. On the host, Crew is one QEMU
   process running as an unprivileged user. Jobs run two hypervisors deep,
-  which costs some speed and which Firecracker supports for development
-  only.
+  on nested KVM, which costs some speed and is less proven than bare
+  metal.
 - **`mac-vz`** is the only type for a Mac. The Mac has to stay awake, since
   a sleeping Mac pauses its jobs. Job network isolation is Crew's own
   userspace stack instead of the kernel's firewall.
 
-The `linux-metal` and `linux-vm` types run the same Flatcar image and agent
-and differ only in how they are installed. For how each type isolates a job,
-see the [security model](docs/security.md). For an existing nested Mac
-worker, follow the [mac-vz migration steps](docs/setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz).
+All three Linux types run job VMs with Cloud Hypervisor. The `linux-metal`
+and `linux-vm` types run the same Flatcar image and agent and differ only
+in how they are installed. For how each type isolates a job, see the
+[security model](docs/security.md). A Flatcar box added on Crew 0.3.2 or
+earlier still runs Firecracker until you reprovision it: follow the
+[Cloud Hypervisor move](docs/setup/upgrading.md#move-a-flatcar-box-from-firecracker-to-cloud-hypervisor).
+For an existing nested Mac worker, follow the
+[mac-vz migration steps](docs/setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz).
 
 ### Install the control plane and add a box
 

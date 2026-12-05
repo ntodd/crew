@@ -1,0 +1,6 @@
+# Cloud Hypervisor's static aarch64 build, from its releases on GitHub.
+# Foreman's manifest pins the x86-64 one, and Foreman doesn't run on
+# arm64, so this is Crew's. It names the same version as Foreman's
+# manifest at the commit fetch-cloud-hypervisor.sh pins, or the fetch
+# fails. To update, replace the line with the new version's.
+96ef17679a4a75be8eefa1956dd645a57f7974ec50565090ea9298f9bbb761ad  v54.1/cloud-hypervisor-static-aarch64

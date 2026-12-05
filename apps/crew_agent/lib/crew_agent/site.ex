@@ -16,7 +16,7 @@ defmodule CrewAgent.Site do
   require Logger
 
   alias CrewAgent.Config
-  alias CrewAgent.Driver.Firecracker
+  alias CrewAgent.Driver.CloudHypervisor
 
   @every_ms 10 * 60_000
   @crew_ranges ["10.199.0.0/16"]
@@ -99,7 +99,7 @@ defmodule CrewAgent.Site do
   end
 
   @doc """
-  Keeps the egress address. On a Firecracker box crew-net fills the
+  Keeps the egress address. On a Linux box crew-net fills the
   kernel's site4 from it, so it's also written to `agent/egress4`, and a
   new one is loaded at once (`crew-vmctl site4`) rather than at
   crew-net's next refill.
@@ -107,7 +107,7 @@ defmodule CrewAgent.Site do
   def record_egress(config, ip) do
     changed = egress() != ip
 
-    if config.driver in ["vz", "firecracker", "cloud-hypervisor"] and changed do
+    if config.driver in ["vz", "cloud-hypervisor"] and changed do
       dir = Config.agent_dir(config)
       File.mkdir_p!(dir)
       :ok = CrewAgent.SafeFS.write_atomic(egress_file(config), ip <> "\n", 0o644)
@@ -115,8 +115,8 @@ defmodule CrewAgent.Site do
 
     :persistent_term.put({__MODULE__, :egress}, ip)
 
-    if config.driver in ["firecracker", "cloud-hypervisor"] and changed do
-      with {:error, why} <- Firecracker.refresh_site4() do
+    if config.driver == "cloud-hypervisor" and changed do
+      with {:error, why} <- CloudHypervisor.refresh_site4() do
         Logger.warning("site4 wasn't refilled with the new egress address: #{why}")
       end
     end
@@ -125,11 +125,11 @@ defmodule CrewAgent.Site do
   end
 
   @doc """
-  The egress address the agent wrote before it restarted (Firecracker or vz),
+  The egress address the agent wrote before it restarted (Linux or vz),
   so site4 can be held to it before the echo service answers again.
   """
   def load_egress(config) do
-    with true <- config.driver in ["firecracker", "cloud-hypervisor", "vz"],
+    with true <- config.driver in ["cloud-hypervisor", "vz"],
          {:ok, body} <- File.read(egress_file(config)),
          ip when is_binary(ip) <- parse_egress(body) do
       :persistent_term.put({__MODULE__, :egress}, ip)

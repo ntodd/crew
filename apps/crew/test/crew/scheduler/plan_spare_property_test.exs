@@ -71,7 +71,7 @@ defmodule Crew.Scheduler.PlanSparePropertyTest do
   end
 
   # As a native worker enrols (Boxes: no reserve, no overcommit) and
-  # reports its budget (CrewAgent.Driver.Firecracker: 48 MiB, and VMs up
+  # reports its budget (CrewAgent.Driver.CloudHypervisor: 48 MiB, and VMs up
   # to the largest boot size b with b + 48 + b / 200 within it).
   defp native_box(name, budget, attrs) do
     box(

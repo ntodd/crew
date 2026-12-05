@@ -66,4 +66,37 @@ defmodule Crew.Boxes.Box do
   def retired?(_box), do: false
 
   def draining?(box), do: box.draining or retired?(box)
+
+  @doc """
+  Whether the box's agent runs Firecracker: a Flatcar box that hasn't
+  been reprovisioned onto Cloud Hypervisor. Its agent keeps working, but
+  can't install a release without Firecracker, so it gets no updates
+  (`Crew.Agents.Updates`). What it reports decides, since the driver it
+  was accepted with stays until an admin accepts the change; before a
+  report, that pinned one.
+  """
+  def firecracker?(%__MODULE__{capabilities: %{"driver" => driver}}) when is_binary(driver),
+    do: driver == "firecracker"
+
+  def firecracker?(%__MODULE__{driver: driver}), do: driver == "firecracker"
+
+  @doc """
+  Whether the box reports Cloud Hypervisor where it was accepted with
+  Firecracker: the first report after a reprovision moved it, which
+  waits for an admin (`Crew.Boxes.approve_capabilities/3`).
+  """
+  def moved_to_cloud_hypervisor?(%__MODULE__{driver: "firecracker", capabilities: caps}),
+    do: (caps || %{})["driver"] == "cloud-hypervisor"
+
+  def moved_to_cloud_hypervisor?(_box), do: false
+
+  @doc """
+  Whether the box's driver is known: it has reported its capabilities,
+  or an admin accepted a driver. One that has joined but not reported
+  yet may be a Firecracker agent (`firecracker?/1` can't tell).
+  """
+  def driver_known?(%__MODULE__{capabilities: %{"driver" => driver}}) when is_binary(driver),
+    do: true
+
+  def driver_known?(%__MODULE__{driver: driver}), do: is_binary(driver)
 end

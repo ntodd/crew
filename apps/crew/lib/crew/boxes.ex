@@ -31,6 +31,12 @@ defmodule Crew.Boxes do
   def get(id), do: Repo.get(Box, id)
   def get_by_name(name), do: Repo.get_by(Box, name: name)
 
+  @doc """
+  The boxes still on Firecracker (`Box.firecracker?/1`), which get no
+  agent updates until a reprovision moves them to Cloud Hypervisor.
+  """
+  def on_firecracker, do: Enum.filter(list(), &Box.firecracker?/1)
+
   @blocking ~w(offline not_reported firewall needs_approval quarantined draining)a
 
   @doc """
@@ -604,7 +610,10 @@ defmodule Crew.Boxes do
   Tailscale key, for a new OS disk over the box's data. A `linux-metal`
   box keeps the layout it was added with; its OS disk and data disk are
   `params["os_disk"]` and `params["data_disk"]`, or the ones it was added
-  with. Admins only; audited.
+  with. It brings a release for the arch, if this control plane has one
+  (`reprovision_version/2`), which the box moves to at boot when it's
+  newer than the data disk's: how a Firecracker box gets onto Cloud
+  Hypervisor. Admins only; audited.
   """
   def reprovision_ignition(%Scope{} = scope, %Box{} = box, params) do
     cond do
@@ -617,6 +626,7 @@ defmodule Crew.Boxes do
       true ->
         token = enrollment(box.id)
         disks = if box.type == "linux-metal", do: reprovision_disks(disks(box), params), else: %{}
+        release = reprovision_release(box, params["arch"])
 
         with {:ok, config} <-
                Flatcar.ignition(%{
@@ -630,12 +640,60 @@ defmodule Crew.Boxes do
                  os_disk: disks[:os_disk],
                  data_disk: disks[:data_disk],
                  ssh_keys: split_keys(params["ssh_keys"]),
+                 url: Crew.Config.base_url(),
+                 release: release,
                  # Root's copy, for the updates' root half (§20.2).
-                 release_key: Crew.Config.release_public_key()
+                 release_key: Crew.Config.release_public_key(),
+                 dev: Crew.Config.dev?()
                }) do
-          Audit.log(scope, "box.reprovision_ignition", box, %{"arch" => params["arch"]})
+          Audit.log(scope, "box.reprovision_ignition", box, %{
+            "arch" => params["arch"],
+            "version" => release && release.version
+          })
+
           {:ok, config}
         end
+    end
+  end
+
+  @doc """
+  The release a reprovision Ignition for `arch` brings the box, or nil
+  when this control plane has none for the arch. A box on Cloud
+  Hypervisor gets the release it follows
+  (`Crew.Agents.Updates.target_version/1`: its pin, or the newest), or
+  the newest when the arch hasn't got that one. A box still on
+  Firecracker gets the newest: a pin it has predates Cloud Hypervisor.
+  """
+  def reprovision_version(%Box{} = box, arch) do
+    case reprovision_set(box, arch) do
+      {:ok, release} -> release.version
+      _ -> nil
+    end
+  end
+
+  defp reprovision_release(box, arch) do
+    case reprovision_set(box, arch) do
+      {:ok, release} ->
+        %{
+          version: release.version,
+          agent: artifact(release.agent),
+          cache: artifact(release.cache)
+        }
+
+      _ ->
+        nil
+    end
+  end
+
+  defp reprovision_set(box, arch) do
+    if arch in Flatcar.arches() do
+      target = Flatcar.target(arch)
+      follows = if not Box.firecracker?(box), do: Crew.Agents.Updates.target_version(box)
+
+      with {:error, _} <- Releases.install_set(target, follows),
+           do: Releases.install_set(target)
+    else
+      {:error, :no_release}
     end
   end
 
@@ -889,11 +947,13 @@ defmodule Crew.Boxes do
       end)
       |> case do
         # Told once it's committed, so a page that reloads sees it.
-        {:ok, box} ->
+        {:ok, {box, unpinned?}} ->
           Activity.record("box_approved", "#{box.name}'s capabilities were accepted",
             box_id: box.id
           )
 
+          # Unpinned, an online box gets the release it follows now.
+          if unpinned?, do: Crew.Agents.Updates.maybe_update(box)
           {:ok, changed(box)}
 
         error ->
@@ -904,23 +964,36 @@ defmodule Crew.Boxes do
     end
   end
 
+  # Accepting the move from Firecracker to Cloud Hypervisor also clears
+  # the agent's pin, and the version that failed under it: a pin set
+  # before the move names a release without Cloud Hypervisor, which the
+  # box's updater refuses, and would keep newer releases from it.
   defp accept_capabilities(scope, box) do
+    pin = if Box.moved_to_cloud_hypervisor?(box), do: box.desired_agent_version
+    unpin = if pin, do: [desired_agent_version: nil, failed_agent_version: nil], else: []
+
     box =
       box
       |> Ecto.Changeset.change(
-        pinned_capabilities: box.capabilities,
-        needs_approval: false,
-        driver: box.capabilities["driver"],
-        guest_arch: box.capabilities["guest_arch"]
+        [
+          pinned_capabilities: box.capabilities,
+          needs_approval: false,
+          driver: box.capabilities["driver"],
+          guest_arch: box.capabilities["guest_arch"]
+        ] ++ unpin
       )
       |> Repo.update!()
 
-    Audit.log(scope, "box.capabilities_approved", box, %{
+    metadata = %{
+      "driver" => box.capabilities["driver"],
       "vcpus" => box.capabilities["vcpus"],
       "memory_mib" => box.capabilities["memory_mib"]
-    })
+    }
 
-    box
+    metadata = if pin, do: Map.put(metadata, "cleared_agent_pin", pin), else: metadata
+    Audit.log(scope, "box.capabilities_approved", box, metadata)
+
+    {box, pin != nil}
   end
 
   defp stringify(map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
@@ -1132,16 +1205,35 @@ defmodule Crew.Boxes do
     end)
   end
 
+  # Clearing a pin is always fine (validate_change skips nil). A box on
+  # Firecracker gets no updates (Crew.Agents.Updates), so it's pinned to
+  # none; nor is one whose move to Cloud Hypervisor waits for an admin,
+  # since accepting it clears the pin (accept_capabilities/2).
   defp validate_pin(changeset, box) do
     Ecto.Changeset.validate_change(changeset, :desired_agent_version, fn _, version ->
-      case Crew.Agents.Updates.target(box) do
-        nil ->
+      target = Crew.Agents.Updates.target(box)
+
+      cond do
+        Box.firecracker?(box) ->
+          [
+            desired_agent_version:
+              "the box still runs Firecracker; reprovision it to move it to Cloud Hypervisor first"
+          ]
+
+        Box.moved_to_cloud_hypervisor?(box) ->
+          [
+            desired_agent_version:
+              "accept its move to Cloud Hypervisor first; accepting it clears the pin"
+          ]
+
+        is_nil(target) ->
           [desired_agent_version: "the box hasn't joined yet, so its target isn't known"]
 
-        target ->
-          if version in Crew.Agents.Releases.versions(target),
-            do: [],
-            else: [desired_agent_version: "there's no #{version} release for #{target}"]
+        version in Crew.Agents.Releases.versions(target) ->
+          []
+
+        true ->
+          [desired_agent_version: "there's no #{version} release for #{target}"]
       end
     end)
   end
