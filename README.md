@@ -44,10 +44,48 @@ Admins can change sizes under **Sizes & labels**. [Runner labels and sizes](docs
 ## Set up a fleet
 
 The control plane runs in Docker and handles GitHub events, scheduling, and
-the web UI. Boxes supply the compute. A dedicated Linux machine can run
-Flatcar directly, or a Linux host with nested KVM can run a Flatcar VM.
-Apple Silicon Macs can run arm64 Linux guests with Virtualization.framework.
-For an existing nested Mac worker, follow the [mac-vz migration steps](docs/setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz).
+the web UI. Boxes supply the compute. A box is one machine running the Crew
+agent. Its type sets how the agent is installed and what starts the job VMs.
+A fleet can mix types.
+
+### Choose a box type
+
+| Type | Host | Job VMs | Job architecture | Shares the machine |
+| --- | --- | --- | --- | --- |
+| `linux-native` | Debian 13 or Ubuntu 24.04 on x86-64 | Cloud Hypervisor on the host's KVM | x64 | Yes, within a CPU and memory budget you set |
+| `linux-metal` | Flatcar installed on the machine | Cloud Hypervisor on the host's KVM | The host's, x64 or arm64 | No. Installing Flatcar erases the OS disk |
+| `linux-vm` | Flatcar in a VM on a Linux host with nested KVM | Cloud Hypervisor inside that VM | x64 | Yes, up to the CPUs and memory you give the VM |
+| `mac-vz` | macOS 14 or later on Apple silicon | Virtualization.framework | arm64 | Yes, alongside macOS |
+
+- **`linux-native`** suits a Debian or Ubuntu machine that also does other
+  work. Jobs run directly on the host's KVM, with no VM in between to
+  size. You install a package, give Crew an empty XFS filesystem at
+  `/srv/crew`, and keep the host patched and rebooted yourself.
+  [Native worker setup](docs/setup/native-linux.md)
+- **`linux-metal`** suits a machine you can hand over to Crew. Flatcar
+  updates itself and Crew reboots the box when you ask it to. This is the
+  only type for arm64 Linux hardware, and the one to pin sensitive
+  repositories to.
+- **`linux-vm`** suits a Linux host that can't run the native package:
+  another distribution, an older release, or an appliance such as TrueNAS
+  SCALE where you can't install packages. On the host, Crew is one QEMU
+  process running as an unprivileged user. Jobs run two hypervisors deep,
+  on nested KVM, which costs some speed and is less proven than bare
+  metal.
+- **`mac-vz`** is the only type for a Mac. The Mac has to stay awake, since
+  a sleeping Mac pauses its jobs. Job network isolation is Crew's own
+  userspace stack instead of the kernel's firewall.
+
+All three Linux types run job VMs with Cloud Hypervisor. The `linux-metal`
+and `linux-vm` types run the same Flatcar image and agent and differ only
+in how they are installed. For how each type isolates a job, see the
+[security model](docs/security.md). A Flatcar box added on Crew 0.3.2 or
+earlier still runs Firecracker until you reprovision it: follow the
+[Cloud Hypervisor move](docs/setup/upgrading.md#move-a-flatcar-box-from-firecracker-to-cloud-hypervisor).
+For an existing nested Mac worker, follow the
+[mac-vz migration steps](docs/setup/upgrading.md#migrate-a-mac-vm-worker-to-mac-vz).
+
+### Install the control plane and add a box
 
 1. On the control-plane host, create `/etc/crew/crew.env`, owned by root
    and readable only by root. Set `PHX_HOST` to its full tailnet hostname

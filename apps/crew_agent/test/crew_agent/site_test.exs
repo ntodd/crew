@@ -48,11 +48,12 @@ defmodule CrewAgent.SiteTest do
   end
 
   @tag :tmp_dir
-  test "on a Firecracker box the egress address is kept for crew-net (agent/egress4)", %{
+  test "on a Linux box the egress address is kept for crew-net (agent/egress4)", %{
     tmp_dir: dir
   } do
-    config = %{Config.get() | driver: "firecracker", data_dir: dir}
-    Site.record_egress(config, "198.51.100.20")
+    config = %{Config.get() | driver: "cloud-hypervisor", data_dir: dir}
+    # No crew-vmctl answers here to refill site4 (the next test's).
+    ExUnit.CaptureLog.capture_log(fn -> Site.record_egress(config, "198.51.100.20") end)
     assert Site.egress() == "198.51.100.20"
     assert File.read!(Path.join([dir, "agent", "egress4"])) == "198.51.100.20\n"
 
@@ -62,6 +63,22 @@ defmodule CrewAgent.SiteTest do
     :persistent_term.erase({Site, :egress})
     Site.load_egress(%{config | driver: "vz", data_dir: other})
     assert Site.egress() == "198.51.100.21"
+  after
+    :persistent_term.erase({Site, :egress})
+  end
+
+  @tag :tmp_dir
+  test "a Cloud Hypervisor box asks crew-vmctl to refill site4 with a new egress address", %{
+    tmp_dir: dir
+  } do
+    config = %{Config.get() | driver: "cloud-hypervisor", data_dir: dir}
+
+    # No crew-vmctl answers here, so the attempt shows up as its warning.
+    log =
+      ExUnit.CaptureLog.capture_log(fn -> Site.record_egress(config, "198.51.100.30") end)
+
+    assert log =~ "site4 wasn't refilled with the new egress address"
+    assert File.read!(Path.join([dir, "agent", "egress4"])) == "198.51.100.30\n"
   after
     :persistent_term.erase({Site, :egress})
   end

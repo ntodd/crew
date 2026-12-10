@@ -66,9 +66,11 @@ defmodule Crew.Scheduler do
 
   # -- one pass ----------------------------------------------------------------------
 
-  @doc "Runs one pass: snapshot, plan, apply. Returns the actions."
-  def pass do
-    snap = snapshot()
+  @doc """
+  Runs one pass: snapshot (or the one given, which tests use to change
+  the database between the two), plan, apply. Returns the actions.
+  """
+  def pass(snap \\ snapshot()) do
     actions = Plan.plan(snap)
     apply_actions(snap, actions)
     actions
@@ -216,11 +218,13 @@ defmodule Crew.Scheduler do
   end
 
   # Placement uses the smaller of the pinned and the reported capabilities
-  # (§8.3), and the larger VMM overhead.
+  # (§8.3), and the larger VMM overhead. The driver is the pinned one: a
+  # report that changes it waits for an admin.
   defp caps(pinned, reported) do
     min = fn key -> min(num(pinned[key]), num(reported[key])) end
 
     %{
+      driver: pinned["driver"],
       vcpus: min.("vcpus"),
       memory_mib: min.("memory_mib"),
       vm_area_mib: min.("vm_area_mib"),
@@ -312,7 +316,6 @@ defmodule Crew.Scheduler do
 
   defp apply_actions(snap, actions) do
     boxes = Map.new(snap.boxes, &{&1.id, &1.record})
-    sizes = Map.new(Sizes.list(), &{&1.id, &1})
 
     placements =
       for {:place, p} <- actions do
@@ -320,9 +323,12 @@ defmodule Crew.Scheduler do
           job_id: p.job_id,
           class: p.class,
           box: Map.fetch!(boxes, p.box_id),
-          size: Map.fetch!(sizes, p.size_id),
+          # The size the plan fitted, overhead and all, even if an admin
+          # has edited or deleted it since the snapshot.
+          size: Map.fetch!(snap.sizes, p.size_id),
           image_id: p.image_id,
-          spare: p.spare
+          spare: p.spare,
+          vmm_overhead_mib: p.vmm_overhead_mib
         }
       end
 

@@ -32,15 +32,19 @@ defmodule Crew.Scheduler.PlanSpareTest do
   defp big_box(name, attrs \\ []),
     do: box(name, [vcpus: 1024, memory_mib: 4_000_000, vm_area_mib: 100_000_000] ++ attrs)
 
+  # The worked example's linux-a (§8.3, Crew.Scheduler.PlanTest): on
+  # Cloud Hypervisor, an m VM holds 8,480 MiB of it.
   defp linux_a(attrs \\ []) do
     box(
       "linux-a",
       [
+        driver: "cloud-hypervisor",
         vcpus: 24,
         memory_mib: 65_536,
         vm_area_mib: 786_432,
         guest_arch: "x64",
-        vmm_overhead_mib: 64
+        vmm_overhead_mib: 48,
+        max_memory_mib_per_vm: 59_865
       ] ++ attrs
     )
   end
@@ -95,7 +99,13 @@ defmodule Crew.Scheduler.PlanSpareTest do
   end
 
   describe "the spare share (§8.3 rule 1)" do
+    # Memory allows 30,106 / 8,480 = 3 (half of 60,212), and vCPUs
+    # 17.25 / 4 = 4 (half of 34.5).
     test "the worked example: linux-a at 50% holds 3 spare m VMs" do
+      assert div(div(Plan.allocatable_memory_mib(linux_a()), 2), 8_192 + 288) == 3
+      assert trunc(Plan.allocatable_vcpus(linux_a()) / 2 / 4) == 4
+      assert Plan.overhead_mib(linux_a(), 8_192) == 288
+
       jobs = for n <- 1..10, do: spare_job(n)
       actions = plan(boxes: [linux_a()], jobs: jobs)
       assert length(placements(actions)) == 3
@@ -136,9 +146,9 @@ defmodule Crew.Scheduler.PlanSpareTest do
 
     test "existing spare VMs count, in any state but destroyed; regular ones don't" do
       vms = [
-        vm(1, "box-linux-a", spare: true, state: "busy", job_id: "x", vmm_overhead_mib: 263),
-        vm(2, "box-linux-a", spare: true, state: "finished", job_id: "y", vmm_overhead_mib: 263),
-        vm(3, "box-linux-a", spare: false, state: "busy", job_id: "z", vmm_overhead_mib: 263)
+        vm(1, "box-linux-a", spare: true, state: "busy", job_id: "x", vmm_overhead_mib: 288),
+        vm(2, "box-linux-a", spare: true, state: "finished", job_id: "y", vmm_overhead_mib: 288),
+        vm(3, "box-linux-a", spare: false, state: "busy", job_id: "z", vmm_overhead_mib: 288)
       ]
 
       placed =
@@ -169,7 +179,7 @@ defmodule Crew.Scheduler.PlanSpareTest do
             state: "busy",
             job_id: "alias-#{i}",
             label_key: ["crew-m-spare", "self-hosted"],
-            vmm_overhead_mib: 263
+            vmm_overhead_mib: 288
           )
         end
 
