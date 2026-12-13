@@ -446,6 +446,25 @@ defmodule CrewCache.RegistryTest do
       assert Store.lookup(digest) == :error
     end
 
+    # open/1 starts the fetch, then joins it. A client descheduled in
+    # between must still get the outcome of the fetch it started, not
+    # start another one.
+    test "the client that starts a fetch gets its outcome, however late it joins" do
+      repo = "docker/library/registry"
+      image = FakeRegistry.put_image(repo, "2", layers())
+      FakeRegistry.throttle("/v2/#{repo}/blobs/#{image.config}", ["60"])
+      host = CrewCache.Allowlist.host_for_prefix("public.ecr.aws")
+      spec = %{host: host, repo: repo, digest: image.config, kind: :blob, accept: nil}
+
+      {:ok, _} =
+        DynamicSupervisor.start_child(CrewCache.Fetcher.Supervisor, {CrewCache.Fetcher, spec})
+
+      Process.sleep(200)
+
+      assert {:error, {:rate_limited, "60"}} = CrewCache.Fetcher.open(spec)
+      assert FakeRegistry.count(:registry, "GET", "blobs/#{image.config}") == 1
+    end
+
     test "a digest mismatch stores nothing, counts, and never completes the response",
          %{ctx: ctx} do
       [layer | _] = image_layers = layers()
