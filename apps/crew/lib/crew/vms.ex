@@ -84,7 +84,9 @@ defmodule Crew.VMs do
   Inserts the scheduler's placements as `requested` VMs in one
   transaction (reserving their allocation), then starts their servers,
   which register the runners and send `vm.start` (§8.3 step 4). A
-  placement's `spare` (default false) is the tier it was placed for.
+  placement's `spare` (default false) is the tier it was placed for, and
+  its `vmm_overhead_mib` what placement counted beyond its size
+  (`Crew.Scheduler.Plan.overhead_mib/2`), which the VM holds from then on.
   """
   def create_placements([]), do: []
 
@@ -111,10 +113,7 @@ defmodule Crew.VMs do
           vcpus: p.size.vcpus,
           memory_mib: p.size.memory_mib,
           disk_gib: p.size.disk_gib,
-          # The VMM's, and what the guest kernel keeps (CrewProtocol.GuestMemory).
-          vmm_overhead_mib:
-            (box.pinned_capabilities["vmm_overhead_mib"] || 0) +
-              CrewProtocol.GuestMemory.reserve_mib(p.size.memory_mib),
+          vmm_overhead_mib: p.vmm_overhead_mib,
           image_id: p.image_id,
           state: "requested",
           deadline: DateTime.add(now, job_max, :second),

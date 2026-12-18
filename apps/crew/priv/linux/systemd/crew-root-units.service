@@ -1,0 +1,20 @@
+[Unit]
+Description=Install the release's crew-net and crew-vmctl units
+RequiresMountsFor=/srv/crew
+After=crew-quota.service crew-agent-install.service
+Before=crew-agent.service crew-cache.service crew-net.service
+ConditionPathExists=/srv/crew/root/current/etc/systemd
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# A move agent-install.sh stopped between its links (root/moving) goes
+# back first, as crew-agent-upgrade's ExecStopPost does: that one doesn't
+# run when the upgrade unit is killed whole (systemctl kill -s KILL kills
+# its ExecStopPost too), and crew-net, the agent and the cache, which
+# run root's half, come after this.
+ExecStartPre=/bin/sh /etc/crew-box/agent-install.sh reconcile
+ExecStart=/bin/sh /etc/crew-box/root-units.sh
+
+[Install]
+WantedBy=multi-user.target

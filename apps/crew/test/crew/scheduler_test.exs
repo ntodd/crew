@@ -24,6 +24,11 @@ defmodule Crew.SchedulerTest do
       assert b.caps.vmm_overhead_mib == 128
     end
 
+    test "carries the driver it was accepted with", %{box: box} do
+      Repo.update!(Ecto.Changeset.change(box, capabilities: capabilities(driver: "firecracker")))
+      assert [%{caps: %{driver: "vz"}}] = Scheduler.snapshot().boxes
+    end
+
     test "a box that hasn't reported capabilities isn't in it", %{box: box} do
       Repo.update!(Ecto.Changeset.change(box, pinned_capabilities: nil))
       assert Scheduler.snapshot().boxes == []
@@ -124,6 +129,59 @@ defmodule Crew.SchedulerTest do
                {["crew-m"], false},
                {["crew-m-spare"], true}
              ]
+    end
+
+    test "a VM holds the overhead placement counted: on Cloud Hypervisor, with its page tables",
+         %{box: box, repo: repo} do
+      caps = capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+      Repo.update!(Ecto.Changeset.change(box, capabilities: caps, pinned_capabilities: caps))
+      online(box)
+      queued_job(repo, id: 27)
+
+      [b] = Scheduler.snapshot().boxes
+      Scheduler.pass()
+      assert [vm] = VMs.list_live()
+      # 48, the guest reserve (199) and 0.5% of 8391 MiB (41).
+      assert vm.vmm_overhead_mib == 288
+      assert vm.vmm_overhead_mib == Crew.Scheduler.Plan.overhead_mib(b, vm.memory_mib)
+    end
+
+    # A changed overhead isn't drift (Boxes), so the box keeps its jobs,
+    # and placement counts the larger one.
+    test "a VM holds the overhead placement counted when the box reports more than its pin",
+         %{box: box, repo: repo} do
+      Repo.update!(
+        Ecto.Changeset.change(box,
+          capabilities: capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 64),
+          pinned_capabilities: capabilities(driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+        )
+      )
+
+      online(box)
+      queued_job(repo, id: 28)
+
+      actions = Scheduler.pass()
+      assert [vm] = VMs.list_live()
+      # 64, the guest reserve (199) and 0.5% of 8391 MiB (41).
+      assert vm.vmm_overhead_mib == 304
+      assert [%{vmm_overhead_mib: 304}] = for({:place, p} <- actions, do: p)
+    end
+
+    test "a VM is the size the plan fitted, whatever an admin made it since", %{
+      box: box,
+      repo: repo
+    } do
+      online(box)
+      queued_job(repo, id: 29)
+      snap = Scheduler.snapshot()
+      m = Repo.get_by!(Crew.Sizes.Size, name: "m")
+      Repo.update!(Ecto.Changeset.change(m, memory_mib: 16_384))
+
+      Scheduler.pass(snap)
+      assert [vm] = VMs.list_live()
+      assert vm.memory_mib == 8192
+      assert [b] = snap.boxes
+      assert vm.vmm_overhead_mib == Crew.Scheduler.Plan.overhead_mib(b, 8192)
     end
 
     test "with no box online, the job waits with a reason", %{repo: repo} do

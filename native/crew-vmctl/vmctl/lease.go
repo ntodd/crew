@@ -11,6 +11,11 @@ import (
 // index (§11.3), unique among live VMs because leases are.
 const UIDBase = 200000
 
+// MaxLeases is the most leases a VM network can have, lease 0 included: a
+// /16's (ParseVMNet). Whatever CREW_VM_NET is, a VM's uid and gid are
+// over UIDBase and under UIDBase + MaxLeases.
+const MaxLeases = 1 << (32 - 16 - 2)
+
 // VMNet is the range VM links come from (§14.1, CREW_VM_NET): one /30
 // per lease, .1 the gateway on the tap and .2 the guest. Lease n is the
 // n-th /30; lease 0 is never used.
@@ -81,7 +86,7 @@ func (n VMNet) Lease(index int) (Lease, error) {
 	guest := addr(2).As4()
 	return Lease{
 		Index:   index,
-		Tap:     "crewt" + strconv.Itoa(index),
+		Tap:     tapName(index),
 		UID:     UIDBase + index,
 		GID:     UIDBase + index,
 		Gateway: addr(1).String(),
@@ -89,3 +94,6 @@ func (n VMNet) Lease(index int) (Lease, error) {
 		MAC:     fmt.Sprintf("02:c2:%02x:%02x:%02x:%02x", guest[0], guest[1], guest[2], guest[3]),
 	}, nil
 }
+
+// tapName is lease index's tap: crewt<index>.
+func tapName(index int) string { return "crewt" + strconv.Itoa(index) }

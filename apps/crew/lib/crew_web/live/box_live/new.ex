@@ -17,10 +17,13 @@ defmodule CrewWeb.BoxLive.New do
   alias Crew.Boxes
   alias Crew.Boxes.Flatcar
 
+  # Every Linux type runs Cloud Hypervisor; they differ in how Crew gets
+  # onto the machine (and in the reserve placement keeps for the host).
   @types [
+    {"linux-native", "Debian or Ubuntu on x86-64, from the crew-worker package"},
     {"mac-vz", "Mac (Virtualization.framework)"},
-    {"linux-vm", "Linux with KVM (Flatcar VM)"},
-    {"linux-metal", "Dedicated Linux machine (Flatcar on bare metal)"}
+    {"linux-vm", "Flatcar in a VM, on a Linux host with KVM"},
+    {"linux-metal", "Flatcar on a dedicated machine"}
   ]
 
   @impl true
@@ -245,6 +248,10 @@ defmodule CrewWeb.BoxLive.New do
                 </span>
               </label>
             </div>
+            <p id="linux-vmm" class="mt-2 text-xs text-ink-3">
+              All three Linux types run job VMs with Cloud Hypervisor on KVM. They differ in how Crew is installed:
+              a package on a Debian or Ubuntu host you manage, or Flatcar, which Crew sets up, in a VM or on the machine itself.
+            </p>
           </fieldset>
 
           <div :if={@type in Flatcar.types()} id="flatcar-fields" class="space-y-2">
@@ -388,6 +395,17 @@ defmodule CrewWeb.BoxLive.New do
         </p>
 
         <%= case @box_type do %>
+          <% "linux-native" -> %>
+            <p class="mb-2 text-sm text-ink-2">
+              Install crew-worker from the matching GitHub release. Mount a dedicated XFS
+              volume with reflinks and project quotas at /srv/crew. Run the command below
+              and paste the join token when prompted.
+            </p>
+            <.command
+              id="join-command"
+              command={"sudo crew-worker-enroll #{Crew.Config.base_url()} #{@box_name}"}
+            />
+            <.command id="native-token" command={@token} />
           <% "mac-vz" -> %>
             <ol class="list-decimal space-y-2 pl-5 text-sm text-ink-2">
               <li>

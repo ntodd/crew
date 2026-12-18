@@ -1,4 +1,4 @@
-defmodule CrewAgent.Driver.Firecracker.Console do
+defmodule CrewAgent.Driver.CloudHypervisor.Console do
   @moduledoc """
   The console log cap (§11.3). systemd appends the guest's serial console
   to `console.log` (O_APPEND, as root); the agent owns the file and caps

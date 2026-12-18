@@ -24,7 +24,8 @@ defmodule CrewAgent.ConformanceTest do
         CREW_VZ_BIN=$PWD/native/crew-vz/bin/crew-vz \\
         mix test --only conformance
 
-      # firecracker, on a Flatcar box as root
+      # cloud-hypervisor, on a Flatcar box (or with --shared-host, as a
+      # native worker's shared host) as root
       sudo CREW_REAL_IMAGE_DIR=... native/crew-vmctl/kvm/run.sh --conformance
 
   Settings:
@@ -32,7 +33,7 @@ defmodule CrewAgent.ConformanceTest do
   | Variable | |
   |---|---|
   | `CREW_REAL_IMAGE_DIR` | `Image` (or `kernel`) and `rootfs.ext4` |
-  | `CREW_CONFORMANCE_DRIVER` | `vz` or `firecracker` (default: the OS's) |
+  | `CREW_CONFORMANCE_DRIVER` | `vz` or `cloud-hypervisor` (default: the OS's) |
   | `CREW_VZ_BIN` | vz: crew-vz, built and signed |
   | `CREW_CONFORMANCE_CACHE_MGMT`, `CREW_CONFORMANCE_CACHE_TOKEN` | the box cache's management URL and token; without them item 4's cache half is skipped |
   | `CREW_CONFORMANCE_CACHE_ADDR` | vz: the cache VM's address (`CREW_VZ_CACHE_ADDR`) |
@@ -54,7 +55,7 @@ defmodule CrewAgent.ConformanceTest do
 
   setup_all do
     image_dir = System.get_env("CREW_REAL_IMAGE_DIR") || raise "CREW_REAL_IMAGE_DIR isn't set"
-    default = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "firecracker"
+    default = if match?({:unix, :darwin}, :os.type()), do: "vz", else: "cloud-hypervisor"
     driver = System.get_env("CREW_CONFORMANCE_DRIVER", default)
     saved = Application.get_all_env(:crew_agent)
     box = box(driver, image_dir)
@@ -168,12 +169,12 @@ defmodule CrewAgent.ConformanceTest do
     %{env: env, teardown: teardown, cache: cache, caps: %{conns: 1024}}
   end
 
-  defp box("firecracker", image_dir) do
+  defp box("cloud-hypervisor" = driver, image_dir) do
     cache = cache_settings()
 
     env =
       [
-        driver: "firecracker",
+        driver: driver,
         data_dir: System.get_env("CREW_KVM_DATA_DIR", "/srv/crew"),
         vmctl_socket: System.get_env("CREW_VMCTL_SOCKET", "/run/crew/vmctl.sock"),
         guest_api_port: 7777,
@@ -270,17 +271,17 @@ defmodule CrewAgent.ConformanceTest do
 
   defp failed?(_ctx, %{status: "fail"}), do: true
 
-  # The driver's own cap: 2048 tracked connections on Firecracker, the
+  # The driver's own cap: 2048 tracked connections on Linux, the
   # helper's max_conns on vz (the agent sends 1024).
   defp failed?(ctx, %{item: "5.conntrack", detail: detail}) do
     [_, n] = Regex.run(~r/established=(\d+)/, detail)
     String.to_integer(n) > ctx.caps.conns
   end
 
-  # On Firecracker blocked traffic is dropped, never refused: a refusal
+  # On Linux blocked traffic is dropped, never refused: a refusal
   # means the packet reached something that answered.
-  defp failed?(%{driver: "firecracker"}, %{item: "5." <> rest, status: "ok", detail: detail}),
-    do: not String.starts_with?(rest, "reach_") and detail =~ ~r/ refused$/
+  defp failed?(%{driver: "cloud-hypervisor"}, %{item: "5." <> rest, status: "ok", detail: detail}),
+       do: not String.starts_with?(rest, "reach_") and detail =~ ~r/ refused$/
 
   defp failed?(_ctx, _r), do: false
 
@@ -319,7 +320,7 @@ defmodule CrewAgent.ConformanceTest do
     IO.puts("  item 6 (host): A's token on B's socket 401, B's own refetch 410")
   end
 
-  defp host_side_tokens(%{driver: "firecracker"} = ctx, a, _b) do
+  defp host_side_tokens(%{driver: "cloud-hypervisor"} = ctx, a, _b) do
     # From the host's own address: the source isn't A's lease.
     status =
       Req.get!("http://#{service_ip()}:7777/v1/payload",
@@ -681,12 +682,12 @@ defmodule CrewAgent.ConformanceTest do
     swept(vm)
   end
 
-  defp assert_clean(%{driver: "firecracker"} = ctx, vm) do
-    alias CrewAgent.Driver.Firecracker
+  defp assert_clean(%{driver: "cloud-hypervisor"} = ctx, vm) do
+    alias CrewAgent.Driver.CloudHypervisor
     refute driver_alive?(ctx, vm)
 
     assert {:ok, %{"vm" => %{"state" => "gone"}}} =
-             Firecracker.vmctl(%{"verb" => "status", "vm_id" => vm.vm_id})
+             CloudHypervisor.vmctl(%{"verb" => "status", "vm_id" => vm.vm_id})
 
     refute File.exists?("/sys/class/net/crewt#{vm.lease}"), "the tap is still there"
     {pairs, 0} = System.cmd("nft", ["-j", "list", "set", "inet", "crew", "vm_pairs"])
@@ -695,7 +696,7 @@ defmodule CrewAgent.ConformanceTest do
     # Its unit: crew-vmctl's status above ("gone"), and run.sh lists
     # crew-vm-* units once the suite is done.
     dir = Config.vm_dir(Config.get(), vm.vm_id)
-    for f <- ~w(rootfs.ext4 kernel fc.json), do: refute(File.exists?(Path.join(dir, f)), f)
+    for f <- ~w(rootfs.ext4 kernel launch.json), do: refute(File.exists?(Path.join(dir, f)), f)
     swept(vm)
   end
 
@@ -721,7 +722,7 @@ defmodule CrewAgent.ConformanceTest do
   # -- helpers ------------------------------------------------------------------------------------------
 
   defp driver(%{driver: "vz"}), do: CrewAgent.Driver.VZ
-  defp driver(%{driver: "firecracker"}), do: CrewAgent.Driver.Firecracker
+  defp driver(%{driver: "cloud-hypervisor"}), do: CrewAgent.Driver.CloudHypervisor
   defp driver_alive?(ctx, vm), do: driver(ctx).alive?(vm.vm_id)
 
   defp read_json(_ctx, vm_id, file),
@@ -732,8 +733,8 @@ defmodule CrewAgent.ConformanceTest do
   defp token(%{driver: "vz"} = ctx, vm),
     do: cmdline_token(read_json(ctx, vm.vm_id, "vz.json")["cmdline"])
 
-  defp token(%{driver: "firecracker"} = ctx, vm),
-    do: cmdline_token(read_json(ctx, vm.vm_id, "fc.json")["boot-source"]["boot_args"])
+  defp token(%{driver: "cloud-hypervisor"} = ctx, vm),
+    do: cmdline_token(read_json(ctx, vm.vm_id, "launch.json")["cmdline"])
 
   defp cmdline_token(cmdline),
     do: hd(Regex.run(~r/crew\.token=(\S+)/, cmdline, capture: :all_but_first))
@@ -741,7 +742,7 @@ defmodule CrewAgent.ConformanceTest do
   defp console_path(%{driver: "vz"}, vm),
     do: Path.join(Config.vm_dir(Config.get(), vm.vm_id), "console.log")
 
-  defp console_path(%{driver: "firecracker"}, vm),
+  defp console_path(%{driver: "cloud-hypervisor"}, vm),
     do: Path.join([Config.get().data_dir, "jail", "firecracker", vm.vm_id, "console.log"])
 
   defp sample_max(path, vm, ctx, max \\ 0) do

@@ -28,7 +28,7 @@ func NftReference(ctx context.Context, sys Sys, uplink string) (ReferenceOutput,
 	if strings.TrimSpace(string(tables)) != "" {
 		return ReferenceOutput{}, fmt.Errorf("nft-reference runs in a fresh network namespace, and this one has tables")
 	}
-	script, err := ruleset.LoadScript(etc.NftConf, uplink)
+	script, err := networkScript(sys, uplink)
 	if err != nil {
 		return ReferenceOutput{}, err
 	}
@@ -47,4 +47,23 @@ func NftReference(ctx context.Context, sys Sys, uplink string) (ReferenceOutput,
 		return ReferenceOutput{}, err
 	}
 	return ReferenceOutput{Nft: nft, Mangle: string(mangle)}, nil
+}
+
+// SharedHostMarker marks a shared host: a machine Crew runs on beside
+// other workloads and doesn't own, a native worker's Debian or Ubuntu
+// host (crew-worker-enroll writes it). Its firewall keeps the host's
+// own forwarding and mangle policies, and its reboots are its
+// operator's. A Flatcar box has none: it's Crew's alone. Every box runs
+// Cloud Hypervisor either way.
+const SharedHostMarker = "/etc/crew-box/native-worker"
+
+// A shared host's forwarding hook is also the host's own (Foreman's,
+// say). Accept unrelated traffic in Crew's chain; other base chains
+// still apply.
+func networkScript(sys Sys, uplink string) (string, error) {
+	script, err := ruleset.LoadScript(etc.NftConf, uplink)
+	if err == nil && sys.Exists(SharedHostMarker) {
+		script += "\nadd rule inet crew forward iifname != \"crewt*\" oifname != \"crewt*\" accept\n"
+	}
+	return script, err
 }

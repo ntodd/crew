@@ -143,7 +143,7 @@ notes
 fails "a review with no rows" v1.2.3 "no verdicts"
 
 new_repo
-notes "| Firecracker | 1.13.1 | 1.14.0 | clean | |" \
+notes "| Cloud Hypervisor | v53.0 | v54.1 | clean | |" \
   "| Flatcar | 4459.2.1 | 4593.1.0 | suspicious | A new download at boot. |"
 fails "a suspicious verdict blocks the release" v1.2.3 "Flatcar: suspicious"
 

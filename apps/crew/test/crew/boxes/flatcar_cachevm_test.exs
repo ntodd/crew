@@ -73,9 +73,10 @@ defmodule Crew.Boxes.FlatcarCacheVMTest do
         do: assert(unit?(config, name), name)
 
     for name <-
-          ~w(crew-agent.service crew-agent-install.service crew-provision.service
-             tailscaled.service crew-sysext-update.timer crew-root-units.service
-             crew-root-install.path crew-quota.service),
+          ~w(crew-agent.service crew-agent-install.service crew-agent-upgrade.service
+             crew-provision.service tailscaled.service crew-sysext-update.timer
+             crew-root-units.service crew-root-install.path crew-quota.service
+             crew-jobs.slice),
         do: refute(unit?(config, name), name)
 
     refute Enum.any?(files(config), &String.contains?(&1["path"], "tailscale"))
