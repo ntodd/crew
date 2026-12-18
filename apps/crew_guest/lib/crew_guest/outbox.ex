@@ -9,7 +9,7 @@ defmodule CrewGuest.Outbox do
   - **main:** states first, then the latest steps snapshot (coalesced, at
     most 2 requests a second);
   - **log:** NDJSON batches, sent every 250 ms or once 64 KiB is waiting,
-    at most 1 MiB per request and 8 requests a second.
+    at most 10,000 lines and 1 MiB per request, and 8 requests a second.
 
   **States** are sent at most once each and only forward
   (`runner_listening` → `job_started` → `job_finished`); a repeat, or one
@@ -36,7 +36,7 @@ defmodule CrewGuest.Outbox do
   require Logger
 
   alias CrewGuest.{API, Backoff}
-  alias CrewProtocol.Text
+  alias CrewProtocol.{Guest, Text}
 
   @ranks %{"runner_listening" => 1, "job_started" => 2, "job_finished" => 3}
 
@@ -381,23 +381,32 @@ defmodule CrewGuest.Outbox do
   end
 
   # Takes the next batch: the marker for any lines dropped since the last
-  # one, then lines up to the request size (always at least one). Its
-  # count includes the marker's, so a batch that's dropped in turn carries
-  # the earlier loss forward.
+  # one, then lines up to the request size and line cap (always at least
+  # one). Its count includes the marker's, so a batch that's dropped in
+  # turn carries the earlier loss forward.
   defp take_batch(s) do
     carried = s.dropped
     head = if carried > 0, do: [marker(carried)], else: []
     limit = s.cfg.max_request_bytes - IO.iodata_length(head)
-    {lines, bytes, logs} = take(s.logs, limit, [], 0)
+    max_lines = Guest.max_lines() - length(head)
+    {lines, bytes, logs} = take(s.logs, limit, max_lines, [], 0, 0)
     body = head ++ Enum.reverse(lines)
     item = {:log, body, IO.iodata_length(body), length(lines) + carried}
     {item, %{s | logs: logs, log_bytes: s.log_bytes - bytes, dropped: 0}}
   end
 
-  defp take(q, limit, acc, bytes) do
+  defp take(q, limit, max_lines, acc, bytes, count) do
     case :queue.peek(q) do
-      {:value, line} when acc == [] or bytes + byte_size(line) <= limit ->
-        take(:queue.drop(q), limit, [line | acc], bytes + byte_size(line))
+      {:value, line}
+      when count < max_lines and (count == 0 or bytes + byte_size(line) <= limit) ->
+        take(
+          :queue.drop(q),
+          limit,
+          max_lines,
+          [line | acc],
+          bytes + byte_size(line),
+          count + 1
+        )
 
       _ ->
         {acc, bytes, q}

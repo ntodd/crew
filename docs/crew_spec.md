@@ -2378,7 +2378,7 @@ header timeout.
 | `GET /v1/payload` | none | `{jit_config, ca_pem, mirrors, strict_registry_cache, policy: {fork_prs, repo_full_name}, size, labels}` | **Once**. Afterwards 410, recorded as `vm.state` detail `payload_refetch`. A strict start requires the guest header `X-Crew-Strict-Registry-Cache: 1`. Otherwise the agent returns 412 and withholds the payload. |
 | `POST /v1/state` | `{state, at, detail}` | 204, or `{"stop": true}` once a stop is requested | Each state once, forward only, at most 20 per VM. `job_refused` is allowed after `job_started`. |
 | `POST /v1/steps` | `{steps: [...]}` (≤ 1000, ≤ 256 KiB) | 204 or `{"stop": true}` | At most 2 a second. The agent forwards at most 1 `vm.steps` a second, coalesced. |
-| `POST /v1/log` | NDJSON lines `{t, step_ref, text}` | 204, 413 or `{"stop": true}` | ≤ 1 MiB per request, ≤ 8 requests a second. The VM's total is capped at `log_limit_bytes` (default 100 MiB). Past it: 413, and the agent appends a single truncation marker. |
+| `POST /v1/log` | NDJSON lines `{t, step_ref, text}` | 204, 413, 422 or `{"stop": true}` | ≤ 10,000 lines and ≤ 1 MiB per request; ≤ 8 requests and ≤ 24,000 lines a second. Over 10,000 lines: 422, nothing added. The VM's total is capped at `log_limit_bytes` (default 100 MiB). Past it: 413, and the agent appends a single truncation marker. |
 | `POST /v1/metrics` | `{t, cpu_pct, mem_used_mib, mem_total_mib, disk_used_mib, net_rx_bytes, net_tx_bytes}`, and optionally `{mem_peak_mib, oom_kills, cpu_some_us, mem_some_us, mem_full_us}` | 204 or `{"stop": true}` | At most 1 every 2 s |
 | `GET /v1/control` | none | Long poll (≤ 30 s): `{"stop": true}` or 204 | 1 open at a time |
 
@@ -2886,7 +2886,7 @@ they don't, live log capture doesn't ship.** In that case the job page
 shows steps and timings while the job runs, and GitHub's log afterwards.
 
 **Shipping lines:**
-- **crew-guest → agent:** batches every 250 ms or 64 KiB.
+- **crew-guest → agent:** batches every 250 ms or 64 KiB, at most 10,000 lines per request.
 - **Agent → control plane:**
   - The agent numbers lines (`n`, per VM) and sends `vm.log` with `epoch`
     and `seq`.

@@ -116,6 +116,35 @@ defmodule CrewGuest.OutboxTest do
       assert Enum.all?(gaps, fn [a, b] -> b - a >= 100 end)
     end
 
+    test "short lines are split at the line cap, including the drop marker", %{api: api} do
+      line = %{t: 1, step_ref: nil, text: ""}
+      bytes = byte_size(Jason.encode!(line)) + 1
+      o = start_outbox(api, buffer_bytes: bytes * 10_000)
+      Outbox.log(o, List.duplicate(line, 10_001))
+      assert :ok = Outbox.flush(o, 3_000)
+
+      assert [first, second] = FakeAPI.requests(api, "/v1/log")
+      assert length(first.cast.lines) == 10_000
+      assert hd(first.cast.lines).text =~ "1 log lines dropped"
+      assert [%{text: ""}] = second.cast.lines
+    end
+
+    test "a 422 drops that batch and later logs still go", %{api: api} do
+      FakeAPI.respond(api, "/v1/log", [{422, nil}, {204, nil}])
+      o = start_outbox(api, batch_ms: 60_000, batch_bytes: 1)
+      Outbox.log(o, [%{t: 1, step_ref: nil, text: "refused"}])
+      eventually(fn -> length(FakeAPI.requests(api, "/v1/log")) == 1 end)
+
+      Outbox.log(o, [%{t: 2, step_ref: nil, text: "next"}])
+      assert :ok = Outbox.flush(o, 3_000)
+
+      assert [%{status: 422}, %{status: 204, cast: %{lines: [marker, next]}}] =
+               FakeAPI.requests(api, "/v1/log")
+
+      assert marker.text =~ "1 log lines dropped"
+      assert next.text == "next"
+    end
+
     test "text is cleaned before it's sent", %{api: api} do
       o = start_outbox(api)
       Outbox.log(o, [%{t: 1, step_ref: nil, text: <<"a", 0xFF, 0, "b">>}])

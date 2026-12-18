@@ -214,6 +214,91 @@ defmodule CrewAgent.VMTest do
 
       assert 429 in statuses
     end
+
+    defp post_log(token, body) do
+      Req.post!(api() <> "/v1/log", body: body, auth: {:bearer, token}, retry: false).status
+    end
+
+    test "a dense MiB is rejected and charged without closing the log", %{vm_id: vm_id} do
+      token = token_of(vm_id)
+      line = ~s({"text":""}\r\n)
+      body = String.duplicate(" ", 9) <> String.duplicate(line, 80_659)
+      assert byte_size(body) == 1_048_576
+      assert post_log(token, body) == 422
+      state = :sys.get_state(VM.whereis(vm_id))
+      assert %{n: 0, log_bytes: 0, log_truncated: false, pending: [], unacked: []} = state
+
+      # The oversized request used 10,000 of the 24,000 lines. Skipped
+      # lines cost just as much as valid ones. No partial batch on a 429.
+      assert post_log(token, String.duplicate("junk\n", 10_000)) == 204
+      assert post_log(token, String.duplicate("\n", 3_999)) == 204
+      assert post_log(token, line <> line) == 429
+      assert post_log(token, line) == 204
+      assert post_log(token, line) == 429
+      assert :sys.get_state(VM.whereis(vm_id)).n == 1
+
+      Process.sleep(1_050)
+      assert post_log(token, line) == 204
+    end
+
+    test "the eight-request cap still counts rejected batches and tiny logs", %{vm_id: vm_id} do
+      token = token_of(vm_id)
+      assert post_log(token, String.duplicate("\n", 10_001)) == 422
+      for _ <- 1..7, do: assert(post_log(token, ~s({"text":"ok"})) == 204)
+      assert post_log(token, "") == 429
+    end
+
+    test "line-budget 429s still count against the request cap", %{vm_id: vm_id} do
+      token = token_of(vm_id)
+      line = ~s({"text":""}\r\n)
+      assert post_log(token, String.duplicate(line, 9_999)) == 204
+      assert post_log(token, String.duplicate(line, 9_999)) == 204
+      assert post_log(token, String.duplicate(line, 4_002)) == 204
+      for _ <- 1..5, do: assert(post_log(token, line) == 429)
+      assert post_log(token, "") == 429
+    end
+
+    test "the line budget is a rolling window", %{vm_id: vm_id} do
+      token = token_of(vm_id)
+      line = ~s({"text":""}\r\n)
+      assert post_log(token, String.duplicate(line, 10_000)) == 204
+      Process.sleep(600)
+      assert post_log(token, String.duplicate(line, 10_000)) == 204
+      Process.sleep(500)
+
+      # The first batch has expired; the second still uses 10,000 lines.
+      assert post_log(token, String.duplicate(line, 10_000)) == 204
+      assert post_log(token, String.duplicate(line, 4_001)) == 429
+      assert post_log(token, String.duplicate(line, 4_000)) == 204
+      assert post_log(token, line) == 429
+    end
+  end
+
+  test "the byte quota still closes the log with 413, and a line cap rejection doesn't" do
+    vm_id =
+      start_vm(start_command(%{"log_limit_bytes" => 300}), [
+        {"FAKE_JOB_SECONDS", "30"},
+        {"FAKE_IDLE_SECONDS", "30"}
+      ])
+
+    await("vm.state", &(&1.vm_id == vm_id and &1.state == "runner_listening"))
+    on_exit(fn -> VMs.stop(vm_id, true, 0) end)
+    token = token_of(vm_id)
+
+    post = fn body ->
+      Req.post!(api() <> "/v1/log", body: body, auth: {:bearer, token}, retry: false).status
+    end
+
+    dense = "         " <> String.duplicate(~s({"text":""}\r\n), 80_659)
+    assert post.(dense) == 422
+    assert %{log_bytes: 0, log_truncated: false} = :sys.get_state(VM.whereis(vm_id))
+
+    assert post.(~s({"text":"ok"})) == 204
+    assert post.(~s({"text":"#{String.duplicate("x", 300)}"})) == 413
+    state = :sys.get_state(VM.whereis(vm_id))
+    assert state.log_truncated
+    assert Enum.any?(state.pending, &(&1["text"] =~ "reached its limit"))
+    assert post.(~s({"text":"later"})) == 413
   end
 
   test "vm.metrics carries the guest's rates between its samples, and its newer readings" do
