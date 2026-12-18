@@ -38,6 +38,10 @@ defmodule CrewAgent.VM do
 
   # Per-endpoint rates (§13.4): {requests, window_ms}.
   @rates %{steps: {2, 1_000}, log: {8, 1_000}, metrics: {1, 2_000}}
+  # The log endpoint also charges each request by its line count (capped
+  # at the protocol's per-message maximum), so 8 dense requests can't turn
+  # into 80,000 parsed lines a second.
+  @log_lines_per_window 24_000
 
   # -- API ---------------------------------------------------------------------
 
@@ -516,11 +520,14 @@ defmodule CrewAgent.VM do
   def handle_call({:log, body}, _from, state) do
     limit = state.meta["log_limit_bytes"] || 104_857_600
 
-    case rate(state, :log) do
-      {:ok, state} ->
+    case rate_log(state, body) do
+      {:ok, state, line_count} ->
         cond do
           state.log_truncated ->
             {:reply, {:error, :too_large}, state}
+
+          match?({:error, :too_many_lines}, line_count) ->
+            {:reply, {:error, :too_many_lines}, state}
 
           state.log_bytes + byte_size(body) > limit ->
             state =
@@ -956,6 +963,36 @@ defmodule CrewAgent.VM do
     if length(recent) >= limit,
       do: {:error, :rate_limited, state},
       else: {:ok, %{state | rates: Map.put(state.rates, key, [now | recent])}}
+  end
+
+  defp rate_log(state, body) do
+    {limit, window} = Map.fetch!(@rates, :log)
+    now = now_ms()
+    recent = state.rates |> Map.get(:log, []) |> Enum.filter(fn {at, _} -> at > now - window end)
+
+    if length(recent) >= limit do
+      {:error, :rate_limited, state}
+    else
+      count = Guest.count_lines(body)
+
+      charge =
+        case count do
+          {:ok, n} -> n
+          {:error, :too_many_lines} -> Guest.max_lines()
+        end
+
+      used = Enum.reduce(recent, 0, fn {_, lines}, acc -> acc + lines end)
+
+      if used + charge > @log_lines_per_window do
+        # Count the rejected request too, so the line budget can't be
+        # probed endlessly without hitting the request cap.
+        recent = [{now, 0} | recent]
+        {:error, :rate_limited, %{state | rates: Map.put(state.rates, :log, recent)}}
+      else
+        recent = [{now, charge} | recent]
+        {:ok, %{state | rates: Map.put(state.rates, :log, recent)}, count}
+      end
+    end
   end
 
   defp stop_flag(%{stop_requested: true}), do: %{"stop" => true}

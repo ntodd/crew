@@ -23,11 +23,13 @@ defmodule CrewProtocol.Guest do
   @max_detail 1024
   @max_step_name 512
   @max_steps 1000
+  @max_lines 10_000
   @max_line 65_536
 
   @type life :: {integer(), integer()}
 
   def max_steps, do: @max_steps
+  def max_lines, do: @max_lines
 
   @spec cast_state(term(), life()) :: {:ok, map()} | {:error, atom()}
   def cast_state(%{} = body, life) do
@@ -93,23 +95,67 @@ defmodule CrewProtocol.Guest do
   def cast_log_line(_line, _life), do: {:error, :bad_body}
 
   @doc """
+  Counts the lines in an NDJSON body, refusing more than `max_lines/0`
+  before the body is split or decoded. Blank, malformed and unterminated
+  lines all count; a trailing newline ends the last line rather than
+  starting an empty one.
+  """
+  @spec count_lines(binary()) :: {:ok, non_neg_integer()} | {:error, :too_many_lines}
+  def count_lines(body) when is_binary(body) do
+    count_newlines(body, 0, byte_size(body), 0)
+  end
+
+  defp count_newlines(_body, _offset, _size, count) when count > @max_lines,
+    do: {:error, :too_many_lines}
+
+  defp count_newlines(_body, offset, size, count) when offset >= size, do: {:ok, count}
+
+  defp count_newlines(body, offset, size, count) do
+    case :binary.match(body, "\n", scope: {offset, size - offset}) do
+      {pos, 1} ->
+        count_newlines(body, pos + 1, size, count + 1)
+
+      :nomatch ->
+        total = count + if(:binary.last(body) == ?\n, do: 0, else: 1)
+        if total > @max_lines, do: {:error, :too_many_lines}, else: {:ok, total}
+    end
+  end
+
+  @doc """
   Reads an NDJSON body of log lines. Lines that don't parse or validate
-  are skipped and counted: `{:ok, lines, skipped}`.
+  are skipped and counted: `{:ok, lines, skipped}`. A body over
+  `max_lines/0` is refused before splitting or decoding any line:
+  `{:error, :too_many_lines}`.
   """
   def parse_ndjson(body, life) when is_binary(body) do
-    {lines, skipped} =
-      body
-      |> String.split("\n", trim: true)
-      |> Enum.reduce({[], 0}, fn raw, {acc, skipped} ->
-        with {:ok, map} <- Jason.decode(raw),
-             {:ok, line} <- cast_log_line(map, life) do
-          {[line | acc], skipped}
-        else
-          _ -> {acc, skipped + 1}
-        end
-      end)
+    case count_lines(body) do
+      {:ok, _} ->
+        {lines, skipped} =
+          body
+          |> split_lines()
+          |> Enum.reduce({[], 0}, fn raw, {acc, skipped} ->
+            with {:ok, map} <- Jason.decode(raw),
+                 {:ok, line} <- cast_log_line(map, life) do
+              {[line | acc], skipped}
+            else
+              _ -> {acc, skipped + 1}
+            end
+          end)
 
-    {:ok, Enum.reverse(lines), skipped}
+        {:ok, Enum.reverse(lines), skipped}
+
+      {:error, :too_many_lines} ->
+        {:error, :too_many_lines}
+    end
+  end
+
+  # Blank lines are lines too: they count toward the cap and as skipped.
+  # A trailing newline ends the last line; it doesn't start an empty one.
+  defp split_lines(""), do: []
+
+  defp split_lines(body) do
+    parts = String.split(body, "\n")
+    if :binary.last(body) == ?\n, do: Enum.drop(parts, -1), else: parts
   end
 
   # A stall total can't pass a year of microseconds per CPU, at most 4096.
