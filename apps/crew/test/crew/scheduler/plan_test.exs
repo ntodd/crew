@@ -4,28 +4,49 @@ defmodule Crew.Scheduler.PlanTest do
   import Crew.PlanFixtures
 
   alias Crew.Scheduler.Plan
+  alias CrewProtocol.GuestMemory
 
   describe "the worked example (§8.3)" do
-    test "30 crew-m jobs on boxes that hold 7, 3 and 6: 16 run, 14 wait" do
-      boxes = [
-        box("linux-a",
+    # linux-a as the spec has it: a 65,536 MiB Flatcar box on Cloud
+    # Hypervisor, which reports a fixed 48 MiB and the largest VM what
+    # placement's default reserve leaves (CrewAgent's driver).
+    defp linux_a(attrs \\ []) do
+      box(
+        "linux-a",
+        [
+          driver: "cloud-hypervisor",
           vcpus: 24,
           memory_mib: 65_536,
           vm_area_mib: 786_432,
           guest_arch: "x64",
-          vmm_overhead_mib: 64
+          vmm_overhead_mib: 48,
+          max_memory_mib_per_vm: 59_865
+        ] ++ attrs
+      )
+    end
+
+    defp macs do
+      [
+        box("m3max",
+          driver: "vz",
+          vcpus: 14,
+          memory_mib: 36_864,
+          vm_area_mib: 204_800,
+          vmm_overhead_mib: 128
         ),
-        box("m3max", vcpus: 14, memory_mib: 36_864, vm_area_mib: 204_800, vmm_overhead_mib: 128),
         box("m1ultra",
+          driver: "vz",
           vcpus: 18,
           memory_mib: 110_592,
           vm_area_mib: 409_600,
           vmm_overhead_mib: 128
         )
       ]
+    end
 
+    test "30 crew-m jobs on boxes that hold 7, 3 and 6: 16 run, 14 wait" do
       jobs = for n <- 1..30, do: job(n)
-      actions = Plan.plan(snapshot(boxes: boxes, jobs: jobs))
+      actions = Plan.plan(snapshot(boxes: [linux_a() | macs()], jobs: jobs))
       placed = placements(actions)
 
       assert length(placed) == 16
@@ -38,11 +59,52 @@ defmodule Crew.Scheduler.PlanTest do
     end
 
     test "the allocatable figures behind it" do
-      linux = box("linux-a", vcpus: 24, memory_mib: 65_536, vm_area_mib: 786_432)
-      assert Plan.allocatable_vcpus(linux) == 34.5
-      assert Plan.allocatable_memory_mib(linux) == 60_212
+      assert Plan.allocatable_vcpus(linux_a()) == 34.5
+      assert Plan.allocatable_memory_mib(linux_a()) == 60_212
       m3 = box("m3max", vcpus: 14, memory_mib: 36_864)
       assert Plan.allocatable_memory_mib(m3) == 32_973
+    end
+
+    # 8,192 + 48 + 199 (guest reserve) + 41 (page tables, 8,391 / 200).
+    test "an m VM holds 8,480 MiB of linux-a, so 7 fit its 60,212" do
+      m = size()
+      assert m.memory_mib + Plan.overhead_mib(linux_a(), m.memory_mib) == 8_480
+      assert GuestMemory.boot_mib(m.memory_mib) == 8_391
+      assert GuestMemory.page_tables_mib("cloud-hypervisor", m.memory_mib) == 41
+      assert div(Plan.allocatable_memory_mib(linux_a()), 8_480) == 7
+
+      # Memory is what binds: the vCPUs would take 8 (34.5 / 4).
+      jobs = for n <- 1..10, do: job(n)
+      assert length(placements(Plan.plan(snapshot(boxes: [linux_a()], jobs: jobs)))) == 7
+    end
+
+    # The largest VM linux-a reports, 59,865 MiB booted, holds the whole
+    # 60,212 with its 48 and page tables (59,865 + 48 + 299): a size that
+    # boots with it is placed on the empty box, and one MiB more isn't.
+    test "linux-a's largest VM, 59,865 MiB booted, holds the box's 60,212 exactly" do
+      fits = size("max", 4, 58_731, 60)
+      too_big = size("over", 4, 58_732, 60)
+      assert GuestMemory.boot_mib(fits.memory_mib) == 59_865
+      assert GuestMemory.boot_mib(too_big.memory_mib) == 59_866
+      assert fits.memory_mib + Plan.overhead_mib(linux_a(), fits.memory_mib) == 60_212
+
+      snap =
+        snapshot(boxes: [linux_a()], sizes: [fits, too_big], jobs: [job(1, size_id: fits.id)])
+
+      assert [%{box_id: "box-linux-a"}] = placements(Plan.plan(snap))
+      assert placements(Plan.plan(%{snap | jobs: [job(2, size_id: too_big.id)]})) == []
+      refute Plan.could_hold?(linux_a(), too_big)
+    end
+
+    # Under Firecracker, linux-a reported a flat 64 MiB: 8,192 + 64 + 199
+    # = 8,455 MiB an m VM, which gave the same 7.
+    test "under Firecracker linux-a held the same 7, at 8,455 MiB a VM" do
+      fc = linux_a(driver: "firecracker", vmm_overhead_mib: 64, max_memory_mib_per_vm: 60_212)
+      assert 8_192 + Plan.overhead_mib(fc, 8_192) == 8_455
+
+      jobs = for n <- 1..30, do: job(n)
+      placed = placements(Plan.plan(snapshot(boxes: [fc | macs()], jobs: jobs)))
+      assert Enum.frequencies_by(placed, & &1.box_id)["box-linux-a"] == 7
     end
   end
 
@@ -63,6 +125,65 @@ defmodule Crew.Scheduler.PlanTest do
 
       assert fits.(16_910) == 2
       assert fits.(16_909) == 1
+    end
+
+    test "on Cloud Hypervisor, each VM also counts its page tables (CrewProtocol.GuestMemory)" do
+      ch = box("a", driver: "cloud-hypervisor", vmm_overhead_mib: 48)
+      # The fixed 48, the guest reserve, and 0.5% of what the VM boots with.
+      assert Plan.overhead_mib(ch, 2048) == 48 + 85 + 10
+      assert Plan.overhead_mib(ch, 8192) == 48 + 199 + 41
+      assert Plan.overhead_mib(ch, 16_384) == 48 + 351 + 83
+      # Firecracker keeps its flat overhead.
+      assert Plan.overhead_mib(box("b", vmm_overhead_mib: 64), 2048) == 64 + 85
+
+      # 8192 + 288 = 8480 each.
+      fits = fn mib ->
+        b =
+          box("a",
+            driver: "cloud-hypervisor",
+            vmm_overhead_mib: 48,
+            vcpus: 64,
+            memory_mib: mib,
+            reserve_memory_mib: 0
+          )
+
+        length(placements(Plan.plan(snapshot(boxes: [b], jobs: for(n <- 1..3, do: job(n))))))
+      end
+
+      assert fits.(16_960) == 2
+      assert fits.(16_959) == 1
+    end
+
+    test "a native worker's budget holds exactly the largest VM its agent says it can boot" do
+      # An 8192 MiB budget as a native worker reports it (CrewAgent's
+      # Cloud Hypervisor driver) and enrols (Boxes: no reserve, no overcommit).
+      b =
+        box("native",
+          driver: "cloud-hypervisor",
+          vmm_overhead_mib: 48,
+          vcpus: 8,
+          memory_mib: 8192,
+          # 8104 + 48 + 40 = 8192.
+          max_memory_mib_per_vm: 8104,
+          reserve_vcpus: 0,
+          reserve_memory_mib: 0,
+          cpu_overcommit: 1.0
+        )
+
+      # 7910 MiB boots with 8104: 7910 + 48 + 194 (guest reserve) + 40.
+      fits = size("fits", 4, 7910, 60)
+      too_big = size("too-big", 4, 7911, 60)
+      snap = snapshot(boxes: [b], sizes: [fits, too_big], jobs: [job(1, size_id: fits.id)])
+
+      assert [%{vmm_overhead_mib: overhead}] = placements(Plan.plan(snap))
+      assert overhead == 282
+      assert fits.memory_mib + overhead == 8192
+
+      # 7911 boots with 8105: more than one VM may have, whatever's free.
+      actions = Plan.plan(%{snap | jobs: [job(2, size_id: too_big.id)]})
+      assert placements(actions) == []
+      assert {:reasons, "job-2", "no box could ever hold this size", nil} in actions
+      refute Plan.could_hold?(%{b | allocatable_memory_mib_override: 100_000}, too_big)
     end
 
     test "a box whose per-VM maximum is the size itself can't boot it" do
@@ -218,6 +339,28 @@ defmodule Crew.Scheduler.PlanTest do
       snap = snapshot(images: @images, box_images: bi, vms: [vm(1, "box-a", image_id: "img-1")])
       assert Plan.pressure_eviction(snap, "box-a", ~w(img-4 img-1 img-2 img-3)) == "img-2"
       assert Plan.pressure_eviction(snap, "box-a", ~w(img-4 img-1)) == nil
+    end
+
+    # An image on the box's disk that it can't boot (failed: a 0.3.2 x64
+    # image after a move to Cloud Hypervisor) holds room its replacement
+    # may need. The agent lists such images first; the default and one a
+    # VM started from still stay.
+    test "under image pressure an image the box can't boot can go too" do
+      bi = %{
+        {"box-a", "img-1"} => "failed",
+        {"box-a", "img-2"} => "retry",
+        {"box-a", "img-3"} => "ready",
+        {"box-a", "img-4"} => "failed"
+      }
+
+      snap = snapshot(images: @images, box_images: bi)
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-1 img-2 img-3)) == "img-1"
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-2 img-3)) == "img-2"
+      # The default, img-4, stays.
+      assert Plan.pressure_eviction(snap, "box-a", ~w(img-4)) == nil
+
+      in_use = snapshot(images: @images, box_images: bi, vms: [vm(1, "box-a", image_id: "img-1")])
+      assert Plan.pressure_eviction(in_use, "box-a", ~w(img-1 img-2)) == "img-2"
     end
 
     test "a box keeps the default, the usable one and the newest other; the rest go (§13.1)" do

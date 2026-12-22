@@ -1,4 +1,4 @@
-// Package etc is the agent tarball's etc/ for Firecracker boxes: the
+// Package etc is the agent tarball's etc/ for Linux boxes: the
 // nftables ruleset (§14.2), the connection cap and crew-net's and
 // crew-vmctl's systemd units. crew-vmctl embeds the rules, so what it
 // loads and what it verifies are one copy, the one in its own binary.

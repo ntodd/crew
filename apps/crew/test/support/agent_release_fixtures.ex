@@ -3,8 +3,8 @@ defmodule Crew.AgentReleaseFixtures do
   Signed agent and cache tarballs for tests (§20.1), named and laid out
   as CI publishes them: `crew-<component>-<version>-<target>.tar.gz`,
   each with its `.sha256` and `.sig`. The tarballs are tiny but real:
-  the agent's has stand-ins for `bin/crew_agent`, `bin/crew-vmctl`,
-  `bin/jailer` and `bin/firecracker`, and crew-vmctl's real `etc/`
+  the agent's has stand-ins for `bin/crew_agent`, `bin/crew-vmctl` and
+  `bin/cloud-hypervisor`, and crew-vmctl's real `etc/`
   (`native/crew-vmctl/etc`: the ruleset and the units); the cache's has
   `bin/crew_cache`.
   """
@@ -51,8 +51,7 @@ defmodule Crew.AgentReleaseFixtures do
     [
       {"bin/crew_agent", "#!/bin/sh\necho crew_agent #{version}\n"},
       {"bin/crew-vmctl", "#!/bin/sh\necho crew-vmctl #{version}\n"},
-      {"bin/jailer", "#!/bin/sh\necho jailer\n"},
-      {"bin/firecracker", "#!/bin/sh\necho firecracker\n"},
+      {"bin/cloud-hypervisor", "#!/bin/sh\necho cloud-hypervisor\n"},
       {"etc/nft.conf", File.read!(Path.join(@vmctl_etc, "nft.conf"))},
       {"etc/connlimit.rules", File.read!(Path.join(@vmctl_etc, "connlimit.rules"))}
     ] ++
@@ -71,8 +70,13 @@ defmodule Crew.AgentReleaseFixtures do
     File.mkdir_p!(dir)
 
     for component <- Keyword.get(opts, :components, ["agent", "cache"]), into: %{} do
-      bytes =
-        tarball(if component == "agent", do: agent_entries(version), else: cache_entries(version))
+      entries =
+        case component do
+          "agent" -> agent_entries(version)
+          "cache" -> cache_entries(version)
+        end
+
+      bytes = tarball(entries)
 
       file = "crew-#{component}-#{version}-#{target}.tar.gz"
       sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)

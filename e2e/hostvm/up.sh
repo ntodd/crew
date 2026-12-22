@@ -1,7 +1,7 @@
 #!/bin/bash
 # Development only: a Flatcar host VM with nested virtualization on this
 # Mac (an M3 or later, macOS 15 or later), booted by native/hostvm-dev, for
-# the Firecracker driver's real-KVM tests. Its state is in tmp/hostvm; it
+# the Cloud Hypervisor driver's real-KVM tests. Its state is in tmp/hostvm; it
 # answers as core@<address> with tmp/hostvm/id_ed25519 (the address is
 # printed in tmp/hostvm/serial.log). The first boot stages the Ignition as
 # the cache VM launcher does (spec §12.3): the image's own kernel, an ISO.

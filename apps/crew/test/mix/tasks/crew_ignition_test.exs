@@ -27,6 +27,14 @@ defmodule Mix.Tasks.Crew.IgnitionTest do
     assert format_unit(config)["contents"] =~ "format-data.sh /dev/sdb\n"
   end
 
+  # So ignition-validate sees the file a reprovision brings.
+  test "the reprovision sample brings a release" do
+    config = render(["--type", "linux-vm", "--reprovision"])
+    paths = Enum.map(config["storage"]["files"], & &1["path"])
+    assert "/etc/crew-box/release.env" in paths
+    refute "/etc/crew-box/provision.env" in paths
+  end
+
   test "refuses a layout for anything but bare metal" do
     assert_raise Mix.Error, ~r/--layout is for linux-metal/, fn ->
       render(["--type", "linux-vm", "--layout", "one"])

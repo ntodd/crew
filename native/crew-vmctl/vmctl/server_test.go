@@ -1,7 +1,9 @@
 package vmctl
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,7 +70,7 @@ func TestVMIDsMustBeNobodys(t *testing.T) {
 		for _, verb := range []string{`{"verb":"start","vm_id":"` + vmID + `"}`, `{"verb":"tap-add","lease_index":3}`} {
 			sys := newFake()
 			sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-			sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+			sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 			sys.answer = showing("")
 			f(sys.root)
 			r := handle(t, server(t, sys, now), verb)
@@ -157,7 +159,7 @@ func (f *fakeSys) PrepareJail(j Jail) error {
 	f.jails = append(f.jails, j)
 	return nil
 }
-func (f *fakeSys) RemoveJail(id string, _ Peer) error { f.removed = append(f.removed, id); return nil }
+func (f *fakeSys) RemoveJail(id string) error { f.removed = append(f.removed, id); return nil }
 func (f *fakeSys) Reference(uplink string) (ruleset.Listing, error) {
 	if uplink != "eth0" {
 		return ruleset.Listing{}, fmt.Errorf("uplink %s", uplink)
@@ -207,33 +209,42 @@ func showing(state string) func(argv []string) (string, error) {
 	}
 }
 
+// Every box runs its VMs under Cloud Hypervisor: a Flatcar box, which
+// is Crew's alone, and a shared host (the marker) alike.
 func TestStart(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	box := newBox(t)
-	sys := box.fakeSys
-	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
-	s := server(t, sys, now)
+	for _, shared := range []bool{false, true} {
+		box := newBox(t)
+		sys := box.fakeSys
+		sys.exists[SharedHostMarker] = shared
+		sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
+		sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
+		s := server(t, sys, now)
 
-	resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
-	if !resp.OK {
-		t.Fatalf("%+v", resp)
-	}
-	if len(sys.jails) != 1 {
-		t.Fatalf("jails: %+v", sys.jails)
-	}
-	j := sys.jails[0]
-	want, _ := ChrootConfig(encode(t, agentFC()), j.VM, paths)
-	if j.VM.ID != vmID || j.VM.Lease.Index != 3 || string(j.Config) != string(want) || j.Owner != agentPeer {
-		t.Fatalf("jail: %+v", j)
-	}
-	vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
-	if !sys.ran(SystemdRunArgv(vm, paths, now)...) {
-		t.Fatalf("commands: %q", sys.cmds)
-	}
-	// It checked the packet filter itself first.
-	if !sys.ran("nft", "-j", "list", "table", "inet", "crew") || !sys.ran("nft", "-j", "list", "set", "inet", "crew", "site4") {
-		t.Fatalf("commands: %q", sys.cmds)
+		resp := handle(t, s, `{"verb":"start","vm_id":"`+vmID+`"}`)
+		if !resp.OK {
+			t.Fatalf("shared host %v: %+v", shared, resp)
+		}
+		if len(sys.jails) != 1 {
+			t.Fatalf("jails: %+v", sys.jails)
+		}
+		j := sys.jails[0]
+		if j.VM.ID != vmID || j.VM.Lease.Index != 3 || j.Owner != agentPeer {
+			t.Fatalf("jail: %+v", j)
+		}
+		// The jail gets Cloud Hypervisor's whole configuration, built here.
+		var config bytes.Buffer
+		if err := json.Indent(&config, j.Config, "", "  "); err != nil || config.String() != cloudBody {
+			t.Fatalf("the jail's configuration:\n%s\n%v", j.Config, err)
+		}
+		vm, _ := ParseVM(vmJSON(now.Unix()+3600), vmID, testNet(t), now)
+		if !sys.ranExactly(cloudUnit(vm, paths, now)...) {
+			t.Fatalf("shared host %v: no Cloud Hypervisor unit in %q", shared, sys.cmds)
+		}
+		// It checked the packet filter itself first.
+		if !sys.ran("nft", "-j", "list", "table", "inet", "crew") || !sys.ran("nft", "-j", "list", "set", "inet", "crew", "site4") {
+			t.Fatalf("commands: %q", sys.cmds)
+		}
 	}
 }
 
@@ -243,7 +254,7 @@ func TestStartRefusesWithoutAVerifiedFilter(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	setup := func(b *testBox) *fakeSys {
 		b.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-		b.agent[vmID+"/fc.json"] = encode(t, agentFC())
+		b.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 		return b.fakeSys
 	}
 
@@ -284,12 +295,24 @@ func TestStartRefusesBadFilesBeforeTouchingAnything(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	fc := agentFC()
-	drv(fc)["path_on_host"] = "/etc/shadow"
-	sys.agent[vmID+"/fc.json"] = encode(t, fc)
+	launch := agentLaunch()
+	launch["disks"] = []any{map[string]any{"path": "/etc/shadow"}}
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, launch)
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrInvalidConfig || len(sys.jails) != 0 || len(sys.cmds) != 0 {
 		t.Fatalf("%+v, cmds %q", resp, sys.cmds)
+	}
+
+	// An agent of the release before, still running for a moment after
+	// root's half of an update is in, writes fc.json. That start is
+	// refused, before anything is touched, and the agent cleans up as
+	// after any refused start.
+	old := newFake()
+	old.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
+	old.agent[vmID+"/fc.json"] = []byte(`{"boot-source":{"boot_args":"console=ttyS0"}}`)
+	resp = handle(t, server(t, old, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
+	if resp.OK || resp.Error != ErrInvalidConfig || !strings.Contains(resp.Detail, LaunchFile) || len(old.jails) != 0 || len(old.cmds) != 0 {
+		t.Fatalf("an old agent's start: %+v, cmds %q", resp, old.cmds)
 	}
 
 	missing := newFake()
@@ -303,7 +326,7 @@ func TestStartIsOnce(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	sys := newFake()
 	sys.agent[vmID+"/vm.json"] = vmJSON(now.Unix() + 3600)
-	sys.agent[vmID+"/fc.json"] = encode(t, agentFC())
+	sys.agent[vmID+"/"+LaunchFile] = encode(t, agentLaunch())
 	sys.answer = showing("active")
 	resp := handle(t, server(t, sys, now), `{"verb":"start","vm_id":"`+vmID+`"}`)
 	if resp.OK || resp.Error != ErrAlreadyLaunch || len(sys.jails) != 0 {
@@ -537,6 +560,17 @@ func TestReboot(t *testing.T) {
 	if !r.OK || !busy.ran("systemd-run", "--on-active=5", "systemctl", "reboot") {
 		t.Fatalf("forced: %+v %q", r, busy.cmds)
 	}
+
+	// A shared host's reboots are its operator's, forced or not.
+	shared := newFake()
+	shared.exists[SharedHostMarker] = true
+	shared.root["/proc/sys/kernel/random/boot_id"] = []byte(boot + "\n")
+	for _, line := range []string{`{"verb":"reboot","boot_id":"` + boot + `"}`, `{"verb":"reboot","boot_id":"` + boot + `","force":true}`} {
+		r = handle(t, server(t, shared, time.Now()), line)
+		if r.OK || r.Error != ErrBadRequest || shared.ran("systemd-run") {
+			t.Fatalf("a shared host, %s: %+v %q", line, r, shared.cmds)
+		}
+	}
 }
 
 func TestCleanup(t *testing.T) {
@@ -601,24 +635,34 @@ func TestNftVerify(t *testing.T) {
 	}
 }
 
-func TestRestartCacheAndInfo(t *testing.T) {
+func TestRestartCache(t *testing.T) {
 	sys := newFake()
-	sys.answer = func(argv []string) (string, error) {
-		switch argv[0] {
-		case paths.Firecracker():
-			return "Firecracker v1.17.0\n\nsome more\n", nil
-		case "systemctl":
-			return "systemd 260 (260.4)\n+PAM +AUDIT\n", nil
-		}
-		return "", nil
-	}
 	s := server(t, sys, time.Now())
 	if r := handle(t, s, `{"verb":"restart-cache"}`); !r.OK || !sys.ran("systemctl", "restart", "--no-block", "crew-cache.service") {
 		t.Fatalf("%+v %q", r, sys.cmds)
 	}
-	r := handle(t, s, `{"verb":"info"}`)
-	if !r.OK || r.Info == nil || *r.Info != (Info{Vmctl: "test", Firecracker: "1.17.0", Systemd: 260}) {
-		t.Fatalf("%+v %+v", r, r.Info)
+}
+
+// info is Cloud Hypervisor's version on every box, and whether the host
+// lets Crew reboot it: a Flatcar box does, a shared host doesn't.
+func TestInfo(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		sys := newFake()
+		sys.exists[SharedHostMarker] = shared
+		sys.answer = func(argv []string) (string, error) {
+			switch argv[0] {
+			case paths.bin("cloud-hypervisor"):
+				return "cloud-hypervisor v54.1.0\n", nil
+			case "systemctl":
+				return "systemd 260 (260.4)\n+PAM +AUDIT\n", nil
+			}
+			return "", fmt.Errorf("%s isn't on this box", argv[0])
+		}
+		r := handle(t, server(t, sys, time.Now()), `{"verb":"info"}`)
+		want := Info{Vmctl: "test", CloudVersion: "v54.1.0", Systemd: 260, CanReboot: !shared}
+		if !r.OK || r.Info == nil || *r.Info != want {
+			t.Fatalf("shared host %v: %+v %+v", shared, r, r.Info)
+		}
 	}
 }
 

@@ -3,7 +3,8 @@ defmodule CrewWeb.BoxLive.Show do
   A box (§17.3): status, capabilities (pinned and reported, with
   approval), firewall and virtualisation, the latest metrics, what its
   agent last reported (VMs and images), recent operations, the
-  reprovision Ignition for a Flatcar box (§12.2), its usage over 30 days
+  reprovision Ignition for a Flatcar box (§12.2), which is also how a box
+  still on Firecracker moves to Cloud Hypervisor, its usage over 30 days
   (§16.6, refreshed every minute), and revoking.
   """
   use CrewWeb, :live_view
@@ -30,9 +31,9 @@ defmodule CrewWeb.BoxLive.Show do
      socket
      |> assign(:page_title, box.name)
      |> assign(:disks, disks)
-     |> assign(:reprovision_arch, default_arch(box))
      |> assign_reprovision_disks(%{})
      |> load(box)
+     |> assign_reprovision_arch(default_arch(box))
      |> load_usage()}
   end
 
@@ -71,6 +72,12 @@ defmodule CrewWeb.BoxLive.Show do
     )
   end
 
+  defp assign_reprovision_arch(socket, arch) do
+    box = socket.assigns.box
+    version = if box.type in Flatcar.types(), do: Boxes.reprovision_version(box, arch)
+    assign(socket, reprovision_arch: arch, reprovision_version: version)
+  end
+
   defp default_arch(%{guest_arch: "arm64"}), do: "arm64"
   defp default_arch(_), do: "amd64"
 
@@ -82,13 +89,18 @@ defmodule CrewWeb.BoxLive.Show do
       "#{caps["vcpus"]} vCPUs",
       "#{caps["memory_mib"]} MiB",
       "#{caps["vm_area_mib"]} MiB vm area",
-      "at most #{caps["max_vcpus_per_vm"]} vCPUs and #{caps["max_memory_mib_per_vm"]} MiB a VM",
-      "#{caps["vmm_overhead_mib"]} MiB VMM overhead a VM"
+      "at most #{caps["max_vcpus_per_vm"]} vCPUs and #{caps["max_memory_mib_per_vm"]} MiB a VM boots with",
+      "#{caps["vmm_overhead_mib"]} MiB#{page_tables(caps)} VMM overhead a VM"
     ]
     |> Enum.join(", ")
   end
 
   defp proposed(_), do: "nothing yet"
+
+  # Cloud Hypervisor reports only its fixed part: placement adds the page
+  # tables, 0.5% of what the VM boots with (CrewProtocol.GuestMemory).
+  defp page_tables(%{"driver" => "cloud-hypervisor"}), do: " + 0.5% of boot size"
+  defp page_tables(_caps), do: ""
 
   defp load(socket, box) do
     assign(socket,
@@ -191,7 +203,7 @@ defmodule CrewWeb.BoxLive.Show do
   def handle_event("reprovision", params, socket) do
     arch = if params["arch"] in Flatcar.arches(), do: params["arch"], else: "amd64"
 
-    {:noreply, socket |> assign(:reprovision_arch, arch) |> assign_reprovision_disks(params)}
+    {:noreply, socket |> assign_reprovision_arch(arch) |> assign_reprovision_disks(params)}
   end
 
   def handle_event("approve", params, socket) do
@@ -336,11 +348,47 @@ defmodule CrewWeb.BoxLive.Show do
   defp update_label(%{state: :missing, version: v}, _online), do: "#{v}'s files aren't here"
   defp update_label(%{state: :none, target: nil}, _online), do: "Not joined yet"
   defp update_label(%{state: :none, target: t}, _online), do: "No release for #{t}"
+  defp update_label(%{state: :reprovision}, _online), do: "Needs reprovisioning"
 
   defp update_color(:current), do: "emerald"
   defp update_color(state) when state in [:pending, :updating, :restarting], do: "sky"
-  defp update_color(state) when state in [:blocked, :missing], do: "amber"
+  defp update_color(state) when state in [:blocked, :missing, :reprovision], do: "amber"
   defp update_color(:none), do: "zinc"
+
+  defp reprovision_file(box, arch), do: "crew-#{box.name}-#{arch}-reprovision.ign"
+
+  # Flatcar's own reset, on the running box: at the next boot its initrd
+  # empties the root filesystem (but the SSH host keys), a new machine id
+  # makes it a first boot, and Ignition runs with this file from /oem. The
+  # data disk or partition isn't on the root filesystem, and the tailnet
+  # node is on it (/srv/crew/tailscale). A launcher's VM is given its
+  # Ignition by the launcher, which would win: it's reimaged instead.
+  attr :box, :map, required: true
+  attr :arch, :string, required: true
+  attr :vm, :boolean, default: false
+
+  defp reset_command(assigns) do
+    ~H"""
+    <div id="reprovision-reset" class="mt-4">
+      <p class="mb-2 text-sm text-ink-2">
+        Or in place, without the live image<span :if={@vm}>, on a VM built by hand (not a VM the launcher made)</span>:
+        copy the Ignition to the box, then run this there over SSH.
+      </p>
+      <.command
+        id="reprovision-reset-command"
+        command={
+          "sudo flatcar-reset --ignition-file #{reprovision_file(@box, @arch)} " <>
+            "--keep-paths '/etc/ssh/ssh_host_.*' && sudo systemctl reboot"
+        }
+      />
+      <p class="mt-2 text-xs text-ink-3">
+        On the next boot Flatcar empties its root filesystem, keeping the SSH host keys, and applies the Ignition.
+        Crew's data isn't on that filesystem. The box stays on the Flatcar version it runs, and afterwards only the
+        break-glass key above can log in over SSH.
+      </p>
+    </div>
+    """
+  end
 
   # The tarballs a version's update needs for the box's target.
   defp missing_files(%{version: v, target: target}) do
@@ -358,7 +406,7 @@ defmodule CrewWeb.BoxLive.Show do
     {"memory_mib", "Memory (MiB)"},
     {"vm_area_mib", "Clone area (MiB)"},
     {"max_vcpus_per_vm", "Most vCPUs per VM"},
-    {"max_memory_mib_per_vm", "Most memory per VM (MiB)"},
+    {"max_memory_mib_per_vm", "Most memory a VM boots with (MiB)"},
     {"vmm_overhead_mib", "VMM overhead per VM (MiB)"},
     {"driver", "Driver"},
     {"driver_version", "Driver version"},
@@ -366,6 +414,9 @@ defmodule CrewWeb.BoxLive.Show do
   ]
 
   defp fields, do: @fields
+
+  defp field(caps, "vmm_overhead_mib" = key), do: "#{caps[key]}#{page_tables(caps)}"
+  defp field(caps, key), do: caps[key]
 
   @impl true
   def render(assigns) do
@@ -443,6 +494,14 @@ defmodule CrewWeb.BoxLive.Show do
           The agent reports capabilities that differ from the ones accepted:
         <% end %>
         {proposed(@box.capabilities)}. It gets no jobs until an admin accepts them.
+        <p :if={Boxes.Box.moved_to_cloud_hypervisor?(@box)} id="driver-moved" class="mt-1">
+          It moved from Firecracker to Cloud Hypervisor, as reprovisioning it does.
+          Its VMs' overhead and what it offers may have changed with it.
+          <span :if={@box.desired_agent_version}>
+            Accepting it also clears the agent's pin to {@box.desired_agent_version}, set while it
+            ran Firecracker: from here the box follows the newest release.
+          </span>
+        </p>
         <:actions :if={Scope.admin?(@current_scope)}>
           <.button
             id="approve-capabilities"
@@ -454,6 +513,26 @@ defmodule CrewWeb.BoxLive.Show do
             Accept
           </.button>
         </:actions>
+      </.callout>
+
+      <.callout
+        :if={Boxes.Box.firecracker?(@box)}
+        id="needs-reprovision"
+        kind="warning"
+        icon="hero-arrow-path"
+      >
+        <p class="font-medium">
+          This box still runs Firecracker. Crew runs Cloud Hypervisor on every Linux box now.
+        </p>
+        <p class="mt-0.5">
+          Its agent keeps working, but gets no updates.
+          <%= if @box.type in Flatcar.types() and Scope.admin?(@current_scope) do %>
+            <a href="#reprovision" class="font-medium underline">Reprovision it</a>
+            to move it to Cloud Hypervisor.
+          <% else %>
+            An admin reprovisions it to move it to Cloud Hypervisor.
+          <% end %>
+        </p>
       </.callout>
 
       <.callout :if={@update.state == :blocked} id="agent-update-failed" kind="warning">
@@ -518,8 +597,18 @@ defmodule CrewWeb.BoxLive.Show do
             <span class="font-mono text-xs">{Releases.store_dir()}</span>
             and restart the control plane.
           </p>
+          <p
+            :if={Scope.admin?(@current_scope) and Boxes.Box.moved_to_cloud_hypervisor?(@box)}
+            id="pin-after-approval"
+            class="mt-3 text-sm text-ink-2"
+          >
+            Pin a version once its move to Cloud Hypervisor is accepted: accepting it clears any pin.
+          </p>
           <form
-            :if={Scope.admin?(@current_scope) and @versions != []}
+            :if={
+              Scope.admin?(@current_scope) and @versions != [] and not Boxes.Box.firecracker?(@box) and
+                not Boxes.Box.moved_to_cloud_hypervisor?(@box)
+            }
             id="pin-agent"
             phx-submit="pin_agent"
             class="mt-4 flex flex-wrap items-end gap-x-3"
@@ -543,7 +632,7 @@ defmodule CrewWeb.BoxLive.Show do
           <dl :if={@box.pinned_capabilities} class="grid grid-cols-2 gap-x-4 gap-y-2 text-sm">
             <%= for {key, label} <- fields() do %>
               <dt class="text-ink-2">{label}</dt>
-              <dd class="text-right tabular-nums text-ink">{@box.pinned_capabilities[key]}</dd>
+              <dd class="text-right tabular-nums text-ink">{field(@box.pinned_capabilities, key)}</dd>
             <% end %>
           </dl>
           <p :if={is_nil(@box.pinned_capabilities)} class="text-sm text-ink-3">
@@ -834,8 +923,29 @@ defmodule CrewWeb.BoxLive.Show do
       >
         <:subtitle>
           For a new OS disk over this box's data disk, to recover it. The Ignition holds no join token or Tailscale key:
-          the box keeps its agent, identity and tailnet node from the data disk, and Flatcar updates itself from there.
+          the box keeps its agent, identity and tailnet node from the data disk, moves to the release the Ignition brings if
+          that's newer, and Flatcar updates itself from there.
         </:subtitle>
+        <div
+          :if={Boxes.Box.firecracker?(@box)}
+          id="reprovision-migration"
+          class="mb-4 space-y-1.5 text-sm text-ink-2"
+        >
+          <p class="font-medium text-ink">
+            This is how the box moves from Firecracker to Cloud Hypervisor.
+          </p>
+          <p :if={@reprovision_version}>
+            The Ignition brings Crew {@reprovision_version}, which the box installs as it boots.
+          </p>
+          <p :if={!@reprovision_version} class="text-danger">
+            This control plane has no release for {Flatcar.target(@reprovision_arch)}, so the Ignition can't move it.
+          </p>
+          <p>
+            Drain it first: jobs running when it reboots are lost. It keeps its name, identity and data.
+            When it reconnects it reports Cloud Hypervisor and gets no jobs until an admin
+            accepts the change at the top of this page. Then undrain it.
+          </p>
+        </div>
         <form
           id="reprovision-form"
           action={~p"/boxes/#{@box.id}/reprovision.ign"}
@@ -913,17 +1023,27 @@ defmodule CrewWeb.BoxLive.Show do
                 command={
                   Flatcar.install_command(
                     @reprovision_disks.os_disk,
-                    "crew-#{@box.name}-#{@reprovision_arch}-reprovision.ign",
+                    reprovision_file(@box, @reprovision_arch),
                     if(@disks.disk_layout == "separate", do: @reprovision_disks.data_disk)
                   )
                 }
               />
           <% end %>
+          <.reset_command :if={!@reprovision_disk_error} box={@box} arch={@reprovision_arch} />
         <% else %>
-          <p class="mb-2 text-sm text-ink-2">On the host:</p>
+          <p class="mb-2 text-sm text-ink-2">
+            On the host, update its launcher first: an older one stops waiting for the box after 10 minutes, and a boot
+            that moves the box to a newer release can take longer. This keeps the box, its disks and its enrollment,
+            and asks for no join token.
+          </p>
+          <.command
+            id="reprovision-launcher-update"
+            command={"curl -fsSL #{Crew.Config.base_url()}/agent/linux-vm.sh | sudo sh -s"}
+          />
+          <p class="mb-2 mt-4 text-sm text-ink-2">Then reimage the box:</p>
           <.command
             id="reprovision-command"
-            command={"sudo crew-box reimage crew-#{@box.name}-#{@reprovision_arch}-reprovision.ign"}
+            command={"sudo crew-box reimage #{reprovision_file(@box, @reprovision_arch)}"}
           />
           <div :if={@box.type == "linux-vm"}>
             <p class="mb-2 mt-4 text-sm text-ink-2">
@@ -931,16 +1051,27 @@ defmodule CrewWeb.BoxLive.Show do
             </p>
             <.command
               id="reprovision-install-command"
-              command={"sudo flatcar-install -d /dev/vda -i crew-#{@box.name}-#{@reprovision_arch}-reprovision.ign && sudo reboot"}
+              command={"sudo flatcar-install -d /dev/vda -i #{reprovision_file(@box, @reprovision_arch)} && sudo reboot"}
             />
+            <.reset_command box={@box} arch={@reprovision_arch} vm />
           </div>
         <% end %>
       </.panel>
 
       <.panel :if={Scope.admin?(@current_scope)} id="danger" title="Revoke">
         <:subtitle>
-          Deletes the agent's key and drops its connection at once. Re-adding it needs a new join token.
+          Deletes the agent's key and drops its connection at once.
+          <span :if={@box.type == "linux-native"}>
+            To reuse the host, add a box with a new name, then run this on the host with that name and enter its join token.
+          </span>
+          <span :if={@box.type != "linux-native"}>Re-adding it needs a new join token.</span>
         </:subtitle>
+        <div :if={@box.type == "linux-native"} class="mb-4">
+          <.command
+            id="reenroll-command"
+            command={"sudo crew-worker-enroll --reenroll #{@box.name} #{Crew.Config.base_url()} NEW_NAME"}
+          />
+        </div>
         <.button
           id="revoke-box"
           variant="danger_outline"

@@ -1,8 +1,8 @@
-defmodule CrewAgent.Driver.Firecracker.ConsoleTest do
+defmodule CrewAgent.Driver.CloudHypervisor.ConsoleTest do
   @moduledoc "The console cap (§11.3): the first 4 MiB, a marker and a rolling last 4 MiB."
   use ExUnit.Case, async: true
 
-  alias CrewAgent.Driver.Firecracker.Console
+  alias CrewAgent.Driver.CloudHypervisor.Console
 
   @moduletag :tmp_dir
 

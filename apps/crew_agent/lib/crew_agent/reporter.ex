@@ -2,13 +2,15 @@ defmodule CrewAgent.Reporter do
   @moduledoc """
   What the agent tells the control plane without being asked (§10.4):
   `box.capabilities`, `box.inventory` and `box.reboot` on join (and
-  capabilities again when they change), and `box.metrics` every 5 s.
+  capabilities, or `box.reboot`'s `can_restart`, again when they
+  change), and `box.metrics` every 5 s.
   """
   use GenServer
 
   require Logger
 
   alias CrewAgent.{Config, Driver, HostMetrics, Images, Outbox, VMs}
+  alias CrewAgent.Driver.CloudHypervisor
   alias CrewProtocol.Event
 
   @metrics_ms 5_000
@@ -49,12 +51,7 @@ defmodule CrewAgent.Reporter do
   end
 
   def handle_cast({:image_pressure, lru}, state) do
-    push("box.inventory", %{
-      vms: VMs.inventory(),
-      images: Images.inventory(Config.get()),
-      image_pressure_lru: lru
-    })
-
+    send_inventory(%{image_pressure_lru: lru})
     {:noreply, state}
   end
 
@@ -92,8 +89,19 @@ defmodule CrewAgent.Reporter do
 
   def handle_info(:capabilities, state) do
     Process.send_after(self(), :capabilities, @capabilities_ms)
-    {:noreply, send_capabilities(state)}
+    {:noreply, state |> send_capabilities() |> recheck_restart()}
   end
+
+  # Whether Crew may reboot the host is crew-vmctl's to say (§12.1), and
+  # at boot it may not answer by the time the agent joins: it's asked
+  # again with the capabilities, and box.reboot goes again when the
+  # answer changes, so the restart button doesn't stay hidden until the
+  # next join.
+  defp recheck_restart(%{reboot: %{can_restart: was}} = state) do
+    if can_restart?(Config.get()) != was, do: send_reboot(state), else: state
+  end
+
+  defp recheck_restart(state), do: state
 
   defp send_capabilities(state) do
     case Driver.impl().capabilities() do
@@ -107,8 +115,16 @@ defmodule CrewAgent.Reporter do
     end
   end
 
-  defp send_inventory,
-    do: push("box.inventory", %{vms: VMs.inventory(), images: Images.inventory(Config.get())})
+  # The inventory has an image's state, not why: an image this box can't
+  # boot (Images.usable/2) is "failed" there, and image.state says why,
+  # as a failed prepare does, so the admin sees it on the box's page.
+  defp send_inventory(extra \\ %{}) do
+    config = Config.get()
+    images = Images.inventory(config)
+    push("box.inventory", Map.merge(%{vms: VMs.inventory(), images: images}, extra))
+    for {id, why} <- Images.unusable(config), do: Images.report(id, "failed", 0, why)
+    :ok
+  end
 
   defp send_reboot(state) do
     payload = reboot_payload(Config.get())
@@ -125,11 +141,17 @@ defmodule CrewAgent.Reporter do
       required: File.exists?("/run/reboot-required"),
       packages: reboot_packages(),
       boot_id: CrewAgent.Boot.id(),
-      # Firecracker boxes reboot through crew-vmctl (§12.1).
-      can_restart: config.driver == "firecracker",
+      # Through crew-vmctl, where it says Crew may reboot the host
+      # (§12.1): a Flatcar box, not a shared host.
+      can_restart: can_restart?(config),
       os_version: CrewAgent.Boot.os_version(),
       cache_vm: CrewAgent.CacheVM.reboot(config)
     }
+  end
+
+  defp can_restart?(config) do
+    config.driver == "cloud-hypervisor" and
+      CloudHypervisor.reboot_allowed(config) == {:ok, true}
   end
 
   defp reboot_packages do

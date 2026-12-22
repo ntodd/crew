@@ -147,8 +147,12 @@ defmodule CrewAgent.CacheVMTest do
       refute Cache.present?(cache(config, mac: nil))
       assert Cache.present?(%{cache(config, mac: nil) | cache_mgmt_url: "http://10.1.2.3:9"})
 
-      refute Cache.present?(%Config{driver: "firecracker"})
-      assert Cache.present?(%Config{driver: "firecracker", cache_mgmt_url: "http://10.1.2.3:9"})
+      refute Cache.present?(%Config{driver: "cloud-hypervisor"})
+
+      assert Cache.present?(%Config{
+               driver: "cloud-hypervisor",
+               cache_mgmt_url: "http://10.1.2.3:9"
+             })
     end
   end
 
@@ -203,7 +207,7 @@ defmodule CrewAgent.CacheVMTest do
       Config.put(with_mgmt(config))
       assert :ok = CrewAgent.Handler.handle(cmd)
 
-      Config.put(%{config | driver: "firecracker"})
+      Config.put(%{config | driver: "cloud-hypervisor"})
       assert {:error, "unsupported", _} = CrewAgent.Handler.handle(cmd)
     end
   end

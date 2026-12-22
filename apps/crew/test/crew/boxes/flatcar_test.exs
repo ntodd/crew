@@ -659,6 +659,70 @@ defmodule Crew.Boxes.FlatcarTest do
       assert release =~ ~s(CREW_DEV="1")
     end
 
+    # Nothing else installs at boot: crew-agent-install is crew-provision's,
+    # and skips an installed agent. A reprovision's release is installed
+    # here, before anything runs the agent's or root's half, if it's newer
+    # than the data disk's (agent-install.sh decides).
+    for {name, config} <- [
+          provision: quote(do: ignition()),
+          reprovision: quote(do: reprovision(release: @opts.release, url: @opts.url))
+        ] do
+      test "moves an installed agent to a newer release at boot (#{name})" do
+        config = unquote(config)
+        assert unit(config, "crew-agent-upgrade.service")["enabled"]
+        upgrade = body(config, "crew-agent-upgrade.service")
+
+        for line <- [
+              "Type=oneshot",
+              "RemainAfterExit=yes",
+              "ExecStart=/bin/sh /etc/crew-box/agent-install.sh\n",
+              # However ExecStart ended (killed at the timeout, say), and
+              # before anything ordered after this starts.
+              "ExecStopPost=/bin/sh /etc/crew-box/agent-install.sh reconcile\n",
+              "RequiresMountsFor=/srv/crew",
+              "After=network-online.target crew-quota.service tailscaled.service",
+              "ConditionPathExists=/srv/crew/agent/current",
+              # A first boot's install is crew-provision's.
+              "ConditionPathExists=!/etc/crew-box/provision.env",
+              "WantedBy=multi-user.target"
+            ] do
+          assert upgrade =~ line, line
+        end
+
+        # An Ignition without a release still runs it: it puts root's half
+        # back after a move a power cut stopped (agent-install.sh).
+        refute upgrade =~ "release.env"
+
+        [before] = Regex.run(~r/^Before=(.*)$/m, upgrade, capture: :all_but_first)
+
+        for u <- ~w(crew-root-units.service crew-net.service crew-agent.service
+                    crew-cache.service crew-root-install.service),
+            do: assert(u in String.split(before), u)
+
+        # A socket comes before basic.target, which this comes after.
+        refute upgrade =~ "crew-vmctl.socket"
+      end
+
+      # `systemctl kill -s KILL crew-agent-upgrade` kills its ExecStopPost
+      # too (seen on a box: "Control process exited, code=killed"), which
+      # left root's half on the release a move was going to and the agent
+      # on the one it started from. crew-root-units puts it back first,
+      # before crew-net, the agent and the cache, which run root's half.
+      test "puts a stopped move's root half back before root's units (#{name})" do
+        root = body(unquote(config), "crew-root-units.service")
+        reconcile = "ExecStartPre=/bin/sh /etc/crew-box/agent-install.sh reconcile\n"
+        assert root =~ reconcile
+
+        [pre, _] = String.split(root, reconcile)
+        refute pre =~ "ExecStart="
+
+        [before] = Regex.run(~r/^Before=(.*)$/m, root, capture: :all_but_first)
+
+        for u <- ~w(crew-net.service crew-agent.service crew-cache.service),
+            do: assert(u in String.split(before), u)
+      end
+    end
+
     test "needs a release and a release key" do
       assert {:error, :no_release} = Flatcar.ignition(%{@opts | release: nil})
       assert {:error, :no_release_key} = Flatcar.ignition(%{@opts | release_key: nil})
@@ -739,6 +803,29 @@ defmodule Crew.Boxes.FlatcarTest do
           not (text =~ ~r/^User=/m) do
         refute text =~ ~r{^Exec[A-Za-z]*=.*/srv/crew/agent/}m, u["name"]
       end
+    end
+
+    # crew-vmctl starts each Cloud Hypervisor VM in crew-jobs.slice, and
+    # the agent reads their cgroups under crew.slice/crew-jobs.slice. A
+    # native worker's (crew-worker-enroll) holds the operator's budget; a
+    # Flatcar box's holds none, since placement keeps the host's reserve.
+    test "puts job VMs in crew-jobs.slice, with no budget of its own" do
+      for config <- [ignition(), reprovision()] do
+        slice = unit(config, "crew-jobs.slice")
+        # A slice starts with the first unit placed in it.
+        refute Map.has_key?(slice, "enabled")
+
+        assert slice["contents"] ==
+                 "[Unit]\nDescription=Crew job VMs\n[Slice]\nMemorySwapMax=0\n"
+      end
+
+      # The same unit as a native worker's, but for its CPU and memory limits.
+      enroll = File.read!(Path.expand("../../../../../packaging/debian/enroll.py", __DIR__))
+
+      assert enroll =~
+               ~S|"[Unit]\nDescription=Crew job VMs\n[Slice]\n"|
+
+      assert enroll =~ ~S|MemoryMax={settings['memory_mib']}M\nMemorySwapMax=0\n"|
     end
 
     test "crew-vmctl's socket is for _crewagent only" do
@@ -863,9 +950,59 @@ defmodule Crew.Boxes.FlatcarTest do
       assert contents(config, "/etc/crew-box/box.env") =~ ~s(CREW_BOX_NAME="m3max")
     end
 
+    # A new OS disk's first boot doesn't start the agent: it requires
+    # crew-net, whose unit crew-root-units installs from the data disk and
+    # then starts the agent with. So the status line waits for that, and
+    # for the release the Ignition brings, whose download comes first;
+    # otherwise it says "the agent didn't start" on the boot that moves a
+    # box to Cloud Hypervisor, and `crew-box reimage` stops at that line.
+    test "says how the boot went once root's units have started the agent" do
+      config = reprovision(release: @opts.release, url: @opts.url)
+
+      [after_] =
+        Regex.run(~r/^After=(.*)$/m, body(config, "crew-box-status.service"),
+          capture: :all_but_first
+        )
+
+      for u <-
+            ~w(crew-agent.service crew-agent-upgrade.service crew-root-units.service srv-crew.mount),
+          do: assert(u in String.split(after_), u)
+    end
+
     test "for bare metal, still on the given data disk" do
       config = reprovision(type: "linux-metal", data_disk: "/dev/nvme1n1")
       assert body(config, "crew-format-data.service") =~ "format-data.sh /dev/nvme1n1"
+    end
+
+    # Only an Ignition replaces /etc/crew-box, so it brings the release a
+    # box moves to (a Firecracker box to Cloud Hypervisor): the first
+    # install's release.env, which holds nothing secret.
+    test "carries the release to move to, as a first boot's, and no secret" do
+      config = reprovision(release: @opts.release, url: @opts.url)
+      release = contents(config, "/etc/crew-box/release.env")
+      assert release == contents(ignition(), "/etc/crew-box/release.env")
+      assert release =~ ~s(CREW_VERSION="0.3.0")
+      assert release =~ ~s(CREW_AGENT_SOCKET_URL="wss://crew.tail1234.ts.net/agent/websocket")
+      assert file(config, "/etc/crew-box/release.env")["mode"] == 0o644
+
+      text = Jason.encode!(config)
+      refute text =~ "cj_"
+      refute text =~ "tskey"
+      refute file?(config, "/etc/crew-box/provision.env")
+      refute file?(config, "/etc/crew-box/tailscale-authkey")
+    end
+
+    test "without a release, carries none" do
+      refute file?(reprovision(), "/etc/crew-box/release.env")
+    end
+
+    test "a release needs the control plane's URL and the release key" do
+      base = Map.merge(@opts, %{mode: :reprovision, join_token: nil, tailscale_auth_key: nil})
+      assert {:error, :bad_url} = Flatcar.ignition(%{base | url: nil})
+      assert {:error, :no_release_key} = Flatcar.ignition(%{base | release_key: nil})
+
+      assert {:error, :no_release} =
+               Flatcar.ignition(%{base | release: %{version: "0.3.0", agent: nil, cache: nil}})
     end
   end
 

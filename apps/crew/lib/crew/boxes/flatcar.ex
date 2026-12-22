@@ -23,12 +23,17 @@ defmodule Crew.Boxes.Flatcar do
     plane, the agent's install from the release (checked against its
     SHA-256s and the release key the Ignition embeds), the enrollment,
     and then the secrets deleted.
+  - **Every other boot** (`crew-agent-upgrade`): the Ignition's release,
+    if it's newer than anything the data disk has had, before the agent
+    starts.
   - **The agent** (`_crewagent`) and **crew_cache** (`crewcache`) as
     §10.8 has them.
   - **crew-net and crew-vmctl** (crew0, the ruleset, site4, the root
     helper's socket) are the release's own units
     (`native/crew-vmctl/etc/systemd`), which `crew-root-units` installs
     from `/srv/crew/root` at every boot.
+  - **The job VMs** run Cloud Hypervisor, as every Linux box's do, in
+    `crew-jobs.slice`.
 
   Flatcar mounts `/etc` noexec, so every script is written there 0644
   and run as `/bin/sh /etc/crew-box/<script>`. The agent and crew_cache
@@ -37,8 +42,10 @@ defmodule Crew.Boxes.Flatcar do
   `agent/`. The scripts are `priv/flatcar/`.
 
   **Reprovision** (`mode: :reprovision`) is the same box without a join
-  token, a Tailscale key or a release: for a new OS disk over the data
-  disk it had, which keeps the agent, its identity and the tailnet node.
+  token or a Tailscale key: for a new OS disk over the data disk it had,
+  which keeps the agent, its identity and the tailnet node. With a
+  `:release` (and then `:url` for the agent's socket), it brings the
+  release the box moves to when it's newer than the data disk's.
 
   The pins are `images/flatcar/VERSION`'s, compiled in.
   """
@@ -53,6 +60,7 @@ defmodule Crew.Boxes.Flatcar do
             into: %{},
             do: {key, value}
 
+  @linux_units Path.expand("../../../priv/linux/systemd", __DIR__)
   @scripts_dir Path.expand("../../../priv/flatcar", __DIR__)
   @script_names ~w(lib.sh provision.sh agent-install.sh format-data.sh quota.sh root-units.sh
                    root-install.sh agent-rollback.sh flatcar-update-check update-sysexts.sh
@@ -166,7 +174,7 @@ defmodule Crew.Boxes.Flatcar do
         bad_uplink: uplink?(opts[:uplink]),
         bad_blocked_ranges: blocked_ranges?(opts[:extra_blocked]),
         bad_ssh_key: Enum.all?(opts.ssh_keys, &ssh_key?/1)
-      ] ++ if(opts.mode == :provision, do: provision_checks(opts), else: [])
+      ] ++ mode_checks(opts)
 
     case Enum.find(checks, fn {_error, ok?} -> not ok? end) do
       nil -> with :ok <- validate_disks(opts), do: {:ok, build(opts)}
@@ -174,12 +182,20 @@ defmodule Crew.Boxes.Flatcar do
     end
   end
 
-  # What only a first boot needs: the control plane, the token, the
-  # release and the key it's checked against.
-  defp provision_checks(opts) do
+  # What a first boot needs: the control plane, the token, the release
+  # and the key it's checked against. A reprovision needs no token, and a
+  # release only if it brings one (release_files/1).
+  defp mode_checks(%{mode: :provision} = opts),
+    do: List.insert_at(release_checks(opts), 1, {:invalid_token, is_binary(opts[:join_token])})
+
+  defp mode_checks(%{mode: :reprovision} = opts) when opts.release != nil,
+    do: release_checks(opts)
+
+  defp mode_checks(_opts), do: []
+
+  defp release_checks(opts) do
     [
       bad_url: url?(opts[:url]),
-      invalid_token: is_binary(opts[:join_token]),
       no_release: release?(opts[:release]),
       no_release_key: match?(<<_::binary-size(32)>>, opts[:release_key])
     ]
@@ -569,7 +585,10 @@ defmodule Crew.Boxes.Flatcar do
         ),
         text("/etc/sysctl.d/90-crew.conf", sysctls()),
         # crew-net's ruleset: the connection cap is xt_connlimit through
-        # nft_compat (Flatcar's kernel has no nft_connlimit).
+        # nft_compat (Flatcar's kernel has no nft_connlimit). Cloud
+        # Hypervisor needs no module here: tun loads when crew-vmctl
+        # first opens /dev/net/tun (ip tuntap) as root, KVM's at boot
+        # with the CPU, and its virtio-net is its own, not vhost_net.
         text("/etc/modules-load.d/crew.conf", "nf_conntrack\nnft_compat\nxt_connlimit\ndummy\n"),
         text("/etc/sysupdate.tailscale.d/tailscale.conf", sysupdate()),
         sysext,
@@ -583,6 +602,7 @@ defmodule Crew.Boxes.Flatcar do
       ] ++
         for({name, script} <- @scripts, do: text("/etc/crew-box/#{name}", script)) ++
         release_key_file(opts[:release_key]) ++
+        if(opts[:release], do: [release_file(opts)], else: []) ++
         if(provision?, do: provision_files(opts), else: []) ++
         if(provision? and one_disk?(opts), do: [fresh_data()], else: [])
 
@@ -630,38 +650,48 @@ defmodule Crew.Boxes.Flatcar do
     """)
   end
 
+  # A first boot's secrets, root's alone, which crew-provision deletes.
   defp provision_files(opts) do
-    release = opts.release
-    key = opts.release_key
-
     [
       secret(
         "/etc/crew-box/provision.env",
         env(CREW_URL: opts.url, CREW_JOIN_TOKEN: opts.join_token, CREW_BOX_NAME: opts.name)
-      ),
-      text(
-        "/etc/crew-box/release.env",
-        env(
-          [
-            CREW_VERSION: release.version,
-            CREW_TARGET: target(opts.arch),
-            CREW_AGENT_URL: release.agent.url,
-            CREW_AGENT_SHA256: release.agent.sha256,
-            CREW_AGENT_SIG: release.agent.signature,
-            CREW_CACHE_URL: release.cache.url,
-            CREW_CACHE_SHA256: release.cache.sha256,
-            CREW_CACHE_SIG: release.cache.signature,
-            CREW_AGENT_SOCKET_URL: socket_url(opts.url),
-            CREW_RELEASE_PUBLIC_KEY: Base.encode64(key),
-            CREW_RELEASE_KEY_FINGERPRINT: CrewProtocol.Auth.fingerprint(key)
-          ] ++ if(dev?(opts), do: [CREW_DEV: "1"], else: [])
-        )
       )
     ] ++
       case opts[:tailscale_auth_key] do
         key when is_binary(key) and key != "" -> [secret("/etc/crew-box/tailscale-authkey", key)]
         _ -> []
       end
+  end
+
+  # The release agent-install.sh installs: on a first boot, from
+  # crew-provision; on any other, from crew-agent-upgrade, only when it's
+  # newer than anything the data disk has had. So a reprovision moves the
+  # box onto it (a Firecracker box onto Cloud Hypervisor), and the file,
+  # which stays on the OS disk, never takes a box back. Nothing in it is
+  # secret.
+  defp release_file(opts) do
+    release = opts.release
+    key = opts.release_key
+
+    text(
+      "/etc/crew-box/release.env",
+      env(
+        [
+          CREW_VERSION: release.version,
+          CREW_TARGET: target(opts.arch),
+          CREW_AGENT_URL: release.agent.url,
+          CREW_AGENT_SHA256: release.agent.sha256,
+          CREW_AGENT_SIG: release.agent.signature,
+          CREW_CACHE_URL: release.cache.url,
+          CREW_CACHE_SHA256: release.cache.sha256,
+          CREW_CACHE_SIG: release.cache.signature,
+          CREW_AGENT_SOCKET_URL: socket_url(opts.url),
+          CREW_RELEASE_PUBLIC_KEY: Base.encode64(key),
+          CREW_RELEASE_KEY_FINGERPRINT: CrewProtocol.Auth.fingerprint(key)
+        ] ++ if(dev?(opts), do: [CREW_DEV: "1"], else: [])
+      )
+    )
   end
 
   # Root's copy of the release key, root's (Ignition's default) in /etc:
@@ -809,12 +839,14 @@ defmodule Crew.Boxes.Flatcar do
       unit("crew-format-data.service", format, enabled: false),
       unit("crew-quota.service", quota()),
       unit("crew-agent-install.service", agent_install(), enabled: false),
+      unit("crew-agent-upgrade.service", agent_upgrade()),
       unit("crew-root-units.service", root_units()),
       unit("crew-root-install.path", root_install_path()),
       unit("crew-root-install.service", root_install(), enabled: false),
       unit("crew-agent.service", agent()),
       unit("crew-agent-rollback.service", agent_rollback(), enabled: false),
       unit("crew-cache.service", cache()),
+      unit("crew-jobs.slice", jobs_slice(), enabled: false),
       unit("crew-box-status.service", status()),
       %{
         "name" => "tailscaled.service",
@@ -921,84 +953,33 @@ defmodule Crew.Boxes.Flatcar do
     """
   end
 
-  defp quota do
-    """
-    [Unit]
-    Description=Lay out Crew's data disk and its quotas
-    RequiresMountsFor=/srv/crew
-    Requires=srv-crew.mount
-    After=srv-crew.mount
-
-    [Service]
-    Type=oneshot
-    RemainAfterExit=yes
-    ExecStart=/bin/sh /etc/crew-box/quota.sh
-
-    [Install]
-    WantedBy=multi-user.target
-    """
-  end
+  @external_resource Path.join(@linux_units, "crew-quota.service")
+  @quota_unit File.read!(Path.join(@linux_units, "crew-quota.service"))
+  defp quota, do: @quota_unit
 
   # crew-net (crew0, the ruleset, site4) and crew-vmctl's socket are
   # crew-vmctl's, and their units come with the release
   # (native/crew-vmctl/etc/systemd); this puts them in place from
   # /srv/crew/root, root's copy, at every boot.
-  defp root_units do
-    """
-    [Unit]
-    Description=Install the release's crew-net and crew-vmctl units
-    RequiresMountsFor=/srv/crew
-    After=crew-quota.service crew-agent-install.service
-    Before=crew-agent.service crew-cache.service
-    ConditionPathExists=/srv/crew/root/current/etc/systemd
-
-    [Service]
-    Type=oneshot
-    RemainAfterExit=yes
-    ExecStart=/bin/sh /etc/crew-box/root-units.sh
-
-    [Install]
-    WantedBy=multi-user.target
-    """
-  end
+  @external_resource Path.join(@linux_units, "crew-root-units.service")
+  @root_units_unit File.read!(Path.join(@linux_units, "crew-root-units.service"))
+  defp root_units, do: @root_units_unit
 
   # An agent update's root half (§10.8, §20.2): the agent stages the
   # tarballs and a request in agent/update/, and root installs crew-vmctl,
-  # Firecracker, the ruleset and the units from them, checked against its
-  # own copy of the release key. PathExists, so a request made before a
-  # reboot is still acted on; the script takes it, so it can't loop.
+  # Cloud Hypervisor, the ruleset and the units from them, checked against
+  # its own copy of the release key. PathExists, so a request made before
+  # a reboot is still acted on; the script takes it, so it can't loop.
   # Not ordered after crew-quota: a path unit comes before paths.target,
   # and so before basic.target, which crew-quota comes after. The service
   # it starts is.
-  defp root_install_path do
-    """
-    [Unit]
-    Description=Watch for an agent update's root half to install
-    RequiresMountsFor=/srv/crew
+  @external_resource Path.join(@linux_units, "crew-root-install.path")
+  @root_install_path_unit File.read!(Path.join(@linux_units, "crew-root-install.path"))
+  defp root_install_path, do: @root_install_path_unit
 
-    [Path]
-    PathExists=/srv/crew/agent/update/request
-    Unit=crew-root-install.service
-
-    [Install]
-    WantedBy=multi-user.target
-    """
-  end
-
-  defp root_install do
-    """
-    [Unit]
-    Description=Install an agent update's root half from its signed tarballs
-    RequiresMountsFor=/srv/crew
-    After=crew-quota.service
-
-    [Service]
-    Type=oneshot
-    ExecStart=/bin/sh /etc/crew-box/root-install.sh
-    StandardOutput=journal
-    StandardError=journal
-    """
-  end
+  @external_resource Path.join(@linux_units, "crew-root-install.service")
+  @root_install_unit File.read!(Path.join(@linux_units, "crew-root-install.service"))
+  defp root_install, do: @root_install_unit
 
   defp provision do
     """
@@ -1043,113 +1024,90 @@ defmodule Crew.Boxes.Flatcar do
     """
   end
 
+  # Every boot but a first (crew-provision's, with its own install): the
+  # release in release.env, if it's newer than the agent's and not below
+  # root's floor (agent-install.sh decides), before anything runs the
+  # agent's or root's half. So a reprovision moves the box onto the
+  # release its Ignition brings, which its old OS disk's scripts may not
+  # have been able to install (a Firecracker box onto Cloud Hypervisor).
+  # One that fails puts root's half back on the agent's release, so the
+  # box starts on the pair it had, and the next boot tries the same
+  # release again (crew-box-status says so on the consoles, ahead of the
+  # agent starting); one a power cut stops is put back by the next boot's
+  # run, before anything runs the agent or root's half, whatever release
+  # its Ignition brings. It runs without a release.env too (a reprovision
+  # when the control plane had no release for the arch), for that alone.
+  # One killed part way (at the timeout, or by the OOM killer) skips the
+  # script's own cleanup, so ExecStopPost puts root's half back: systemd
+  # runs it however ExecStart ended, and the units ordered after this
+  # wait for it (systemd.service(5)). Not when the whole unit is killed
+  # (systemctl kill -s KILL kills ExecStopPost as it starts), so
+  # crew-root-units, which crew-net, the agent and the cache come after,
+  # does it again first.
+  # Not before crew-vmctl.socket: a socket comes before basic.target,
+  # which this comes after; the agent, its only client, is ordered after
+  # this.
+  defp agent_upgrade do
+    """
+    [Unit]
+    Description=Move the Crew agent to a newer release the OS disk brings
+    RequiresMountsFor=/srv/crew
+    Wants=network-online.target
+    After=network-online.target crew-quota.service tailscaled.service
+    Before=crew-root-units.service crew-net.service crew-agent.service crew-cache.service crew-root-install.service
+    ConditionPathExists=/srv/crew/agent/current
+    ConditionPathExists=!/etc/crew-box/provision.env
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/sh /etc/crew-box/agent-install.sh
+    ExecStopPost=/bin/sh /etc/crew-box/agent-install.sh reconcile
+    TimeoutStartSec=30min
+    StandardOutput=journal
+    StandardError=journal
+
+    [Install]
+    WantedBy=multi-user.target
+    """
+  end
+
   # Foreman's foreman-agent.service, as _crewagent (§10.8). The release
   # is root's; RELEASE_TMP is where the release writes its runtime config.
   # /srv/crew/jail: the agent caps the console files it owns there
   # (crew-vmctl's README); the directories are root's.
-  defp agent do
-    """
-    [Unit]
-    Description=Crew agent
-    Wants=network-online.target
-    After=network-online.target crew-net.service crew-vmctl.socket
-    After=crew-agent-install.service crew-root-units.service
-    Requires=crew-net.service
-    Wants=crew-vmctl.socket crew-cache.service
-    RequiresMountsFor=/srv/crew
-    ConditionPathExists=/srv/crew/agent/current/bin/crew_agent
-    OnFailure=crew-agent-rollback.service
-    StartLimitIntervalSec=120
-    StartLimitBurst=5
+  @external_resource Path.join(@linux_units, "crew-agent.service")
+  @agent_unit File.read!(Path.join(@linux_units, "crew-agent.service"))
+  defp agent, do: @agent_unit
 
-    [Service]
-    User=_crewagent
-    Group=_crewagent
-    SupplementaryGroups=crewvm
-    EnvironmentFile=-/etc/crew-box/network.env
-    EnvironmentFile=/srv/crew/agent/env
-    Environment=HOME=/srv/crew/agent RELEASE_TMP=/run/crew-agent RELEASE_DISTRIBUTION=none
-    RuntimeDirectory=crew-agent
-    RuntimeDirectoryMode=0700
-    WorkingDirectory=/run/crew-agent
-    ExecStart=/srv/crew/agent/current/bin/crew_agent start
-    Restart=always
-    RestartSec=3
-    # An update that hasn't joined within 5 minutes exits 75: failed, so
-    # the rollback unit runs and moves root's half back too (§20.2).
-    RestartPreventExitStatus=75
-    OOMScoreAdjust=-900
-    NoNewPrivileges=true
-    ProtectSystem=strict
-    ProtectHome=true
-    PrivateTmp=true
-    ReadWritePaths=/srv/crew/agent /srv/crew/vms /srv/crew/images /srv/crew/jail
-    ProtectKernelModules=true
-    RestrictSUIDSGID=true
-    LockPersonality=true
-    CapabilityBoundingSet=
-    AmbientCapabilities=
+  @external_resource Path.join(@linux_units, "crew-agent-rollback.service")
+  @agent_rollback_unit File.read!(Path.join(@linux_units, "crew-agent-rollback.service"))
+  defp agent_rollback, do: @agent_rollback_unit
 
-    [Install]
-    WantedBy=multi-user.target
-    """
-  end
+  @external_resource Path.join(@linux_units, "crew-cache.service")
+  @cache_unit File.read!(Path.join(@linux_units, "crew-cache.service"))
+  defp cache, do: @cache_unit
 
-  defp agent_rollback do
-    """
-    [Unit]
-    Description=Roll the Crew agent back to its previous release
+  # Where crew-vmctl starts each Cloud Hypervisor VM (systemd-run
+  # --slice), and where the agent reads their cgroups
+  # (crew.slice/crew-jobs.slice). A native worker's, which
+  # crew-worker-enroll writes, caps CPU and memory at the operator's
+  # budget; a Flatcar box's has no limit of its own, since placement keeps
+  # a Flatcar box's reserve for the host (the box's reserve_vcpus and
+  # reserve_memory_mib). Otherwise the same unit. A slice starts with the
+  # first unit placed in it.
+  defp jobs_slice, do: "[Unit]\nDescription=Crew job VMs\n[Slice]\nMemorySwapMax=0\n"
 
-    [Service]
-    Type=oneshot
-    ExecStart=/bin/sh /etc/crew-box/agent-rollback.sh
-    """
-  end
-
-  defp cache do
-    """
-    [Unit]
-    Description=Crew's registry cache (crew_cache)
-    Wants=network-online.target
-    After=network-online.target crew-net.service crew-quota.service
-    Requires=crew-net.service
-    RequiresMountsFor=/srv/crew
-    ConditionPathExists=/srv/crew/agent/current/cache/bin/crew_cache
-
-    [Service]
-    User=crewcache
-    Group=crewcache
-    LimitNOFILE=65536
-    # Its share of the disk (crew-quota), then the agent's and admin's settings.
-    EnvironmentFile=-/run/crew-box/cache.env
-    EnvironmentFile=-/etc/crew-box/network.env
-    EnvironmentFile=-/srv/crew/cache/env
-    Environment=HOME=/srv/crew/cache CREW_DATA_DIR=/srv/crew RELEASE_TMP=/run/crew-cache RELEASE_DISTRIBUTION=none
-    RuntimeDirectory=crew-cache
-    RuntimeDirectoryMode=0700
-    WorkingDirectory=/run/crew-cache
-    ExecStart=/srv/crew/agent/current/cache/bin/crew_cache start
-    Restart=always
-    RestartSec=3
-    AmbientCapabilities=CAP_NET_BIND_SERVICE
-    CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-    OOMScoreAdjust=-900
-    NoNewPrivileges=true
-    ProtectSystem=strict
-    ProtectHome=true
-    PrivateTmp=true
-    ReadWritePaths=/srv/crew/cache
-
-    [Install]
-    WantedBy=multi-user.target
-    """
-  end
-
+  # After crew-root-units too: on a new OS disk's first boot the agent
+  # isn't in the boot's transaction (it requires crew-net, whose unit
+  # crew-root-units installs from the data disk and then starts the agent
+  # with), so After=crew-agent.service alone doesn't hold this back, and
+  # crew-agent-upgrade's download delays root's units past the sleep.
   defp status do
     """
     [Unit]
     Description=Say how the box's boot went, on the consoles
-    After=crew-agent.service srv-crew.mount
+    After=crew-agent.service crew-agent-upgrade.service crew-root-units.service srv-crew.mount
     ConditionPathExists=!/etc/crew-box/provision.env
 
     [Service]

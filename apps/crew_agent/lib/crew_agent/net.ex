@@ -5,7 +5,7 @@ defmodule CrewAgent.Net do
   host side and `.2` the guest. Lease `n` is the n-th /30; 0 is never
   used. Leases are kept in `vm.json`, so adoption re-claims them.
 
-  On Firecracker boxes a lease also means a tap and an `@vm_pairs` entry,
+  On Linux boxes a lease also means a tap and an `@vm_pairs` entry,
   through crew-vmctl (§10.8); the driver does that part.
   """
   use GenServer

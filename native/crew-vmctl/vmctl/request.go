@@ -1,5 +1,5 @@
 // Package vmctl is crew-vmctl: the root helper the unprivileged agent
-// asks for everything that needs root on a Firecracker box (§10.8). It
+// asks for everything that needs root on a Linux box (§10.8). It
 // takes one JSON request per connection, from a fixed set of verbs whose
 // arguments are UUIDs, booleans and bounded lease indexes. It never takes
 // a path, a command or a free-form argument: every path is built here,
