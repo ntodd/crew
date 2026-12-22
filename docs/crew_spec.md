@@ -1405,7 +1405,7 @@ both ends. The vocabulary is fixed: there's no generic exec.
 |---|---|---|
 | `op.result` | `op_id`, ok / error {code, message} | Every command |
 | `vm.state` | `vm_id`, `state` ∈ {booted, runner_listening, job_started, job_finished, job_refused}, `at`, `detail` (≤ 1 KiB) | Transitions the agent or guest observes |
-| `vm.exited` | `vm_id`, `reason` ∈ {poweroff, crashed, killed_deadline, killed_stop, killed_disk, boot_failed}, `exit_status`, `uptime_ms`, `cleanup` ok / error | The VMM process is gone and cleanup has run |
+| `vm.exited` | `vm_id`, `reason` ∈ {poweroff, crashed, killed_deadline, killed_stop, killed_disk, boot_failed}, `exit_status`, `uptime_ms`, `cleanup` ok / error, `stalled_flows` (mac-vz, when above 0; §14.3) | The VMM process is gone and cleanup has run |
 | `vm.log` | `vm_id`, `epoch`, `seq`, `lines` [{n, t, step_ref, text, truncated}] | Every 250 ms or 64 KiB (§16.2) |
 | `vm.log.gone` | `vm_id`, `epoch`, `up_to_seq` | The lines asked for are no longer held |
 | `vm.steps` | `vm_id`, `steps` [{ref, name, number, status, started_at, completed_at, conclusion}] (≤ 1000) | At most once a second |
@@ -2602,16 +2602,25 @@ VMs don't use it. Instead, each `crew-vz` helper:
   - the destination is in `blocked4`, or in the `site4` list (pushed by the
     agent), **checked on the actual address dialled**; or
   - the VM already has 2048 connections open.
-- **Resets a TCP flow whose guest goes silent:** once bytes to the guest
-  are waiting on an acknowledgement (or its window is closed) and the
-  guest sends nothing on the flow for two minutes, the helper resets it
-  with a RST, so the client sees an error instead of waiting until the
-  job's timeout. Idle flows, and guests that aren't reading but answer
-  window probes, are left alone; the remote side is the macOS kernel's.
-  The retransmission timeout toward the guest is capped at 10 s and
-  gVisor's own give-up, which sends no RST, is pushed past the reset. Each
-  reset is counted (`stalled_flows`) and logged with the guest's TCP
-  state; the final counters go into `vz-exited.json`.
+- **Resets a TCP flow whose bytes for the guest go nowhere for 30 s,**
+  with a RST, so the client sees an error and retries instead of waiting
+  until the job's timeout. That's either:
+  - the guest silent: bytes are waiting on an acknowledgement (or its
+    window is closed), and it sends nothing on the flow; or
+  - the helper's own sender stuck: bytes are queued and the guest's
+    window is open, none are acknowledged, and no retransmission timer fires, whatever the guest
+    sends meanwhile. Two gVisor bugs did this (`native/patches`).
+
+  Idle flows, and guests that aren't reading but answer window probes, are
+  left alone; the remote side is the macOS kernel's. The retransmission
+  timeout toward the guest is capped at 2.5 s and gVisor's own give-up,
+  which sends no RST, is pushed past the reset. Each reset is counted
+  (`stalled_flows`) and logged with the guest's TCP state; the final
+  counters go into `vz-exited.json`. A VM's count, when it isn't 0, goes
+  to the control plane in `vm.exited`, and again in the inventory's
+  `exited`: the activity feed announces it once, and the box's page adds
+  up the last 7 days. An agent sends it only to a control plane whose join
+  reply has `stalled_flows`.
 - **Performance:** spike S4 sets the floor at ≥ 1 Gbit/s for `docker pull`.
 - **This is the vz driver's isolation boundary** (§19.4 #7), and
   conformance item 5 is its acceptance test.

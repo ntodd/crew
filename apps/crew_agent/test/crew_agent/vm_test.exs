@@ -111,6 +111,21 @@ defmodule CrewAgent.VMTest do
     assert {:error, "duplicate", _} = Handler.handle(cmd)
   end
 
+  test "vm.exited says how many flows the driver reset as stalled, only when there were any" do
+    for {count, expected} <- [{nil, :none}, {"3", 3}] do
+      vm_id = start_vm(start_command())
+      await("vm.state", &(&1.vm_id == vm_id and &1.state == "booted"))
+      dir = CrewAgent.Config.vm_dir(CrewAgent.Config.get(), vm_id)
+      if count, do: File.write!(Path.join(dir, "null-stalled-flows"), count)
+      VMs.stop(vm_id, true, 0)
+      exited = await("vm.exited", &(&1.vm_id == vm_id))
+      assert Map.get(exited.payload, :stalled_flows, :none) == expected
+      # The inventory repeats it, should the event be lost with the agent.
+      assert [%{exited: listed}] = Enum.filter(VMs.inventory(), &(&1.vm_id == vm_id))
+      assert Map.get(listed, :stalled_flows, :none) == expected
+    end
+  end
+
   test "vm.start answers duplicate for a VM that exited but still holds logs" do
     cmd = start_command()
     vm_id = start_vm(cmd, [{"FAKE_JOB_SECONDS", "30"}, {"FAKE_IDLE_SECONDS", "0"}])

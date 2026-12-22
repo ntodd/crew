@@ -205,6 +205,31 @@ defmodule CrewWeb.BoxLiveTest do
     assert render(view) =~ "42.5"
   end
 
+  test "a Mac's page counts the connections it reset as stalled, live", %{conn: conn} do
+    box = box_fixture(name: "m3", type: "mac-vz")
+    repo = repo_fixture(name: "web")
+    size = Crew.Repo.get_by!(Crew.Sizes.Size, name: "m")
+    {:ok, view, _} = live(conn, ~p"/boxes/#{box.id}")
+    assert has_element?(view, "#stalled-flows", "0 stalled connections reset in the last 7 days")
+
+    [vm] =
+      Crew.VMs.create_placements([
+        %{class: {repo.id, ["crew-m"]}, box: box, size: size, image_id: nil}
+      ])
+
+    {:ok, event} =
+      CrewProtocol.Event.new("vm.exited", %{
+        "vm_id" => vm.id,
+        "reason" => "poweroff",
+        "cleanup" => "ok",
+        "stalled_flows" => 1
+      })
+
+    Crew.Agents.handle_event(box.id, event)
+    assert has_element?(view, "#stalled-flows", "1 stalled connection reset in the last 7 days")
+    Crew.VMCase.stop_vm_servers()
+  end
+
   test "the box page lists its VMs and what they hold, live", %{conn: conn} do
     box = box_fixture(name: "m4pro")
     repo = repo_fixture(name: "web")
