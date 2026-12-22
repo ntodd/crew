@@ -11,12 +11,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ntodd/crew/native/crew-vz/netpolicy"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -772,6 +774,129 @@ func TestOneWayWedgeResetsTheGuest(t *testing.T) {
 		t.Fatalf("the guest's read ended with %v, want a reset", err)
 	}
 	waitStalled(t, h, 1, time.Second)
+}
+
+// wedgeSender closes the congestion window of the helper's end of a flow,
+// the state a gVisor bug left senders in: bytes queued, nothing in flight
+// and so no timer running, on a connection both ends think is healthy.
+func wedgeSender(t *testing.T, ep tcpip.Endpoint) {
+	t.Helper()
+	e := ep.(*tcp.Endpoint)
+	e.LockUser()
+	defer e.UnlockUser()
+	f := reflect.ValueOf(e).Elem().FieldByName("snd").Elem().FieldByName("TCPSenderState")
+	(*tcp.TCPSenderState)(unsafe.Pointer(f.UnsafeAddr())).SndCwnd = 0
+}
+
+// The helper's own sender can be the one that stops, with the guest
+// alive and talking (Go's clients send a keepalive every 15 s): no
+// retransmission timer fires, and what the guest sends proves nothing
+// about the bytes it's waiting for.
+func TestStuckSenderIsReset(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"the last bytes, all in the send buffer", 500}, {"more than the send buffer holds", 8 << 20}} {
+		t.Run(tc.name, func(t *testing.T) {
+			log, logs := newLog()
+			h := newHarness(t, harnessOpts{stallTimeout: 300 * time.Millisecond, logger: log})
+			asked, wedged := make(chan struct{}), make(chan struct{})
+			h.serveGuestSocket(t, func(c net.Conn) {
+				defer c.Close()
+				if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+					return
+				}
+				close(asked)
+				<-wedged
+				go c.Write(make([]byte, tc.size))
+				io.Copy(io.Discard, c)
+			})
+			c, err := h.guest.dialTCP(ctxT(t, 5*time.Second), "10.199.0.1:7777")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			c.Write([]byte("?"))
+			select {
+			case <-asked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the guest's request never arrived")
+			}
+			wedgeSender(t, h.ns.openFlows()[0].ep)
+			close(wedged)
+			wrote := make(chan error, 1)
+			go func() { // the guest keeps talking
+				for {
+					if _, err := c.Write([]byte(".")); err != nil {
+						wrote <- err
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, err = io.Copy(io.Discard, c)
+			// gVisor gives a reset to the first call that asks and then
+			// forgets it, so the writer may have taken the reader's.
+			var werr error
+			select {
+			case werr = <-wrote:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("the guest can still write after its read ended with %v", err)
+			}
+			if both := fmt.Sprint(err, " / ", werr); !strings.Contains(both, "reset") {
+				t.Fatalf("the guest's read and write ended with %s, want a reset", both)
+			}
+			waitStalled(t, h, 1, time.Second)
+			if out := logs.String(); !strings.Contains(out, `"why":"bytes queued for the guest and no timer to send them"`) ||
+				!strings.Contains(out, `"send_queue_bytes":`) {
+				t.Errorf("the reset isn't explained:\n%s", out)
+			}
+		})
+	}
+}
+
+// A guest can stop reading and go on writing. Its window is closed, and
+// what it sends keeps putting off gVisor's window probes, so no timer
+// fires: that's backpressure all the same.
+func TestPausedReaderThatKeepsWritingIsNotReset(t *testing.T) {
+	h := newHarness(t, harnessOpts{stallTimeout: 300 * time.Millisecond})
+	const size = 1 << 20
+	h.serveGuestSocket(t, func(c net.Conn) {
+		defer c.Close()
+		go io.Copy(io.Discard, c)
+		c.Write(bytes.Repeat([]byte{0x33}, size))
+	})
+	c, err := h.guest.dialTCP(ctxT(t, 5*time.Second), "10.199.0.1:7777")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if _, err := c.Write([]byte(".")); err != nil {
+			t.Fatalf("the guest's write failed while it wasn't reading: %v", err)
+		}
+	}
+	if n := h.ns.Stats().StalledFlows; n != 0 {
+		t.Fatalf("%d flows reset while the guest wasn't reading", n)
+	}
+	skipUnderRace(t)
+	c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if n, err := io.Copy(io.Discard, io.LimitReader(c, size)); n != size {
+		t.Fatalf("read %d of %d bytes once reading again: %v", n, size, err)
+	}
+}
+
+// A blob that stops arriving has to fail in seconds, not minutes, and
+// after enough unanswered retransmissions that the guest can't just be
+// slow.
+func TestDefaultStallTimeout(t *testing.T) {
+	if DefaultStallTimeout > 30*time.Second {
+		t.Errorf("a stalled flow takes %v to fail", DefaultStallTimeout)
+	}
+	if n := DefaultStallTimeout / guestMaxRTO(DefaultStallTimeout); n < 10 {
+		t.Errorf("only %d retransmissions go unanswered before a reset", n)
+	}
 }
 
 // A guest that reads slowly but keeps reading is never reset, however
