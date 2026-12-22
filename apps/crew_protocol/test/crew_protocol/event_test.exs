@@ -198,6 +198,18 @@ defmodule CrewProtocol.EventTest do
     assert {:error, [{"reason", _}]} = Event.new("vm.exited", %{exited | "reason" => "bored"})
   end
 
+  test "vm.exited carries the flows the box reset as stalled, when there were any" do
+    exited = Examples.event("vm.exited")
+    assert {:ok, %{payload: p}} = Event.new("vm.exited", exited)
+    refute Map.has_key?(p, :stalled_flows)
+
+    assert {:ok, %{payload: %{stalled_flows: 2}}} =
+             Event.new("vm.exited", Map.put(exited, "stalled_flows", 2))
+
+    assert {:error, [{"stalled_flows", _}]} =
+             Event.new("vm.exited", Map.put(exited, "stalled_flows", -1))
+  end
+
   test "vm.exited's exit status can be negative (a signal)" do
     exited = Examples.event("vm.exited")
     assert {:ok, _} = Event.new("vm.exited", %{exited | "exit_status" => -9})

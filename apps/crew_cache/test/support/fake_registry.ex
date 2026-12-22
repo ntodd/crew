@@ -12,7 +12,8 @@ defmodule CrewCache.FakeRegistry do
     get a 401 pointing at `challenge_realm` (which the cache must ignore
     in favour of the compiled realm).
   - Private repositories deny anonymous tokens.
-  - `corrupt/1` serves wrong bytes for a digest; `slow/2` drips a blob.
+  - `corrupt/1` serves wrong bytes for a digest; `slow/2` drips a blob;
+    `stall/1` sends half of one and then nothing.
   - Every request is recorded with its `Authorization` header.
   """
 
@@ -151,6 +152,10 @@ defmodule CrewCache.FakeRegistry do
 
   def corrupt(digest), do: update(&%{&1 | corrupt: MapSet.put(&1.corrupt, digest)})
   def slow(digest, chunk_ms), do: update(&%{&1 | slow: Map.put(&1.slow, digest, chunk_ms)})
+
+  @doc "Send half of a blob, then nothing, with the connection left open."
+  def stall(digest), do: slow(digest, :stall)
+  def unstall(digest), do: update(&%{&1 | slow: Map.delete(&1.slow, digest)})
 
   @doc "Serve a blob chunked, without a Content-Length."
   def chunked(digest), do: update(&%{&1 | chunked: MapSet.put(&1.chunked, digest)})
@@ -356,6 +361,13 @@ defmodule CrewCache.FakeRegistry do
     end
 
     # With length? false, chunked transfer encoding and no Content-Length.
+    defp drip(conn, body, :stall, _length?) do
+      conn = conn |> put_resp_header("content-length", "#{byte_size(body)}") |> send_chunked(200)
+      {:ok, conn} = chunk(conn, binary_part(body, 0, div(byte_size(body), 2)))
+      Process.sleep(:infinity)
+      conn
+    end
+
     defp drip(conn, body, ms, length?) do
       conn =
         if length?, do: put_resp_header(conn, "content-length", "#{byte_size(body)}"), else: conn

@@ -2109,6 +2109,13 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	case tcpip.ReceiveQueueSizeOption:
 		return e.readyReceiveSize()
 
+	case tcpip.SendQueueSizeOption:
+		// Bytes unsent or unacknowledged.
+		e.sndQueueInfo.sndQueueMu.Lock()
+		v := e.sndQueueInfo.SndBufUsed
+		e.sndQueueInfo.sndQueueMu.Unlock()
+		return v, nil
+
 	case tcpip.IPv4TTLOption:
 		e.LockUser()
 		v := int(e.ipv4TTL)
@@ -2163,6 +2170,7 @@ func (e *Endpoint) getTCPInfo() tcpip.TCPInfoOption {
 		info.CcState = snd.state
 		info.SndSsthresh = uint32(snd.Ssthresh)
 		info.SndCwnd = uint32(snd.SndCwnd)
+		info.SndWnd = uint32(snd.SndWnd)
 		info.ReorderSeen = snd.rc.Reord
 	}
 	e.UnlockUser()

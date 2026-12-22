@@ -64,7 +64,11 @@ defmodule CrewAgent.Driver do
   """
   @callback leftovers() :: {:ok, [{String.t(), non_neg_integer() | nil}]} | {:error, term}
   @optional_callbacks leftovers: 0
-  @doc "How the VM ended, once it's not alive: `{:ok, %{code: integer, reason: atom | nil}}`."
+  @doc """
+  How the VM ended, once it's not alive:
+  `{:ok, %{code: integer, reason: String.t() | nil}}`, with
+  `stalled_flows: integer` from a driver that counts them.
+  """
   @callback exit_status(vm_id :: String.t()) :: {:ok, map()} | :unknown
   @doc "Free MiB in the VM area, for a driver whose VMs don't use the host's disk."
   @callback vm_area_free_mib() :: non_neg_integer

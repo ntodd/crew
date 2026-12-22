@@ -27,6 +27,9 @@ defmodule Crew.VMs.VM do
     field :last_log_seq, :integer, default: 0
     field :last_log_n, :integer, default: 0
     field :log_bytes, :integer, default: 0
+    # TCP flows its box reset because their bytes had stopped (§14.3).
+    field :stalled_flows, :integer, default: 0
+    field :stalled_at, :utc_datetime_usec
     field :alive, :boolean, default: false
     field :requested_at, :utc_datetime_usec
     field :started_at, :utc_datetime_usec

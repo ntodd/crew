@@ -1,5 +1,6 @@
 {
   "Replace": {
-    "vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/crew_cubic_test.go": "patches/testdata/crew_cubic_test.go"
+    "vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/crew_cubic_test.go": "patches/testdata/crew_cubic_test.go",
+    "vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/crew_rto_test.go": "patches/testdata/crew_rto_test.go"
   }
 }

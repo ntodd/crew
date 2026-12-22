@@ -259,7 +259,11 @@ defmodule CrewAgent.Driver.VZTest do
       Jason.encode!(Map.put(record, :net, %{stalled_flows: 2, frames_out_lost: 7, frames_in: 9}))
     )
 
-    log = ExUnit.CaptureLog.capture_log(fn -> assert {:ok, _} = VZ.exit_status(spec.vm_id) end)
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, %{stalled_flows: 2}} = VZ.exit_status(spec.vm_id)
+      end)
+
     assert log =~ "reset 2 stalled TCP flows"
     assert log =~ "frames_out_lost 7"
     assert log =~ spec.vm_id
