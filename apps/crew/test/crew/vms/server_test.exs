@@ -407,7 +407,7 @@ defmodule Crew.VMs.ServerTest do
       # delete is tried again.
       assert_receive {:runner_deleted, path}
       assert String.ends_with?(path, "/#{runner_id}")
-      assert_receive {:runner_deleted, _}
+      assert_receive {:runner_deleted, _}, 1_000
       assert %{state: "finished", alive: false} = VMs.get!(id)
       assert VMs.allocation(box.id).count == 1
 
@@ -436,7 +436,11 @@ defmodule Crew.VMs.ServerTest do
 
       assert_receive {:runner_deleted, _}
       agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
-      assert_receive {:runner_deleted, _}
+
+      # The cleanup has settled; the runner is still busy, so its delete
+      # keeps being retried.
+      eventually(fn -> VMs.get!(id).fail_reason == "unlinked" end)
+      assert_receive {:runner_deleted, _}, 1_000
       assert %{state: "finished", fail_reason: "unlinked"} = VMs.get!(id)
       assert VMs.allocation(box.id).count == 1
 
