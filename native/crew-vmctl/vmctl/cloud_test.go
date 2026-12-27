@@ -52,7 +52,8 @@ func TestCloudUnit(t *testing.T) {
 	if want := "MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M"; !strings.Contains(argv, want) {
 		t.Errorf("missing %q in %s", want, argv)
 	}
-	for _, want := range []string{"--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID} {
+	// A CPU over the size's 4, for the VMM's disk and network threads.
+	for _, want := range []string{"CPUQuota=500%", "--slice=crew-jobs.slice", "RuntimeMaxSec=", "OOMScoreAdjust=500", "DeviceAllow=/dev/kvm rw", "ExecStopPost=" + p.Vmctl() + " exited " + vmID} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("missing %q in %s", want, argv)
 		}

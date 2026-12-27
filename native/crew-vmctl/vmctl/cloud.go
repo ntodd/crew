@@ -37,7 +37,10 @@ func cloudUnit(vm VM, p Paths, now time.Time) []string {
 		// placement keeps the box's reserve for the host.
 		"MemoryMax=" + strconv.Itoa(BootMiB(vm.MemoryMiB)+CloudOverheadMiB(vm.MemoryMiB)+64) + "M",
 		"MemorySwapMax=0",
-		"CPUQuota=" + strconv.Itoa(vm.VCPUs*100) + "%",
+		// The vCPU threads can't use more than the size's. The CPU over it is for the
+		// VMM's disk and network threads: without it a job busy on both CPU and disk
+		// was throttled, and got about 10% less done.
+		"CPUQuota=" + strconv.Itoa((vm.VCPUs+1)*100) + "%",
 		"RuntimeMaxSec=" + strconv.FormatInt(max(1, int64(vm.Deadline.Sub(now)/time.Second)), 10),
 		"TasksMax=1024",
 		// A host short of memory takes a job before Foreman or the agent.

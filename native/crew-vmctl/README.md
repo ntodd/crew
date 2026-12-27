@@ -177,7 +177,7 @@ systemd-run --unit=crew-vm-<vm_id> --collect --slice=crew-jobs.slice \
   -p Type=notify -p NotifyAccess=main -p TimeoutStartSec=30 -p TimeoutStopSec=5 \
   -p KillMode=control-group \
   -p MemoryMax=<boot MiB + overhead + 64>M -p MemorySwapMax=0 \
-  -p CPUQuota=<vcpus × 100>% -p RuntimeMaxSec=<deadline − now> -p TasksMax=1024 \
+  -p CPUQuota=<(vcpus + 1) × 100>% -p RuntimeMaxSec=<deadline − now> -p TasksMax=1024 \
   -p OOMScoreAdjust=500 \
   -p NoNewPrivileges=yes -p "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP" \
   -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \

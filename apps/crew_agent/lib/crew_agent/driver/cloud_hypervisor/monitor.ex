@@ -265,10 +265,11 @@ defmodule CrewAgent.Driver.CloudHypervisor.Monitor do
   end
 
   defp cap_consoles do
-    config = Config.get()
+    jails = Path.join([Config.get().data_dir, "jail", "firecracker"])
 
-    for path <-
-          Path.wildcard(Path.join([config.data_dir, "jail", "firecracker", "*", "console.log"])),
+    # A guest can fill both: Cloud Hypervisor logs a warning for each byte
+    # written to I/O port 0x80.
+    for path <- Path.wildcard(Path.join([jails, "*", "{console.log,vmm.stderr}"])),
         CrewProtocol.uuid?(path |> Path.dirname() |> Path.basename()) do
       case Console.cap(path) do
         {:truncated, omitted} -> Logger.debug("capped #{path} (#{omitted} bytes dropped)")

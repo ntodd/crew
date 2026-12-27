@@ -793,6 +793,19 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
       Monitor.tick(pid)
       assert File.stat!(console).size == 8 * 1024 * 1024
     end
+
+    # Cloud Hypervisor logs a warning for each byte a guest writes to I/O
+    # port 0x80, so a job decides how much goes here too.
+    test "caps every running VMM's log", ctx do
+      vmctl(ctx, fn _ -> %{"ok" => true} end)
+      dir = Path.join([ctx.data, "jail", "firecracker", CrewProtocol.uuid7()])
+      File.mkdir_p!(dir)
+      stderr = Path.join(dir, "vmm.stderr")
+      File.write!(stderr, :binary.copy("x", 9 * 1024 * 1024))
+      pid = start_supervised!({Monitor, interval: :manual})
+      Monitor.tick(pid)
+      assert File.stat!(stderr).size == 8 * 1024 * 1024
+    end
   end
 
   test "the guest's swiotlb is held to 8 MiB on every driver (CrewProtocol.GuestMemory)", ctx do

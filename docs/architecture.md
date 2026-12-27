@@ -242,7 +242,7 @@ that history still shows.
   host's disk, where 300 SQLite commits took 4.0 s against 0.5 s under
   Firecracker. The disk is deleted with its VM, so a flush protects
   nothing. `rootflags=nobarrier` on the command line brings it to 0.3 s,
-  and works with guest images already released
+  and needs no change to the guest image
   ([measurements](benchmarks/linux-vmm-disk-2026-12-27.md)).
 - **A guest reset ends the VM.** Firecracker x86 exited when the guest
   rebooted (`reboot=k`); Cloud Hypervisor boots it again, on a used disk
@@ -370,7 +370,18 @@ that history still shows.
   keeps its first 4 MiB, a fixed-width marker counting what was dropped
   and a rolling last 4 MiB, rewritten in place (systemd appends with
   `O_APPEND`). Output written between reading the tail and truncating is
-  lost.
+  lost. `vmm.stderr` has the same cap: Cloud Hypervisor logs a warning for
+  each byte an x86-64 guest writes to I/O port 0x80, and a Python loop in
+  a guest wrote 46 MB of them in 5 s.
+- **`CPUQuota` leaves a CPU for the VMM.** Firecracker's unit had no
+  quota. At the size's vCPUs exactly, a 2-vCPU job busy on both CPU and
+  disk was throttled in about 70 periods over 8 s, and did about 10% less
+  CPU work than with one CPU more.
+- **Core scheduling stays at Cloud Hypervisor's default,** `Vm`: where the
+  host's kernel has `CONFIG_SCHED_CORE`, as Ubuntu's does, two VMs never
+  share a hyperthreaded core at once. That keeps one job from watching
+  another through the core they'd share, and can cost some throughput on a
+  full box. Firecracker didn't do it.
 - **arm64 guests boot with `console=ttyAMA0`:** Cloud Hypervisor's serial
   port there is a PL011, and `net.ifnames=0` keeps its PCI NIC `eth0`.
   Under Firecracker they booted with `console=ttyS0`, not §13.3's

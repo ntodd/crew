@@ -166,6 +166,12 @@ protocol and the one before (§10.5), so once boxes run agents on a
 newer protocol, a control plane older than that refuses them. The
 release notes say when the protocol changes.
 
+A control plane on 0.3.3 or earlier refuses what a box on Cloud Hypervisor
+reports, and its x64 guest images don't boot there. Once a box has moved,
+or you've added a new Linux one, rolling back that far leaves the box
+without jobs until you upgrade again. Run the new control plane for a few
+days before you move the first box.
+
 ## Move a Flatcar box from Firecracker to Cloud Hypervisor
 
 Every Linux box now runs its job VMs under Cloud Hypervisor. A

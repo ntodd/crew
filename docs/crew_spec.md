@@ -1707,7 +1707,7 @@ crew-vmctl, with the details this section leaves out, is
     -p Type=notify -p NotifyAccess=main -p TimeoutStartSec=30 -p TimeoutStopSec=5 \
     -p KillMode=control-group \
     -p MemoryMax=<boot MiB + overhead + 64>M -p MemorySwapMax=0 \
-    -p CPUQuota=<vcpus × 100>% -p RuntimeMaxSec=<deadline − now> -p TasksMax=1024 \
+    -p CPUQuota=<(vcpus + 1) × 100>% -p RuntimeMaxSec=<deadline − now> -p TasksMax=1024 \
     -p OOMScoreAdjust=500 \
     -p NoNewPrivileges=yes -p "CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP" \
     -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \
@@ -1730,6 +1730,8 @@ crew-vmctl, with the details this section leaves out, is
     (`crew-worker-enroll`) holds the units to the operator's budget.
   - **`MemoryMax`** is the boot size plus the overhead placement counts
     beyond it (48 MiB and the page tables, §8.3), plus 64 MiB.
+  - **`CPUQuota`** is one CPU over the size's vCPUs, for the VMM's disk
+    and network threads. The vCPU threads can't use more than the size's.
   - **It starts as root with only `CAP_SETUID`, `CAP_SETGID` and
     `CAP_SETPCAP`.** `crew-vmctl cloud-run-as` takes only a lease's ids.
     On one locked thread it sets `no_new_privs`, empties the bounding and
@@ -1792,7 +1794,8 @@ crew-vmctl, with the details this section leaves out, is
 - **The console log** (the serial port: `ttyS0` on x86_64, the PL011
   `ttyAMA0` on arm64) is capped:
   - the agent truncates `console.log` beyond 8 MiB, keeping the first 4 MiB
-    and a rolling last 4 MiB;
+    and a rolling last 4 MiB, and `vmm.stderr` the same way, since a guest
+    can make the VMM log;
   - the guest kernel runs with `quiet loglevel=4`;
   - crew-guest never writes job output to the console.
 - **Stopping:**
