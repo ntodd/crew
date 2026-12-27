@@ -1,6 +1,6 @@
 module github.com/ntodd/crew/native
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/Code-Hex/vz/v3 v3.7.1
