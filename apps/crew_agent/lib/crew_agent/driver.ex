@@ -2,7 +2,9 @@ defmodule CrewAgent.Driver do
   @moduledoc """
   One kind of host: how this box starts, finds and stops job VMs (§11.1).
 
-  - The scheduler never sees a driver's name; it places on capabilities.
+  - The scheduler places on capabilities. The one place it reads the
+    driver's name is Cloud Hypervisor's page tables, which it adds per
+    VM (§8.3).
   - Drivers never talk to the control plane: the agent owns the
     protocol, the guest API, leases, images and logs.
   - A driver's `stats/1` is the host's view of a VM.

@@ -86,18 +86,26 @@ ask_token() {
 }
 
 # Prints the box's `crew-box: ` lines from its serial console as they
-# come, until one matches the pattern, for up to 10 minutes.
+# come, until one matches the pattern, for up to $2 minutes (10 if not
+# given). The first line that matched is left in $ended. A longer wait
+# says at 10 minutes that it's still waiting, so a box that's gone quiet
+# isn't waited on in silence.
 follow() {
+  limit=$((${2:-10} * 60))
   i=0
   seen=0
-  while [ $i -lt 600 ]; do
+  while [ $i -lt "$limit" ]; do
+    if [ $i -eq 600 ]; then
+      say "still waiting for the box after 10 minutes, for up to $((limit / 60)); crew-box logs shows its console"
+    fi
     if [ -f "$DIR/serial.log" ]; then
       lines=$(tr -d '\r' < "$DIR/serial.log" | grep -a -c '^crew-box: ' || true)
       if [ "$lines" -gt "$seen" ]; then
         tr -d '\r' < "$DIR/serial.log" | grep -a '^crew-box: ' | tail -n +"$((seen + 1))"
         seen=$lines
       fi
-      if tr -d '\r' < "$DIR/serial.log" | grep -aqE "^crew-box: ($1)"; then return 0; fi
+      ended=$(tr -d '\r' < "$DIR/serial.log" | grep -aE "^crew-box: ($1)" | head -n 1)
+      if [ -n "$ended" ]; then return 0; fi
     fi
     if ! systemctl is-active --quiet "$UNIT"; then
       journalctl -u "$UNIT" -n 20 --no-pager >&2 || true
@@ -107,7 +115,7 @@ follow() {
     sleep 2
   done
   tail -n 40 "$DIR/serial.log" >&2 || true
-  fail "the box didn't finish within 10 minutes; it keeps trying. Watch it with: crew-box logs"
+  fail "the box didn't finish within $((limit / 60)) minutes; it keeps trying. Watch it with: crew-box logs"
 }
 
 # The image Flatcar boots first, checked against its pinned digest.
@@ -253,7 +261,17 @@ reimage() {
   rm -f "$DIR/serial.log" "$DIR/serial.log.1"
   chown -R "$USER_NAME:$USER_NAME" "$DIR"
   systemctl start "$UNIT"
-  follow 'enrolled|agent started|there.s no agent|the agent|the data disk'
+  # Up to 40 minutes: a boot that moves the agent to the Ignition's
+  # release downloads it first, and crew-agent-upgrade has 30.
+  follow 'enrolled|agent started|there.s no agent|the agent|the data disk' 40
+  # Anything else the box ends on is it saying what went wrong: no data
+  # disk or agent, an agent that didn't start, or a move to the
+  # Ignition's release that failed, which comes ahead of the release it
+  # had starting.
+  case "$ended" in
+    "crew-box: enrolled" | "crew-box: agent started"*) ;;
+    *) fail "$(conf name)'s new OS disk booted, but the box says what went wrong above; crew-box logs shows its console" ;;
+  esac
   say "reimaged $(conf name) with Flatcar $FLATCAR_VERSION; it updates itself from here"
 }
 

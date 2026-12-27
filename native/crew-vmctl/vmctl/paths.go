@@ -23,20 +23,23 @@ func (p Paths) bin(name string) string {
 	return filepath.Join(p.Data, RootDir, "current", "bin", name)
 }
 
-// Jailer, Firecracker and Vmctl are the release's binaries, through
-// root/current. §11.3's unit names agent/current/bin; that's the agent's
-// to write, so they're not run from there.
-func (p Paths) Jailer() string      { return p.bin("jailer") }
-func (p Paths) Firecracker() string { return p.bin("firecracker") }
-func (p Paths) Vmctl() string       { return p.bin("crew-vmctl") }
+// Vmctl is the release's crew-vmctl, through root/current, as is
+// cloud-hypervisor (bin("cloud-hypervisor")). §11.3's unit names
+// agent/current/bin; that's the agent's to write, so they're not run
+// from there.
+func (p Paths) Vmctl() string { return p.bin("crew-vmctl") }
 
-// JailBase is jailer's --chroot-base-dir. Root's, like everything under it.
+// JailBase holds every VM's jail directory. Root's, like everything
+// under it.
 func (p Paths) JailBase() string { return filepath.Join(p.Data, "jail") }
 
-// JailDir is a VM's directory in the jail: jailer's chroot is its
-// root/, and crew-vmctl keeps the files systemd and it write as root
-// beside it (console.log, fc.stderr, exited.json, lease), where the
-// agent can't put a symlink in their way.
+// JailDir is a VM's directory in the jail. Its root/ holds what the VMM
+// is given (the clone, the kernel and its configuration), and beside
+// it crew-vmctl keeps the files systemd and it write as root
+// (console.log, vmm.stderr, exited.json, lease), where the agent can't
+// put a symlink in their way. The firecracker/ level is the layout
+// Firecracker's jailer had, kept so the agent and boxes' data disks
+// find jails where they always were.
 func (p Paths) JailDir(vmID string) string {
 	return filepath.Join(p.JailBase(), "firecracker", vmID)
 }
@@ -44,22 +47,16 @@ func (p Paths) JailDir(vmID string) string {
 func (p Paths) Chroot(vmID string) string { return filepath.Join(p.JailDir(vmID), "root") }
 
 func (p Paths) Console(vmID string) string { return filepath.Join(p.JailDir(vmID), "console.log") }
-func (p Paths) Stderr(vmID string) string  { return filepath.Join(p.JailDir(vmID), "fc.stderr") }
+func (p Paths) Stderr(vmID string) string  { return filepath.Join(p.JailDir(vmID), "vmm.stderr") }
 func (p Paths) Exited(vmID string) string  { return filepath.Join(p.JailDir(vmID), "exited.json") }
 
 // VMsDir and VMDir are the agent's (§10.1): crew-vmctl reads them with
 // care, never following a symlink.
 func (p Paths) VMsDir() string           { return filepath.Join(p.Data, "vms") }
 func (p Paths) VMDir(vmID string) string { return filepath.Join(p.VMsDir(), vmID) }
-func (p Paths) Clone(vmID string) string { return filepath.Join(p.VMDir(vmID), "rootfs.ext4") }
 
-// VMKernel is the VM's own copy of its image's kernel, beside the clone:
-// on a box with XFS project quotas images/ and vms/ are different
-// projects, and XFS refuses a hard link from one to another (EXDEV), so
-// the jail links this one.
-func (p Paths) VMKernel(vmID string) string { return filepath.Join(p.VMDir(vmID), "kernel") }
-func (p Paths) ImagesDir() string           { return filepath.Join(p.Data, "images") }
-func (p Paths) Kernel(image string) string  { return filepath.Join(p.ImagesDir(), image, "kernel") }
+func (p Paths) ImagesDir() string          { return filepath.Join(p.Data, "images") }
+func (p Paths) Kernel(image string) string { return filepath.Join(p.ImagesDir(), image, "kernel") }
 
 // AgentEnv is the agent's settings (§21.2). crew-vmctl reads nothing from
 // it: what root's packet filter is built from comes from root's files.

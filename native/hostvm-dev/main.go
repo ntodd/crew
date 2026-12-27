@@ -2,8 +2,8 @@
 
 // Command hostvm-dev boots a Linux host VM on this Mac with Apple's
 // Virtualization framework, for development: a Flatcar box with nested
-// virtualization, where the Firecracker driver's real-KVM tests run
-// (docs/architecture.md, "Firecracker driver notes"). Boxes themselves
+// virtualization, where the Linux driver's real-KVM tests run
+// (native/crew-vmctl/kvm/run.sh). Boxes themselves
 // use vfkit (spec §12.3); this is the same binding (Code-Hex/vz) with only
 // what a dev box needs, so it runs without downloading anything.
 //

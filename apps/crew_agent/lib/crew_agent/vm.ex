@@ -280,16 +280,18 @@ defmodule CrewAgent.VM do
   end
 
   @doc """
-  The kernel command line (§13.3). Firecracker's serial port is an 8250
-  UART on arm64 too, so it's ttyS0 there, not §13.3's ttyAMA0 (a PL011,
-  which Firecracker doesn't have: the guest found no console).
+  The kernel command line (§13.3). Cloud Hypervisor's serial port is an
+  8250 UART on x64 and a PL011 on arm64, so ttyS0 and ttyAMA0. Its NIC
+  is virtio over PCI on both arches, which the kernel would name by
+  slot, so net.ifnames=0 keeps it eth0, which ip= names. The null
+  driver's guest reads none of it, and gets Cloud Hypervisor's.
   """
-  def boot_args(config, lease, vm_id, token) do
+  def boot_args(config, lease, vm_id, token, arch \\ guest_arch()) do
     console =
-      case {config.driver, guest_arch()} do
+      case {config.driver, arch} do
         {"vz", _} -> "console=hvc0 panic=1 quiet loglevel=4"
-        {_, "arm64"} -> "console=ttyS0 panic=1 quiet loglevel=4"
-        _ -> "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=4"
+        {_, "arm64"} -> "console=ttyAMA0 panic=1 quiet loglevel=4 net.ifnames=0"
+        _ -> "console=ttyS0 panic=1 quiet loglevel=4 net.ifnames=0"
       end
 
     Enum.join(
@@ -298,13 +300,19 @@ defmodule CrewAgent.VM do
         # 8 MiB of bounce buffer, not 64: virtio needs none, and what the
         # kernel keeps is counted in CrewProtocol.GuestMemory.
         "swiotlb=4096",
-        "root=/dev/vda rw rootfstype=ext4",
+        "root=/dev/vda rw rootfstype=ext4" <> root_flags(config),
         "ip=#{lease.guest}::#{lease.gateway}:#{lease.netmask}::eth0:off",
         "crew.vm=#{vm_id} crew.token=#{token} crew.api=http://#{config.service_ip}:7777"
       ],
       " "
     )
   end
+
+  # The disk goes with the VM, so a job's fsync needn't wait for the host's
+  # disk. Cloud Hypervisor always offers the guest a flush and passes it on.
+  # Without this, 300 SQLite commits took 4.0 s, not 0.3 s.
+  defp root_flags(%{driver: "cloud-hypervisor"}), do: " rootflags=nobarrier"
+  defp root_flags(_), do: ""
 
   defp guest_arch do
     if :erlang.system_info(:system_architecture) |> to_string() |> String.contains?("aarch64"),
@@ -313,7 +321,7 @@ defmodule CrewAgent.VM do
   end
 
   # The null driver's guest reaches the API on loopback; real guests go
-  # through the service address (Firecracker) or their socket (vz).
+  # through the service address (Cloud Hypervisor) or their socket (vz).
   defp guest_api_url(config),
     do: "http://#{CrewAgent.GuestAPI.host(config)}:#{CrewAgent.GuestAPI.port()}"
 

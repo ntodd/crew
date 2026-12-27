@@ -30,6 +30,7 @@ defmodule Crew.PlanFixtures do
       firewall_ok: Map.get(attrs, :firewall_ok, true),
       guest_arch: Map.get(attrs, :guest_arch, "arm64"),
       caps: %{
+        driver: Map.get(attrs, :driver, "firecracker"),
         vcpus: vcpus,
         memory_mib: memory,
         vm_area_mib: area,

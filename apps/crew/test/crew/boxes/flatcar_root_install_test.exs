@@ -127,6 +127,31 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
   defp result(ctx), do: File.read!(Path.join(ctx.data, "root/update.result"))
   defp root_current(ctx), do: File.read_link!(Path.join(ctx.data, "root/current"))
 
+  # cp, stubbed, writes half the VMM and fails: root's half isn't
+  # published, and the agent hears why.
+  test "refuses an update whose root half doesn't copy", ctx do
+    stub = Path.join(ctx.root, "cp-fails")
+    File.mkdir_p!(stub)
+
+    File.write!(Path.join(stub, "cp"), """
+    #!/bin/sh
+    case "$1" in
+      */bin/cloud-hypervisor) head -c 8 "$1" > "$2"; exit 1 ;;
+    esac
+    exec #{System.find_executable("cp")} "$@"
+    """)
+
+    File.chmod!(Path.join(stub, "cp"), 0o755)
+    stage(ctx, "0.4.0")
+    path = Enum.join([stub, ctx.bin, System.get_env("PATH")], ":")
+
+    assert {out, 1} = sh(ctx, "root-install.sh", [{"PATH", path}])
+    assert out =~ "crew-box: couldn't copy bin/cloud-hypervisor into root's half"
+    assert result(ctx) == "error #{@nonce} couldn't copy bin/cloud-hypervisor into root's half\n"
+    assert root_current(ctx) == "0.3.0"
+    refute File.exists?(Path.join(ctx.data, "root/0.4.0"))
+  end
+
   test "installs root's half from the staged tarballs, moves root/current and answers", ctx do
     stage(ctx, "0.4.0")
     assert {out, 0} = sh(ctx, "root-install.sh")
@@ -140,8 +165,11 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     new = Path.join(ctx.data, "root/0.4.0")
     assert File.read!(Path.join(new, "bin/crew-vmctl")) =~ "crew-vmctl 0.4.0"
 
-    for f <- ~w(bin/jailer bin/firecracker etc/nft.conf etc/connlimit.rules),
+    for f <- ~w(bin/cloud-hypervisor etc/nft.conf etc/connlimit.rules),
         do: assert(File.exists?(Path.join(new, f)), f)
+
+    # Root runs crew-vmctl and the VMM, nothing else from the release.
+    assert Enum.sort(File.ls!(Path.join(new, "bin"))) == ["cloud-hypervisor", "crew-vmctl"]
 
     for unit <- vmctl_units() do
       text = File.read!(Path.join([new, "etc/systemd", unit]))
@@ -154,6 +182,31 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     # Root records its own single rollback target.
     assert File.read_link!(Path.join(ctx.data, "root/previous")) == "0.3.0"
     assert File.dir?(Path.join(ctx.data, "root/0.3.0"))
+  end
+
+  # As agent-install.sh does: the release's files on the disk before
+  # root/current names them, so a power cut can't leave it naming files
+  # that were never written.
+  test "syncs root's half before root/current moves to it", ctx do
+    stage(ctx, "0.4.0")
+    order = Path.join(ctx.root, "order.log")
+
+    for {name, real} <- [
+          {"sync", System.find_executable("true")},
+          {"ln", System.find_executable("ln")}
+        ] do
+      File.write!(Path.join(ctx.bin, name), """
+      #!/bin/sh
+      echo "#{name} $*" >> "#{order}"
+      exec #{real} "$@"
+      """)
+
+      File.chmod!(Path.join(ctx.bin, name), 0o755)
+    end
+
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    log = File.read!(order)
+    assert log =~ ~r/^sync.*\nln -sfn 0\.4\.0 /m
   end
 
   test "refuses tarballs signed by another key, and leaves root as it was", ctx do
@@ -253,6 +306,120 @@ defmodule Crew.Boxes.FlatcarRootInstallTest do
     refute File.exists?(Path.join(ctx.etc, "allow-downgrade"))
     stage(ctx, "0.2.10")
     assert {_, 1} = sh(ctx, "root-install.sh")
+  end
+
+  # The agent's own half of an update (CrewAgent.Updater): its release
+  # beside the others, and agent/current moved to it.
+  defp agent_takes(ctx, version) do
+    agent = Path.join(ctx.data, "agent")
+
+    unless File.dir?(Path.join(agent, version)),
+      do: File.cp_r!(Path.join(agent, "0.3.0"), Path.join(agent, version))
+
+    File.rm!(Path.join(agent, "current"))
+    File.ln_s!(version, Path.join(agent, "current"))
+  end
+
+  defp applied(ctx), do: File.read(Path.join(ctx.etc, "release-applied"))
+
+  # A reprovision brings 0.4.0, whose move at boot fails; an ordinary
+  # update brings the box to 0.4.0 anyway, and an admin then allows one
+  # back to 0.3.0, with root's floor at 0.4.0. The OS disk's release is
+  # the control plane's to decide from the first update on: the boot
+  # after the downgrade leaves the box on 0.3.0.
+  test "an update takes over from the Ignition's release, so a boot keeps a downgrade", ctx do
+    release_env = Path.join(ctx.etc, "release.env")
+
+    File.write!(
+      release_env,
+      release_env
+      |> File.read!()
+      |> String.replace(~s(CREW_VERSION="0.3.0"), ~s(CREW_VERSION="0.4.0"))
+      |> String.replace(~s(CREW_AGENT_URL="file://), ~s(CREW_AGENT_URL="file:///missing))
+    )
+
+    File.rm!(Path.join(ctx.etc, "provision.env"))
+    assert {out, 1} = sh(ctx, "agent-install.sh")
+    assert out =~ "couldn't download the agent"
+    assert applied(ctx) == {:ok, "0.3.0\n"}
+
+    stage(ctx, "0.4.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    agent_takes(ctx, "0.4.0")
+    assert applied(ctx) == {:ok, "0.4.0\n"}
+
+    File.write!(Path.join(ctx.etc, "allow-downgrade"), "0.3.0\n")
+    stage(ctx, "0.3.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    agent_takes(ctx, "0.3.0")
+    assert root_current(ctx) == "0.3.0"
+    assert File.read!(Path.join(ctx.data, "root/version-floor")) == "0.4.0\n"
+
+    assert {out, 0} = sh(ctx, "agent-install.sh")
+    assert out =~ "the agent is installed (0.3.0)"
+    refute out =~ "downloading"
+    assert File.read_link!(Path.join(ctx.data, "agent/current")) == "0.3.0"
+    assert root_current(ctx) == "0.3.0"
+  end
+
+  # A box without an Ignition's release has nothing to take over.
+  test "an update records nothing without a release.env", ctx do
+    File.rm!(Path.join(ctx.etc, "release.env"))
+    File.rm!(Path.join(ctx.etc, "release-applied"))
+    stage(ctx, "0.4.0")
+    assert {_, 0} = sh(ctx, "root-install.sh")
+    assert root_current(ctx) == "0.4.0"
+    assert {:error, :enoent} = applied(ctx)
+  end
+
+  # The record is on the OS disk, a filesystem apart from the data disk's
+  # links: it's synced before root answers ok, which the agent takes as
+  # the update done (mv and sync logged, in order).
+  test "the record is on the disk before root answers ok", ctx do
+    log = Path.join(ctx.root, "calls.log")
+    stubs = Path.join(ctx.root, "order-stubs")
+    File.mkdir_p!(stubs)
+
+    for name <- ~w(mv sync) do
+      run = if name == "sync", do: "exit 0", else: ~s(exec #{System.find_executable(name)} "$@")
+
+      File.write!(Path.join(stubs, name), """
+      #!/bin/sh
+      echo "#{name} $*" >> "#{log}"
+      #{run}
+      """)
+
+      File.chmod!(Path.join(stubs, name), 0o755)
+    end
+
+    stage(ctx, "0.4.0")
+    path = Enum.join([stubs, ctx.bin, System.get_env("PATH")], ":")
+    assert {_, 0} = sh(ctx, "root-install.sh", [{"PATH", path}])
+    assert applied(ctx) == {:ok, "0.3.0\n"}
+
+    calls = log |> File.read!() |> String.split("\n", trim: true)
+
+    record =
+      Enum.find_index(calls, &(&1 =~ ~r{^mv -f \S+/release-applied\.new \S+/release-applied$}))
+
+    answer =
+      Enum.find_index(calls, &(&1 =~ ~r{^mv -f \S+/update\.result\.new \S+/update\.result$}))
+
+    assert record && answer && record < answer, inspect(calls)
+
+    assert Enum.any?(Enum.slice(calls, record..answer), &(String.trim(&1) == "sync")),
+           inspect(calls)
+  end
+
+  # A directory where the record's new copy goes: root can't record it,
+  # so it doesn't answer ok, and its half goes back.
+  test "an update whose record can't be written fails, and root goes back", ctx do
+    File.mkdir_p!(Path.join(ctx.etc, "release-applied.new"))
+    stage(ctx, "0.4.0")
+    assert {out, 1} = sh(ctx, "root-install.sh")
+    assert out =~ "couldn't record in #{ctx.etc}/release-applied"
+    assert result(ctx) =~ ~r/^error #{@nonce} couldn't record/
+    assert root_current(ctx) == "0.3.0"
   end
 
   test "without a nonce there's no one to answer, and nothing is done", ctx do

@@ -101,8 +101,7 @@ defmodule CrewAgent.UpdaterTest do
     [
       {"bin/crew_agent", "#!/bin/sh\necho crew_agent #{version}\n"},
       {"bin/crew-vmctl", "crew-vmctl"},
-      {"bin/jailer", "jailer"},
-      {"bin/firecracker", "firecracker"},
+      {"bin/cloud-hypervisor", "cloud-hypervisor"},
       {"etc/nft.conf", "table inet crew {}\n"},
       {"etc/connlimit.rules", "*mangle\nCOMMIT\n"}
     ] ++ for(unit <- @units, do: {"etc/systemd/#{unit}", "[Unit]\n"})
@@ -394,6 +393,22 @@ defmodule CrewAgent.UpdaterTest do
       assert message =~ "bin/crew-launch"
       assert link(ctx, "current") == "0.1.0"
     end
+
+    # Cloud Hypervisor is every Linux box's VMM, and root installs it from
+    # this tarball (RootStep); a release without it would leave the box
+    # unable to start a VM.
+    test "a Linux release without Cloud Hypervisor", ctx do
+      entries =
+        Enum.reject(agent_entries(@linux, "0.2.0"), &(elem(&1, 0) == "bin/cloud-hypervisor"))
+
+      payload = payload(ctx, "0.2.0", @linux, bytes: tarball(entries))
+
+      assert {:error, "bad_release", message} =
+               run(ctx, payload, target: @linux, root_step: fn _ -> flunk("root step") end)
+
+      assert message =~ "bin/cloud-hypervisor"
+      assert link(ctx, "current") == "0.1.0"
+    end
   end
 
   # -- waiting -------------------------------------------------------------------
@@ -518,9 +533,9 @@ defmodule CrewAgent.UpdaterTest do
       assert reason =~ "5 minutes"
     end
 
-    test "on Firecracker the rollback at start is left to root's rollback unit", ctx do
+    test "on Linux the rollback at start is left to root's rollback unit", ctx do
       t0 = 1_800_000_000
-      fc = %{ctx.config | driver: "firecracker"}
+      fc = %{ctx.config | driver: "cloud-hypervisor"}
       assert :ok = start(ctx, t0, config: fc)
       assert {:stop, 75} = start(ctx, t0 + 301, config: fc)
       assert link(ctx, "current") == "0.2.0"
@@ -574,9 +589,9 @@ defmodule CrewAgent.UpdaterTest do
       assert :ok = Updater.watchdog(ctx.config, t0 + 10, opts)
       assert link(ctx, "current") == "0.2.0"
 
-      # Firecracker: root's half moves too, so crew-agent-rollback.service
-      # does it, started by an exit systemd doesn't restart.
-      fc = %{ctx.config | driver: "firecracker"}
+      # Linux: root's half moves too, so crew-agent-rollback.service does
+      # it, started by an exit systemd doesn't restart.
+      fc = %{ctx.config | driver: "cloud-hypervisor"}
       assert {:stop, 75} = Updater.watchdog(fc, t0 + 301, opts)
       assert link(ctx, "current") == "0.2.0"
       assert Updater.rollback_exit_status() == 75

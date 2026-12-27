@@ -20,6 +20,7 @@ defmodule CrewWeb.AdminLive.Deployment do
      |> assign(:deployment_id, Settings.deployment_id())
      |> assign(:public_host, Settings.public_host())
      |> assign(:release_fingerprint, Crew.Config.release_key_fingerprint())
+     |> assign(:firecracker_boxes, Crew.Boxes.on_firecracker())
      |> assign(:pinging, false)
      |> assign(:checking_updates, false)
      |> assign(:downtime, if(Crew.Repo.sqlite?(), do: :unmeasured, else: :postgres))
@@ -282,6 +283,27 @@ defmodule CrewWeb.AdminLive.Deployment do
             {last_update(@updater)}
           </p>
         </div>
+      </.panel>
+
+      <.panel
+        :if={@firecracker_boxes != []}
+        id="firecracker-boxes"
+        title="Boxes to reprovision"
+        class="mb-4"
+      >
+        <:subtitle>
+          These boxes still run Firecracker. Crew runs Cloud Hypervisor on every Linux box now, and their agents get no
+          updates until each is reprovisioned, which keeps its name, identity and data. Each box's page has its
+          Ignition and the steps.
+        </:subtitle>
+        <ul class="space-y-2 text-sm">
+          <li :for={box <- @firecracker_boxes} class="flex justify-between gap-4">
+            <.link navigate={~p"/boxes/#{box.id}"} class="font-medium text-accent-ink underline">
+              {box.name}
+            </.link>
+            <span class="text-ink-2">{box.type} · agent {box.agent_version || "–"}</span>
+          </li>
+        </ul>
       </.panel>
 
       <div class="grid gap-4 md:grid-cols-2">

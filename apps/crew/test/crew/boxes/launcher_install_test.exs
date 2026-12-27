@@ -429,10 +429,11 @@ defmodule Crew.Boxes.LauncherInstallTest do
       """)
 
       # Starting the box boots it, and it enrolls.
+      # Or says STUB_BOOT's lines.
       stub(ctx, "systemctl", """
       echo "systemctl $*" >> "#{ctx.state}/systemctl.log"
       case "$1" in
-        restart | start) echo "crew-box: enrolled" >> "$STUB_BOX_DIR/serial.log" ;;
+        restart | start) printf '%s\\n' "${STUB_BOOT:-crew-box: enrolled}" >> "$STUB_BOX_DIR/serial.log" ;;
       esac
       exit 0
       """)
@@ -550,6 +551,73 @@ defmodule Crew.Boxes.LauncherInstallTest do
     # The installer may be gone (a closed terminal, its 10 minutes up)
     # when the box enrolls: the box's own service deletes the config, with
     # the join token and the Tailscale key, while the box keeps running.
+    defp reimage(ctx, boot) do
+      {out, 0} = linux_install(ctx)
+      assert out =~ "done: devbox"
+      ign = Path.join(ctx.state, "reprovision.ign")
+      File.write!(ign, ~s({"ignition":{"version":"3.4.0"}}))
+
+      System.cmd("sh", [ctx.launcher, "reimage", ign],
+        env: [
+          {"PATH", ctx.bin <> ":" <> System.get_env("PATH")},
+          {"CREW_BOX_ROOT", ctx.root},
+          {"STUB_BOX_DIR", ctx.box},
+          {"STUB_BOOT", Enum.join(boot, "\n")}
+        ],
+        stderr_to_stdout: true
+      )
+    end
+
+    test "reimage waits for the agent to start", ctx do
+      assert {out, 0} = reimage(ctx, ["crew-box: agent started (0.3.0)"])
+      assert out =~ "crew-box: agent started (0.3.0)"
+      assert out =~ "crew-box: reimaged devbox"
+    end
+
+    # sleep, stubbed, takes no time: the follow's 2-second polls are
+    # counted, and after `n` of them the box says `line`.
+    defp box_says_after(ctx, n, line) do
+      stub(ctx, "sleep", """
+      n=$(($(cat "#{ctx.state}/sleeps" 2>/dev/null || echo 0) + 1))
+      echo "$n" > "#{ctx.state}/sleeps"
+      if [ "$n" = #{n} ]; then echo "#{line}" >> "$STUB_BOX_DIR/serial.log"; fi
+      """)
+    end
+
+    # A reprovision whose boot moves the box to the Ignition's release
+    # downloads it first: crew-agent-upgrade may take up to 30 minutes.
+    test "reimage waits past 10 minutes for a move, and says it's still waiting", ctx do
+      box_says_after(ctx, 400, "crew-box: agent started (0.4.0)")
+
+      assert {out, 0} = reimage(ctx, ["crew-box: moving the agent from 0.3.2 to 0.4.0"])
+      assert out =~ "crew-box: agent started (0.4.0)"
+      assert out =~ "crew-box: reimaged devbox"
+      assert [_] = Regex.scan(~r/crew-box: still waiting for the box after 10 minutes/, out)
+    end
+
+    test "a first boot still gives up after 10 minutes", ctx do
+      box_says_after(ctx, 0, "")
+      assert {out, 1} = linux_install(ctx, [{"STUB_BOOT", "crew-box: joining the tailnet"}])
+      assert out =~ "the box didn't finish within 10 minutes"
+      refute out =~ "still waiting"
+      assert File.read!(Path.join(ctx.state, "sleeps")) == "300\n"
+    end
+
+    # The box's line about a move to the Ignition's release that failed
+    # comes first, ahead of the release it had starting.
+    test "reimage fails on the box's own failure, and shows it", ctx do
+      failed =
+        "crew-box: the agent couldn't move to 0.4.0 and is still on 0.3.2; " <>
+          "the next boot tries again (journalctl -u crew-agent-upgrade)"
+
+      assert {out, 1} = reimage(ctx, [failed, "crew-box: agent started (0.3.2)"])
+      assert out =~ failed
+      refute out =~ "crew-box: reimaged devbox"
+
+      assert out =~
+               "crew-box: devbox's new OS disk booted, but the box says what went wrong above"
+    end
+
     test "the box's service deletes the first-boot config once the box has enrolled", ctx do
       qemu =
         stub(ctx, "qemu-enrolls", """

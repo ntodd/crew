@@ -227,11 +227,18 @@ defmodule Crew.VMCase do
           box: box,
           size: size,
           image_id: image.id,
-          spare: Keyword.get(opts, :spare, false)
+          spare: Keyword.get(opts, :spare, false),
+          vmm_overhead_mib: overhead_mib(box, size)
         }
       ])
 
     vm.id
+  end
+
+  @doc "What the scheduler counts for a VM of `size` on `box` beyond its size."
+  def overhead_mib(box, size) do
+    [b] = for b <- Crew.Scheduler.snapshot().boxes, b.id == box.id, do: b
+    Crew.Scheduler.Plan.overhead_mib(b, size.memory_mib)
   end
 
   @doc "Answers the VM's `vm.start` as the agent would."

@@ -9,8 +9,8 @@
 # tarballs into a directory of its own, checks each against the SHA-256
 # the request names and its ed25519 signature against the release key
 # the Ignition wrote (/etc/crew-box/release-key.pem), and then, as the
-# first install does (lib.sh's root_half), puts crew-vmctl, jailer,
-# Firecracker, the ruleset and crew-vmctl's units in root/<version>. It
+# first install does (lib.sh's root_half), puts crew-vmctl, Cloud
+# Hypervisor, the ruleset and crew-vmctl's units in root/<version>. It
 # moves root/current, puts the units in place (root-units.sh), and loads
 # the packet filter again if the ruleset changed. The agent then moves
 # its own current, restarts crew-cache and exits.
@@ -101,11 +101,7 @@ cache_sha=$(field CACHE_SHA256)
 cache_sig=$(field CACHE_SIG)
 
 release_version "$version" || refuse "the request's version isn't a release version"
-case "$(uname -m)" in
-  x86_64 | amd64) mine=linux-amd64 ;;
-  aarch64 | arm64) mine=linux-arm64 ;;
-  *) mine=unknown ;;
-esac
+mine=$(box_target)
 [ "$target" = "$mine" ] || refuse "the request's target isn't this box's ($mine)"
 for sha in "$agent_sha" "$cache_sha"; do
   one_line "$sha" '[0-9a-f]{64}' || refuse "the request has a SHA-256 that isn't one"
@@ -128,9 +124,27 @@ check_release agent "$tmp/agent.tar.gz" "$version" "$target" "$agent_sha" "$agen
 check_release cache "$tmp/cache.tar.gz" "$version" "$target" "$cache_sha" "$cache_sig" \
   "$etc/release-key.pem" "$tmp" || refuse "$why"
 
+# taken_over: from an update on, the control plane decides the box's
+# release, not the OS disk's Ignition, so the release in its release.env
+# counts as applied (agent-install.sh, lib.sh's write_applied): no boot
+# of this OS disk moves the box to it after an update an admin allows
+# back below it, whether or not the boot's own move ever finished. A
+# box still on Firecracker gets no updates (Crew.Agents.Updates), so its
+# boot keeps trying the move. Without a release.env, there's nothing to
+# record. The record is on the disk before root answers ok, or root
+# doesn't: the agent takes ok as the update done.
+taken_over() {
+  # shellcheck source=/dev/null
+  _ignition=$(. "$etc/release.env" 2>/dev/null && printf '%s' "${CREW_VERSION:-}") || return 0
+  release_version "$_ignition" || return 0
+  write_applied "$etc" "$_ignition"
+}
+not_taken="couldn't record in $etc/release-applied that the Ignition's release is applied"
+
 old=$(readlink "$root_dir/current" 2>/dev/null || true)
 if [ "$old" = "$version" ]; then
   say "root's half of $version is already installed"
+  taken_over || refuse "$not_taken"
   answer ok "$version"
   exit 0
 fi
@@ -147,6 +161,8 @@ chmod 0755 "$priv"
 record_version_floor "$root_dir" "$version" "$etc" || refuse "release is below the root version floor"
 rm -rf "${root_dir:?}/$version"
 mv "$priv" "$root_dir/$version"
+# On the disk, names and contents, before root/current names them.
+sync
 relink "$root_dir" current "$version"
 
 # The units first (crew-vmctl's socket and service, crew-net's), then
@@ -175,6 +191,7 @@ CREW_BOX_DATA="$data" sh "$etc/root-units.sh" || back "the release's units didn'
 if ruleset_changed; then
   "$root_dir/current/bin/crew-vmctl" net-up || back "crew-vmctl net-up failed with $version's ruleset"
 fi
+taken_over || back "$not_taken"
 
 # Only the release this installation replaced can be selected for a root
 # rollback. Agent bookkeeping can neither select nor retain older versions.

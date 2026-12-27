@@ -29,7 +29,7 @@ defmodule CrewAgent.Updater do
   most 10 minutes), then for no VM to be `starting`, i.e. booted but
   without its payload (at most 90 s). After either bound it goes ahead.
 
-  **On Linux, root's half** (crew-vmctl, jailer, Firecracker, the ruleset
+  **On Linux, root's half** (crew-vmctl, Cloud Hypervisor, the ruleset
   and their units) is installed by root from the tarballs themselves
   (`CrewAgent.Updater.RootStep`), never from anything the agent wrote.
   Once root has it, the agent moves `current`, restarts crew-cache onto
@@ -65,10 +65,12 @@ defmodule CrewAgent.Updater do
 
   @units ~w(crew-net-site4.service crew-net-site4.timer crew-net.service crew-vmctl.socket crew-vmctl@.service)
 
-  # What each OS's release must hold (packaging/release/build-*.sh).
+  # What each OS's release must hold (packaging/release/build-*.sh). On
+  # Linux that's what root installs from it too (Flatcar's lib.sh,
+  # root_half).
   @required %{
     "linux" =>
-      ~w(bin/crew_agent bin/crew-vmctl bin/jailer bin/firecracker etc/nft.conf etc/connlimit.rules
+      ~w(bin/crew_agent bin/crew-vmctl bin/cloud-hypervisor etc/nft.conf etc/connlimit.rules
          cache/bin/crew_cache) ++ Enum.map(@units, &"etc/systemd/#{&1}"),
     "darwin" => ~w(bin/crew_agent bin/crew-launch bin/crew-vz share/sandbox.sb)
   }
@@ -91,7 +93,7 @@ defmodule CrewAgent.Updater do
   - `:busy?` and `:starting?`, polled every `:poll_ms` for at most
     `:ops_wait_ms` and `:starting_wait_ms`;
   - `:root_step`, given the staged tarballs, and `:after_swap` (on a
-    Firecracker box, `RootStep.install/2` and crew-cache's restart);
+    Linux box, `RootStep.install/2` and crew-cache's restart);
   - `:download`, `CrewAgent.Images.Download.fetch/4`'s options.
   """
   @spec run(map(), Config.t(), keyword()) :: result()
@@ -437,7 +439,7 @@ defmodule CrewAgent.Updater do
 
   defp root_step(config, opts) do
     Keyword.get_lazy(opts, :root_step, fn ->
-      if config.driver == "firecracker",
+      if config.driver == "cloud-hypervisor",
         do: &RootStep.install(config, &1),
         else: fn _staged -> :ok end
     end)
@@ -445,7 +447,7 @@ defmodule CrewAgent.Updater do
 
   defp after_swap(config, opts) do
     Keyword.get_lazy(opts, :after_swap, fn ->
-      if config.driver == "firecracker",
+      if config.driver == "cloud-hypervisor",
         do: fn -> RootStep.restart_cache(config) end,
         else: fn -> :ok end
     end)
@@ -591,7 +593,7 @@ defmodule CrewAgent.Updater do
   @doc """
   The connection's watchdog, while the agent hasn't joined, and
   `on_start/2`'s: once `rollback_due?/3`, answers how to stop. On a
-  Firecracker box root's half has to move back too, so the agent leaves
+  Linux box root's half has to move back too, so the agent leaves
   it to `crew-agent-rollback.service` (`{:stop, 75}`); elsewhere it
   switches back itself and exits to be restarted (`{:stop, 1}`).
   """
@@ -603,7 +605,7 @@ defmodule CrewAgent.Updater do
       not rollback_due?(config, now, opts) ->
         :ok
 
-      config.driver == "firecracker" ->
+      config.driver == "cloud-hypervisor" ->
         Logger.error("agent #{running} hasn't joined since it was installed; rolling back")
         {:stop, @rollback_exit}
 

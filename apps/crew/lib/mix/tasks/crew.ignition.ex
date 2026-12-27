@@ -95,13 +95,11 @@ defmodule Mix.Tasks.Crew.Ignition do
       ssh_keys: [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGNyZXctc2FtcGxlLWtleS0wMDAwMDAwMDAwMDA sample"
       ],
-      url: if(mode == :provision, do: "https://crew.example.ts.net"),
+      url: "https://crew.example.ts.net",
       join_token: if(mode == :provision, do: "cj_sample"),
       tailscale_auth_key: if(mode == :provision, do: "tskey-auth-sample"),
-      release:
-        if(mode == :provision,
-          do: %{version: "0.0.0", agent: artifact.("agent"), cache: artifact.("cache")}
-        ),
+      # A reprovision brings the release too, which the box moves to.
+      release: %{version: "0.0.0", agent: artifact.("agent"), cache: artifact.("cache")},
       release_key: :binary.copy(<<1>>, 32),
       dev: false
     }

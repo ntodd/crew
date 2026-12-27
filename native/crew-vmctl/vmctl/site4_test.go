@@ -319,6 +319,57 @@ func TestMangleIsShared(t *testing.T) {
 	}
 }
 
+// The packet filter follows the marker, not the VMM: a Flatcar box (no
+// marker) gets the Crew-only ruleset and mangle table, and a shared host
+// accepts its own forwarded traffic and keeps its mangle policies.
+func TestTheFirewallFollowsTheMarker(t *testing.T) {
+	forward := `add rule inet crew forward iifname != "crewt*" oifname != "crewt*" accept`
+	// A host whose own firewall drops forwarded traffic by default.
+	dropping := strings.Replace(string(mustRead(t, "../ruleset/testdata/iptables-1.8.13-mangle.save")),
+		":FORWARD ACCEPT", ":FORWARD DROP", 1)
+	box := func(shared bool) *testBox {
+		b := newBox(t)
+		b.exists[SharedHostMarker] = shared
+		b.root[UplinkFile] = []byte("eth0\n")
+		inner := b.answer
+		b.answer = func(argv []string) (string, error) {
+			if strings.Join(argv, " ") == "iptables-nft-save -t mangle" {
+				return dropping, nil
+			}
+			return inner(argv)
+		}
+		return b
+	}
+
+	for _, shared := range []bool{false, true} {
+		b := box(shared)
+		if err := server(t, b.fakeSys, time.Now()).NetUp(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(b.stdinOf("nft", "-f", "-"), forward); got != shared {
+			t.Errorf("shared host %v: crew-net's ruleset accepts the host's forwarding: %v", shared, got)
+		}
+		build := ruleset.MangleScript
+		if shared {
+			build = ruleset.SharedMangleScript
+		}
+		want, err := build(etc.ConnlimitRules, dropping)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := b.stdinOf("iptables-nft-restore", "--noflush"); got != want {
+			t.Errorf("shared host %v: crew-net loaded:\n%s\nwant:\n%s", shared, got, want)
+		}
+
+		// nft-verify holds a Flatcar box's mangle policies to Crew's, and
+		// leaves a shared host's to it.
+		r := handle(t, server(t, box(shared).fakeSys, time.Now()), `{"verb":"nft-verify"}`)
+		if r.OK != shared || (!shared && r.Error != ErrNftMismatch) {
+			t.Errorf("shared host %v: nft-verify with the host's FORWARD DROP: %+v", shared, r)
+		}
+	}
+}
+
 // nft-reference loads etc/ the way crew-net does, in its empty namespace.
 func TestNftReferenceLoadsLikeCrewNet(t *testing.T) {
 	sys := newFake()

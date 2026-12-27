@@ -35,7 +35,7 @@ defmodule CrewAgent.Updater.RootStepTest do
       }
     }
 
-    %{config: %Config{driver: "firecracker", data_dir: data}, data: data, staged: staged}
+    %{config: %Config{driver: "cloud-hypervisor", data_dir: data}, data: data, staged: staged}
   end
 
   # Root, as crew-root-install would be: waits for the request, takes it,

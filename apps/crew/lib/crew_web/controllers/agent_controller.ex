@@ -28,6 +28,10 @@ defmodule CrewWeb.AgentController do
         |> put_status(:bad_request)
         |> json(%{error: "public_key must be a base64 ed25519 key"})
 
+      # The token's own name stays unsaid.
+      {:error, :wrong_box} ->
+        conn |> put_status(:conflict) |> json(%{error: "this join token is for another box"})
+
       _ ->
         conn
         |> put_status(:unauthorized)
@@ -136,9 +140,7 @@ defmodule CrewWeb.AgentController do
   defp ignition_error(:bad_ssh_key, _), do: {:bad_request, "ssh_keys must be SSH public keys"}
 
   defp ignition_error(:not_flatcar, _),
-    do:
-      {:bad_request,
-       "this join token is for a mac-vz box, which doesn't run Flatcar; its Add box page has the steps"}
+    do: {:bad_request, "use the installation steps on the Add box page for this box type"}
 
   defp ignition_error(:no_release, params),
     do:

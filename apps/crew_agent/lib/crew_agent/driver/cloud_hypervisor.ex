@@ -1,26 +1,35 @@
-defmodule CrewAgent.Driver.Firecracker do
+defmodule CrewAgent.Driver.CloudHypervisor do
   @moduledoc """
-  The Linux driver (§11.3): each job VM is Firecracker under jailer, in a
-  transient systemd unit `crew-vm-<vm_id>`, so it outlives the agent
-  (§10.7). The agent runs as `_crewagent` and holds no root powers:
+  The Linux driver (§11.3): each job VM runs under Cloud Hypervisor, on
+  Flatcar boxes and native Debian/Ubuntu workers alike, in a transient
+  systemd unit `crew-vm-<vm_id>` in `crew-jobs.slice`, so it outlives
+  the agent (§10.7). The agent runs as `_crewagent` and holds no root powers:
   everything that needs root goes through crew-vmctl's socket
   (`native/crew-vmctl/README.md`, the contract this follows).
 
   What the agent does itself:
-  - writes `vms/<vm_id>/fc.json` in Firecracker's format, which crew-vmctl
-    checks against `vm.json` and rewrites into the jail;
+  - writes `vms/<vm_id>/launch.json`, the command line and the size's
+    limits, from which with `vm.json` and the lease crew-vmctl builds
+    Cloud Hypervisor's configuration;
   - reads the unit's cgroup for `alive?/1` and `stats/1`;
-  - caps the console in the jail (`CrewAgent.Driver.Firecracker.Monitor`);
+  - caps the console in the jail (`CrewAgent.Driver.CloudHypervisor.Monitor`);
   - checks §11.3's requirements, reported as features, and
     `firewall_ok` from `crew-vmctl nft-verify`.
   """
   @behaviour CrewAgent.Driver
 
   alias CrewAgent.{Config, HostMetrics, Images, SafeFS}
-  alias CrewAgent.Driver.Firecracker.{Monitor, Vmctl}
+  alias CrewAgent.Driver.CloudHypervisor.{Monitor, Vmctl}
 
-  # §8.3: Firecracker's own memory, per VM, counted in allocation.
-  @overhead_mib 64
+  # Cloud Hypervisor's fixed part, about 0.3 MiB a vCPU included, at up
+  # to 32. Its page tables grow with the VM, and the control plane adds
+  # them (CrewProtocol.GuestMemory.page_tables_mib/2). crew-vmctl's
+  # CloudOverheadMiB (native/crew-vmctl/vmctl/vmjson.go) is both: this
+  # and 0.5% of the boot size, 48 + BootMiB/200.
+  @ch_overhead_mib 48
+  # What placement keeps for a Flatcar box's host by default (§8.3,
+  # Crew.Scheduler.Plan.allocatable_memory_mib/1): 2 GiB and 5%.
+  @host_reserve_mib 2048
   @max_vcpus 32
   @min_systemd 252
 
@@ -43,6 +52,8 @@ defmodule CrewAgent.Driver.Firecracker do
     config = Config.get()
     vcpus = cpus(config)
     memory = HostMetrics.linux_memory(read(Path.join(config.proc, "meminfo"))).total
+    vcpus = min(vcpus, config.worker.vcpus || vcpus)
+    memory = min(memory, config.worker.memory_mib || memory)
     {area, _free} = HostMetrics.disk(Config.vms_dir(config))
     info = info()
     {virtualized, vendor} = virtualization()
@@ -50,22 +61,33 @@ defmodule CrewAgent.Driver.Firecracker do
 
     {:ok,
      %{
-       driver: "firecracker",
-       driver_version: driver_version(info),
+       driver: config.driver,
+       driver_version: driver_version(info, config.driver),
        guest_arch: guest_arch(),
        vcpus: vcpus,
        memory_mib: max(memory, 1),
        vm_area_mib: area,
        max_vcpus_per_vm: min(vcpus, @max_vcpus),
-       # What's left after placement's default reserve (§8.3).
-       max_memory_mib_per_vm: max(memory - 2048 - div(memory, 20), 1),
-       vmm_overhead_mib: @overhead_mib,
+       max_memory_mib_per_vm: ch_max_boot_mib(for_jobs(config, memory)),
+       vmm_overhead_mib: @ch_overhead_mib,
        features: features(config, info),
        virtualized: virtualized,
        hypervisor_vendor: vendor,
        firewall_ok: firewall_ok
      }}
   end
+
+  # The memory placement lets jobs have. A native worker's budget is that
+  # already: its box has no reserve. A Flatcar box has no budget, and
+  # placement keeps its default reserve for the host.
+  defp for_jobs(%{worker: %{memory_mib: budget}}, memory) when is_integer(budget), do: memory
+  defp for_jobs(_config, memory), do: memory - @host_reserve_mib - div(memory, 20)
+
+  # All of it can go to one VM: the largest boot size b with
+  # b + 48 + div(b, 200) within it. b + div(b, 200) is div(201 * b, 200),
+  # so that's div(200 * (for_jobs - 48) + 199, 201).
+  defp ch_max_boot_mib(for_jobs),
+    do: max(div(200 * (for_jobs - @ch_overhead_mib) + 199, 201), 1)
 
   defp info do
     case vmctl(%{"verb" => "info"}) do
@@ -74,10 +96,15 @@ defmodule CrewAgent.Driver.Firecracker do
     end
   end
 
-  defp driver_version(%{"firecracker" => fc, "vmctl" => v}) when fc != "",
-    do: String.slice("firecracker #{fc}, crew-vmctl #{v}", 0, 64)
+  defp driver_version(info, driver) do
+    case info do
+      %{^driver => version, "vmctl" => helper} when version != "" ->
+        String.slice("#{driver} #{version}, crew-vmctl #{helper}", 0, 64)
 
-  defp driver_version(_), do: "unknown"
+      _ ->
+        "unknown"
+    end
+  end
 
   defp firewall_ok? do
     case Monitor.firewall_ok?() do
@@ -202,8 +229,8 @@ defmodule CrewAgent.Driver.Firecracker do
          :ok <- copy_kernel(config, spec),
          :ok <-
            SafeFS.write_atomic(
-             Path.join(spec.vm_dir, "fc.json"),
-             Jason.encode!(fc_json(spec)),
+             Path.join(spec.vm_dir, "launch.json"),
+             Jason.encode!(launch_json(spec)),
              0o640
            ),
          {:ok, _} <- vmctl_ok(%{"verb" => "start", "vm_id" => spec.vm_id}) do
@@ -254,72 +281,25 @@ defmodule CrewAgent.Driver.Firecracker do
   end
 
   @doc """
-  `vms/<vm_id>/fc.json` (§11.3): Firecracker's own format, with host
-  paths and the size's rate limiters. crew-vmctl checks every value and
-  adds the logger and metrics.
+  `vms/<vm_id>/launch.json` (§11.3): what crew-vmctl can't know itself,
+  the kernel command line and the size's limits (§7.1, per second,
+  bandwidths in Mbit/s). It takes the rest from `vm.json` and the lease,
+  checks both, and builds Cloud Hypervisor's configuration
+  (`native/crew-vmctl/README.md`).
   """
-  def fc_json(spec) do
-    lease = spec.net
+  def launch_json(spec) do
+    limits =
+      for key <- [:disk_iops, :disk_bandwidth_mbps, :net_bandwidth_mbps],
+          n = limit(spec.limits, key),
+          n != nil,
+          into: %{},
+          do: {to_string(key), n}
 
-    %{
-      "boot-source" => %{
-        "kernel_image_path" => vm_kernel(spec),
-        "boot_args" => spec.boot_args
-      },
-      "drives" => [
-        %{
-          "drive_id" => "rootfs",
-          "path_on_host" => spec.clone,
-          "is_root_device" => true,
-          "is_read_only" => false
-        }
-        |> put_limiter("rate_limiter", disk_limiter(spec.limits))
-      ],
-      "machine-config" => %{
-        "vcpu_count" => spec.vcpus,
-        "mem_size_mib" => spec.memory_mib,
-        "smt" => false
-      },
-      "network-interfaces" => [
-        %{
-          "iface_id" => "eth0",
-          "host_dev_name" => "crewt#{lease.index}",
-          "guest_mac" => lease.mac
-        }
-        |> put_limiter("rx_rate_limiter", net_limiter(spec.limits))
-        |> put_limiter("tx_rate_limiter", net_limiter(spec.limits))
-      ],
-      "entropy" => %{}
-    }
+    %{"cmdline" => spec.boot_args, "limits" => limits}
   end
-
-  # Limits (§7.1) are per second: a bucket holds a second's worth and
-  # refills in a second. Bandwidths are in Mbit/s.
-  defp bucket(nil, _), do: nil
-  defp bucket(n, per_unit), do: %{"size" => n * per_unit, "refill_time" => 1000}
-
-  defp limiter(buckets) do
-    case buckets |> Enum.reject(fn {_, b} -> is_nil(b) end) |> Map.new() do
-      empty when map_size(empty) == 0 -> nil
-      l -> l
-    end
-  end
-
-  defp disk_limiter(limits) do
-    limiter(%{
-      "bandwidth" => bucket(limit(limits, :disk_bandwidth_mbps), 125_000),
-      "ops" => bucket(limit(limits, :disk_iops), 1)
-    })
-  end
-
-  defp net_limiter(limits),
-    do: limiter(%{"bandwidth" => bucket(limit(limits, :net_bandwidth_mbps), 125_000)})
 
   defp limit(limits, key),
     do: Map.get(limits || %{}, key) || Map.get(limits || %{}, to_string(key))
-
-  defp put_limiter(map, _key, nil), do: map
-  defp put_limiter(map, key, limiter), do: Map.put(map, key, limiter)
 
   @impl true
   def stop(vm_id, force) do
@@ -338,8 +318,10 @@ defmodule CrewAgent.Driver.Firecracker do
   @impl true
   def alive?(vm_id), do: File.dir?(cgroup(vm_id))
 
+  # crew-vmctl starts every VM's unit in crew-jobs.slice, on every box.
   defp cgroup(vm_id) do
-    Path.join([Config.get().sys, "fs/cgroup/system.slice", "crew-vm-#{vm_id}.service"])
+    config = Config.get()
+    Path.join([config.sys, "fs/cgroup/crew.slice/crew-jobs.slice", "crew-vm-#{vm_id}.service"])
   end
 
   @impl true
@@ -395,7 +377,9 @@ defmodule CrewAgent.Driver.Firecracker do
     config = Config.get()
     dir = Config.vm_dir(config, vm_id)
 
-    # fc.json has the guest's token in its boot args: it goes regardless.
+    # launch.json has the guest's token in its command line: it goes
+    # regardless. So does fc.json, where the release before wrote it.
+    File.rm(Path.join(dir, "launch.json"))
     File.rm(Path.join(dir, "fc.json"))
 
     if :ets.whereis(Monitor.stats_table()) != :undefined,
@@ -464,6 +448,19 @@ defmodule CrewAgent.Driver.Firecracker do
   defp reason(%{"service_result" => "success", "exit_code" => "killed"}), do: "killed_stop"
 
   defp reason(_), do: nil
+
+  @doc """
+  Whether Crew may reboot this host, as crew-vmctl's `info` says
+  (`can_reboot`): a Flatcar box is Crew's own, and a shared host's
+  reboots are its operator's. `{:ok, boolean}`, or crew-vmctl's error.
+  """
+  def reboot_allowed(config \\ Config.get()) do
+    case Vmctl.request(config.vmctl_socket, %{"verb" => "info"}) do
+      {:ok, %{"info" => %{"can_reboot" => true}}} -> {:ok, true}
+      {:ok, _} -> {:ok, false}
+      {:error, code, detail} -> {:error, code, detail}
+    end
+  end
 
   @doc """
   `box.restart` (§12.1): crew-vmctl checks the boot id, refuses while a
