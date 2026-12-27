@@ -318,6 +318,60 @@ class FakeHost(unittest.TestCase):
         self.assertFalse(self.ran(*STOP))
 
 
+class HostFirewall(unittest.TestCase):
+    """What check_firewall makes of `nft -j list ruleset`. An accept in Crew's own table can't undo another's drop."""
+
+    def check(self, *items):
+        with mock.patch.object(enroll, "output", return_value=json.dumps({"nftables": list(items)})):
+            enroll.check_firewall()
+
+    def chain(self, name, hook=None, policy=None, table="filter", family="ip"):
+        base = {"type": "filter", "hook": hook, "prio": 0, "policy": policy} if hook else {}
+        return {"chain": {"family": family, "table": table, "name": name, **base}}
+
+    def rule(self, chain, *expr, table="filter", family="ip"):
+        return {"rule": {"family": family, "table": table, "chain": chain, "expr": list(expr)}}
+
+    def iface(self, name, key="iifname"):
+        return {"match": {"op": "==", "left": {"meta": {"key": key}}, "right": name}}
+
+    def test_accepting_policies_pass(self):
+        self.check(self.chain("FORWARD", "forward", "accept"), self.chain("INPUT", "input", "accept"))
+
+    def test_a_forward_policy_of_drop_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "forwarded traffic.*ip filter FORWARD"):
+            self.check(self.chain("FORWARD", "forward", "drop"))
+
+    def test_an_input_policy_of_drop_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "incoming traffic.*inet filter input"):
+            self.check(self.chain("input", "input", "drop", family="inet"))
+
+    def test_rules_for_other_interfaces_do_not_count(self):
+        with self.assertRaises(SystemExit):
+            self.check(self.chain("FORWARD", "forward", "drop"),
+                       self.rule("FORWARD", self.iface("fm-*"), {"accept": None}))
+
+    def test_an_accept_for_crews_interfaces_in_a_chain_it_jumps_to_passes(self):
+        self.check(self.chain("FORWARD", "forward", "drop"), self.chain("DOCKER-USER"),
+                   self.rule("FORWARD", {"jump": {"target": "DOCKER-USER"}}),
+                   self.rule("DOCKER-USER", self.iface("crewt*"), {"accept": None}))
+
+    def test_a_forward_accept_does_not_cover_input(self):
+        with self.assertRaisesRegex(SystemExit, "incoming traffic"):
+            self.check(self.chain("FORWARD", "forward", "drop"), self.chain("INPUT", "input", "drop"),
+                       self.rule("FORWARD", self.iface("crewt*"), {"accept": None}))
+
+    def test_chains_that_jump_to_each_other_end(self):
+        with self.assertRaises(SystemExit):
+            self.check(self.chain("FORWARD", "forward", "drop"), self.chain("a"), self.chain("b"),
+                       self.rule("FORWARD", {"jump": {"target": "a"}}), self.rule("a", {"goto": {"target": "b"}}),
+                       self.rule("b", {"jump": {"target": "a"}}))
+
+    def test_crews_own_table_and_ipv6_are_ignored(self):
+        self.check(self.chain("forward", "forward", "drop", table="crew", family="inet"),
+                   self.chain("FORWARD", "forward", "drop", family="ip6"))
+
+
 class WithoutReenroll(FakeHost):
     def test_a_fresh_enrollment_without_budget_flags_takes_the_defaults(self):
         self.install()

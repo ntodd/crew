@@ -20,7 +20,16 @@ Use Debian 13 or Ubuntu 24.04 on x86-64. The package requires glibc 2.39 or late
    sudo crew-worker-enroll https://crew.example.org build01 --cpus 8 --memory-mib 16384
    ```
 
-The defaults are two CPUs and 8192 MiB. The kernel enforces aggregate job limits through `crew-jobs.slice`. Leave capacity for Debian, Foreman, the Crew agent and its cache. Enable IPv4 forwarding in the host's persistent network configuration before enrollment and use a kernel with Landlock enabled. Crew needs TCP ports 53, 80, 443 and 7777 and UDP port 53 on `10.199.0.1`, plus TCP port 7780 on loopback for authenticated cache management. Crew installs its own nftables table. Forwarded traffic between unrelated interfaces passes through Crew’s chain. The host’s remaining firewall rules still apply, including rules that may block guest egress. Crew leaves host reboots to the operator.
+The defaults are two CPUs and 8192 MiB. The kernel enforces aggregate job limits through `crew-jobs.slice`. Leave capacity for Debian, Foreman, the Crew agent and its cache. Enable IPv4 forwarding in the host's persistent network configuration before enrollment and use a kernel with Landlock enabled. Crew needs TCP ports 53, 80, 443 and 7777 and UDP port 53 on `10.199.0.1`, plus TCP port 7780 on loopback for authenticated cache management. Crew installs its own nftables table. Forwarded traffic between unrelated interfaces passes through Crew’s chain. The host’s remaining firewall rules still apply. Enrollment refuses a host whose IPv4 firewall drops forwarded or incoming traffic by default and has no rule for Crew’s `crewt*` interfaces. Crew leaves host reboots to the operator.
+
+Docker sets that forwarding policy to drop when it starts on a host where IPv4 forwarding is off. Turn forwarding on in `/etc/sysctl.d`, then reboot, and Docker leaves the policy alone. To keep a drop policy, accept Crew’s traffic in both directions, in a way that survives a reboot. With Docker, that’s:
+
+```sh
+sudo iptables -I DOCKER-USER -i crewt+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o crewt+ -j ACCEPT
+```
+
+The `ufw` firewall also drops incoming traffic, which includes the job VMs’ requests to Crew on `10.199.0.1`. Enrollment checks this once, so check again if you change the firewall later.
 
 The agent and cache come from the control plane’s signed release set. APT manages the enrollment package and service definitions. Crew’s existing Deployment workflow manages signed runtime updates and rollback. To diagnose enrollment, use `journalctl -u crew-agent -u crew-net -u crew-cache`. Rerun the same enrollment command to resume an interrupted install. Without `--cpus` and `--memory-mib`, a rerun keeps the budget the host already has. An expired token can be replaced with a new token from Add box.
 

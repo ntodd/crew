@@ -115,6 +115,32 @@ def check_listeners():
                     sys.exit(f"Crew cannot bind {address}:{port}: {err.strerror}")
 
 
+def check_firewall():
+    # Every table's base chain has to pass a packet: an accept in Crew's own can't undo another's drop.
+    # Docker drops forwarded traffic if it was the one to turn forwarding on, and ufw drops input.
+    ruleset = json.loads(output("nft", "-j", "list", "ruleset"))["nftables"]
+    rules = {}
+    for rule in (item["rule"] for item in ruleset if "rule" in item):
+        rules.setdefault((rule["family"], rule["table"], rule["chain"]), []).append(rule["expr"])
+
+    def names_crew(family, table, name, seen):
+        if name in seen:
+            return False
+        seen.add(name)
+        exprs = [expr for rule in rules.get((family, table, name), []) for expr in rule]
+        targets = [expr[verdict]["target"] for expr in exprs for verdict in ("jump", "goto") if verdict in expr]
+        return ("crewt" in json.dumps(exprs) or "10.200.0.0" in json.dumps(exprs)
+                or any(names_crew(family, table, target, seen) for target in targets))
+
+    for chain in (item["chain"] for item in ruleset if "chain" in item):
+        family, table, name = chain["family"], chain["table"], chain["name"]
+        traffic = {"forward": "forwarded", "input": "incoming"}.get(chain.get("hook"))
+        if traffic and chain.get("policy") == "drop" and family in ("ip", "inet") and table != "crew":
+            require(names_crew(family, table, name, set()),
+                    f"The host's firewall drops {traffic} traffic by default ({family} {table} {name}), so job "
+                    "VMs would have no network. Accept it there for the crewt* interfaces, then rerun.")
+
+
 def check_host(fresh):
     require(platform.machine() == "x86_64" and Path("/dev/kvm").is_char_device()
             and Path("/dev/net/tun").is_char_device(), "An x86-64 KVM host with TUN is required")
@@ -136,6 +162,7 @@ def check_host(fresh):
             "Enable Landlock on the worker kernel for VM filesystem isolation")
     require(Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() == "1",
             "Enable IPv4 forwarding in the host's network configuration before enrollment")
+    check_firewall()
     check_identities()
     if fresh:
         require(not any(DATA.iterdir()), "/srv/crew already holds data from another install")
