@@ -266,6 +266,7 @@ defmodule CrewAgent.VMs do
             at: exited["at"] || 0,
             cleanup: if(Cleanup.pending?(vm_id), do: "error", else: "ok")
           }
+          |> VM.with_stalled(exited["stalled_flows"])
     }
   end
 

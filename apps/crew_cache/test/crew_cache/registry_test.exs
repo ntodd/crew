@@ -446,6 +446,46 @@ defmodule CrewCache.RegistryTest do
       assert Store.lookup(digest) == :error
     end
 
+    # The client is healthy and so is its connection to the cache: only
+    # the cache can tell that the blob has stopped arriving.
+    @tag cache: [upstream_idle_ms: 500]
+    test "an upstream that stops mid-blob cuts its clients short, and a retry gets it", %{
+      ctx: ctx
+    } do
+      big = :crypto.strong_rand_bytes(1024 * 1024)
+      FakeRegistry.put_image("library/postgres", "17", [big])
+      digest = FakeRegistry.digest(big)
+      FakeRegistry.stall(digest)
+      path = "/v2/docker.io/library/postgres/blobs/#{digest}"
+
+      get = fn ->
+        try do
+          req(ctx, :get, path, receive_timeout: 60_000)
+        rescue
+          e -> e
+        end
+      end
+
+      log =
+        capture_log(fn ->
+          {time, results} =
+            :timer.tc(fn -> [get, get] |> Enum.map(&Task.async/1) |> Task.await_many(60_000) end)
+
+          assert time < 5_000_000
+          for r <- results, do: assert(%Req.TransportError{reason: :closed} = r)
+        end)
+
+      assert log =~ "library/postgres@#{digest}: timeout"
+      assert Store.lookup(digest) == :error
+
+      FakeRegistry.unstall(digest)
+      assert %{status: 200, body: ^big} = req(ctx, :get, path)
+    end
+
+    test "an upstream has seconds, not a minute, to send the next bytes" do
+      assert CrewCache.Config.get().upstream_idle_ms <= 15_000
+    end
+
     # open/1 starts the fetch, then joins it. A client descheduled in
     # between must still get the outcome of the fetch it started, not
     # start another one.

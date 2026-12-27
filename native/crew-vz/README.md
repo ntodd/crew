@@ -159,19 +159,30 @@ Response: `{"ok": true, ...}` or `{"ok": false, "error": "<code>", "detail": "<t
          "stalled_flows": 0, "drops": {"ipv6": 9, "arp": 3}}}
 ```
 
-`stalled_flows` counts TCP flows the helper reset because the guest went
-silent on them while it owed an answer: gVisor's retransmission timer had
-fired (bytes to the guest unacknowledged, or its window closed), and the
-guest then sent nothing on the flow for two minutes. The reset sends the
-guest a RST, so its client sees an error and can retry. An idle flow arms
-no timer, and a guest that isn't reading still answers window probes, so
-neither is ever reset. The remote side is left to the macOS kernel. The
-retransmission timeout toward the guest is capped at 10 s, so a live guest
-is heard from several times per window, and gVisor's own give-up (which
-sends nothing) comes minutes after the reset would. Each reset is a
-`tcp flow stalled; resetting it` line in `vz.log`, with the flow's byte
-counts and idle times, the guest endpoint's TCP state (`cc_state`,
-`rto_ms`), and what gVisor and the link did while the guest was silent
+`stalled_flows` counts TCP flows the helper reset because their bytes for
+the guest went nowhere for 30 s. The reset sends the guest a RST, so its
+client sees an error and can retry. There are two ways to stall, and the
+log line's `why` says which:
+
+- **The guest went silent** while it owed an answer: gVisor's
+  retransmission timer had fired (bytes unacknowledged, or its window
+  closed), and the guest then sent nothing on the flow.
+- **The helper's sender is stuck:** bytes are queued for the guest, none
+  are acknowledged or added, and no retransmission timer fires. A working
+  sender with bytes queued always has one running, so this is a gVisor
+  bug; `../patches` fixes the two found so far. What the guest sends
+  doesn't count here: it's alive, and its keepalives are answered.
+
+An idle flow has nothing queued, and a guest that isn't reading still
+answers window probes, so neither is ever reset. The remote side is left
+to the macOS kernel. The retransmission timeout toward the guest is capped
+at 2.5 s, so a live guest is heard from a dozen times per window, and
+gVisor's own give-up (which sends nothing) comes after the reset would.
+
+Each reset is a `tcp flow stalled; resetting it` line in `vz.log`, with
+the flow's byte counts and idle times, the guest endpoint's TCP state
+(`cc_state`, `rto_ms`, `send_queue_bytes`), and what gVisor and the link
+did meanwhile
 (`retransmits_during_stall`, `rto_timeouts_during_stall`,
 `link_frames_lost_during_stall`). When the VM stops, every flow still
 open is logged (`tcp flow open at close`, the 32 quietest), then the
@@ -337,6 +348,11 @@ LaunchDaemon running as `_crewvm` after a reboot; that needs root.
   helper). `netstack` also runs a second gVisor stack as a fake guest over a
   real socketpair, covering the guest API, refusals, DNS, the cap, and raw
   ARP, IPv6 and ICMP frames.
+- `CREW_VZ_LOSS_SOAK_S=<seconds> go test ./crew-vz/netstack -run SoakLossy -v`:
+  thousands of short downloads through the netstack alone, over a link that
+  loses frames. No VM needed. Run it after touching the TCP patches or
+  updating gVisor: the bugs they fix showed up about once in 1,500
+  downloads.
 - `make guest`: builds `../tmp/crew-vz-guest/{Image,rootfs.ext4}` with
   Docker: Linux 6.18.60 from arm64 defconfig plus `testdata/kernel.config`,
   and an ext4 rootfs whose only program is `testdata/guestinit` (Go,

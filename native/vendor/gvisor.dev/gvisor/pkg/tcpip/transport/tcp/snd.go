@@ -1065,11 +1065,9 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 			s.schedulePTO()
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
-			if s.Outstanding > 0 {
-				// Enable the resend timer if it's not enabled yet and there is
-				// outstanding data.
-				s.resendTimer.enable(s.RTO)
-			}
+			// Enable the resend timer if it's not enabled yet. Outstanding
+			// can be 0 here after loss recovery with data still unacked.
+			s.resendTimer.enable(s.RTO)
 		}
 	}
 }

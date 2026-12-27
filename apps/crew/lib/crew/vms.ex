@@ -63,6 +63,15 @@ defmodule Crew.VMs do
     )
   end
 
+  @doc "The TCP flows a box reset as stalled (§14.3), in VMs that reported them since `since`."
+  def stalled_flows(box_id, %DateTime{} = since) do
+    Repo.one(
+      from v in VM,
+        where: v.box_id == ^box_id and v.stalled_at >= ^since,
+        select: coalesce(sum(v.stalled_flows), 0)
+    )
+  end
+
   # -- servers -------------------------------------------------------------------------
 
   @doc "On control plane boot: a server for every VM that isn't destroyed (§8.6)."
@@ -207,11 +216,42 @@ defmodule Crew.VMs do
   end
 
   defp vm_event(vm, "vm.exited", p) do
+    record_stalled(vm, p)
     deliver_event(vm, {:exited, p.reason, if(p.cleanup == "ok", do: :ok, else: :error)})
   end
 
   # Logs, steps and metrics (§16).
   defp vm_event(vm, type, payload), do: Crew.Logs.handle_agent_event(vm, type, payload)
+
+  # vm.exited is resent until it's acknowledged, and an exit the control
+  # plane missed comes with the inventory: count and announce it once.
+  defp record_stalled(vm, %{stalled_flows: n}) when is_integer(n) and n > 0 do
+    {:ok, counted} =
+      Repo.transaction(fn ->
+        {counted, _} =
+          Repo.update_all(from(v in VM, where: v.id == ^vm.id and is_nil(v.stalled_at)),
+            set: [stalled_flows: n, stalled_at: DateTime.utc_now()]
+          )
+
+        if counted == 1, do: announce_stalled(vm, n)
+        counted
+      end)
+
+    if counted == 1,
+      do: Phoenix.PubSub.broadcast(Crew.PubSub, "box:#{vm.box_id}", {:box_changed, vm.box_id})
+  end
+
+  defp record_stalled(_vm, _exit), do: :ok
+
+  defp announce_stalled(vm, n) do
+    box = Crew.Boxes.get!(vm.box_id)
+    flows = if n == 1, do: "1 stalled connection", else: "#{n} stalled connections"
+
+    Crew.Activity.record("flows_stalled", "#{box.name} reset #{flows} in a job's VM",
+      box_id: box.id,
+      metadata: %{"vm_id" => vm.id, "stalled_flows" => n}
+    )
+  end
 
   defp deliver_event(%VM{state: "destroyed"}, _event), do: :ok
 
@@ -254,7 +294,8 @@ defmodule Crew.VMs do
 
     for vm <- vms do
       case Map.get(listed_by_id, vm.id) do
-        %{alive: false, exited: %{cleanup: cleanup, reason: reason}} ->
+        %{alive: false, exited: %{cleanup: cleanup, reason: reason} = exited} ->
+          record_stalled(vm, exited)
           deliver_event(vm, {:exited, reason, if(cleanup == "ok", do: :ok, else: :error)})
 
         # A requested VM's start may still be on its way.

@@ -2,7 +2,7 @@ defmodule Crew.Activity do
   @moduledoc """
   The activity feed (§17.3, Foreman's `Activity`): boxes joining and
   leaving, quarantines, stalls, approvals, image rollouts, CA rotations,
-  OS updates flagged, reboots and rollbacks.
+  stalled connections, OS updates flagged, reboots and rollbacks.
 
   Each event is stored for the dashboard's feed and broadcast on
   `activity`, where every LiveView (through `CrewWeb.UserAuth`) shows it
@@ -18,7 +18,7 @@ defmodule Crew.Activity do
 
   @kinds ~w(box_joined box_online box_offline box_revoked box_quarantined box_needs_approval
             box_approved box_reboot_required box_rebooted box_rolled_back class_stalled
-            image_rollout ca_rotated fork_refused vm_killed notice)
+            image_rollout ca_rotated fork_refused vm_killed flows_stalled notice)
 
   @doc "Subscribes the caller to new events."
   def subscribe, do: Phoenix.PubSub.subscribe(Crew.PubSub, @topic)

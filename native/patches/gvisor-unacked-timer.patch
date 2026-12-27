@@ -1,0 +1,22 @@
+Arm the retransmission timer whenever data is unacknowledged. The sender's
+Outstanding count can be 0 after SACK recovery with bytes still in flight;
+if those were lost, no timer ran to resend them and the peer waited forever.
+Not fixed upstream as of 2026-12-22 (google/gvisor master, snd.go postXmit).
+
+--- a/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go
++++ b/vendor/gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go
+@@ -1065,11 +1065,9 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
+ 			s.schedulePTO()
+ 		} else if !s.resendTimer.enabled() {
+ 			s.probeTimer.disable()
+-			if s.Outstanding > 0 {
+-				// Enable the resend timer if it's not enabled yet and there is
+-				// outstanding data.
+-				s.resendTimer.enable(s.RTO)
+-			}
++			// Enable the resend timer if it's not enabled yet. Outstanding
++			// can be 0 here after loss recovery with data still unacked.
++			s.resendTimer.enable(s.RTO)
+ 		}
+ 	}
+ }

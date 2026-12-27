@@ -19,6 +19,7 @@ defmodule CrewCache.Config do
   | `site4` | `[]` | Initial site4 CIDRs (the agent pushes the rest) |
   | `tag_ttl_ms` | 60000 | The tag micro-cache (§15.3) |
   | `parent_first_byte_ms` | 5000 | How long the parent gets (§15.7) |
+  | `upstream_idle_ms` | 15000 | How long an upstream may send nothing before its request fails |
   | `max_fetches` | 512 | Upstream fetches at once; past that a miss is a 503 |
   | `reserve_step` | 8 MiB | How far ahead a download without a length reserves |
 
@@ -46,6 +47,7 @@ defmodule CrewCache.Config do
             site4: [],
             tag_ttl_ms: 60_000,
             parent_first_byte_ms: 5_000,
+            upstream_idle_ms: 15_000,
             max_fetches: 512,
             reserve_step: 8 * 1024 * 1024,
             net_except: [],

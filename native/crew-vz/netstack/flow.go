@@ -16,16 +16,30 @@ import (
 // watchdog can find stalls, and so whatever is still open when the VM goes
 // gets logged.
 //
-// A stall is a guest that owes an answer and sends nothing at all on the
+// Either end of the guest's side can stall, and each has its own check.
+//
+// The guest: it owes an answer and sends nothing at all on the
 // flow for the stall timeout. It owes one once gVisor's retransmission
 // timer fires after the guest's last segment: the timer runs only while
 // bytes to the guest are unacknowledged or its window is closed. A live
 // guest always answers: it acknowledges data, and when it isn't reading
 // it still answers the window probes gVisor sends every guestMaxRTO at
 // most. So a guest applying backpressure is never a stall, and neither is
-// an idle flow, which arms no timer. The remote side
-// is the macOS kernel's: its retransmission timeout and keepalive end a
-// dead peer, and a live one that stops reading is backpressure too.
+// an idle flow, which arms no timer.
+//
+// The helper's sender (gVisor): bytes are queued for the guest and its
+// window is open, and for the stall timeout none are acknowledged, none
+// are added and no retransmission timer fires. A working sender would have
+// sent them, and have the timer running until they're acknowledged, so one
+// that hasn't has lost track of them and will never send them. What the
+// guest sends meanwhile doesn't count: it's alive, waiting for the bytes,
+// and its keepalives are answered. A closed window is backpressure, and
+// the timer needn't fire during it: each segment from the guest, which
+// carries its window, puts off the next probe.
+//
+// The remote side is the macOS kernel's: its retransmission timeout and
+// keepalive end a dead peer, and a live one that stops reading is
+// backpressure too.
 //
 // The reset aborts the guest's endpoint while it's still connected, so the
 // guest is sent a RST. gVisor's own give-up (retransmissions past
@@ -47,6 +61,10 @@ type flow struct {
 	rto      uint64    // gVisor's retransmission timeouts then
 	owedFrom time.Time // the guest has owed an answer since; zero if it doesn't
 	owedSnap tcpSnap   // the counters then
+
+	stuckFrom time.Time // the sender hasn't moved since; zero if it has nothing it could send
+	stuckSnap tcpSnap   // the counters then
+	stuckSent int64     // the bytes the guest's end had taken then
 }
 
 // flowDir is one direction of a flow.
@@ -125,28 +143,62 @@ func (n *Netstack) watch() {
 	}
 }
 
-// check resets f if the guest has owed an answer on it, and said nothing,
-// for the stall timeout.
+// check resets f if either check has found it stalled for its timeout.
 func (n *Netstack) check(f *flow, now time.Time) {
 	s := n.snap(f.ep)
+	if then, ok := f.guestSilent(s, now, n.stall); ok {
+		n.reset(f, now, s, then, "guest silent while owing an answer")
+	} else if then, ok := f.senderStuck(s, now, max(n.stall, 3*guestMaxRTO(n.stall))); ok {
+		n.reset(f, now, s, then, "bytes queued for the guest and no timer to send them")
+	}
+}
+
+// guestSilent reports whether the guest has owed an answer, and said
+// nothing, for limit, with the counters from when it started to.
+func (f *flow) guestSilent(s tcpSnap, now time.Time, limit time.Duration) (tcpSnap, bool) {
 	switch {
 	case !f.seen || s.segsIn != f.segsIn: // heard from: it owes nothing
 		f.seen, f.segsIn, f.rto, f.owedFrom = true, s.segsIn, s.rtoTimeouts, time.Time{}
-		return
 	case f.owedFrom.IsZero():
 		if s.rtoTimeouts != f.rto {
 			f.owedFrom, f.owedSnap = now, s
 		}
-		return
-	case now.Sub(f.owedFrom) < n.stall || !f.stalled.CompareAndSwap(false, true):
+	default:
+		return f.owedSnap, now.Sub(f.owedFrom) >= limit
+	}
+	return tcpSnap{}, false
+}
+
+// senderStuck reports whether gVisor has had bytes for the guest, and
+// done nothing about them, for limit, with the counters from when it
+// stopped. The limit has to be well past the longest retransmission
+// timeout, which is how long a working sender can be this quiet.
+func (f *flow) senderStuck(s tcpSnap, now time.Time, limit time.Duration) (tcpSnap, bool) {
+	sent := f.toGuest.bytes.Load()
+	if s.queued == 0 || s.sndWnd == 0 {
+		f.stuckFrom = time.Time{}
+		return tcpSnap{}, false
+	}
+	if f.stuckFrom.IsZero() || s.queued != f.stuckSnap.queued || sent != f.stuckSent ||
+		s.rtoTimeouts != f.stuckSnap.rtoTimeouts {
+		f.stuckFrom, f.stuckSnap, f.stuckSent = now, s, sent
+		return tcpSnap{}, false
+	}
+	return f.stuckSnap, now.Sub(f.stuckFrom) >= limit
+}
+
+// reset ends f with a RST to the guest, once, logging why and what
+// happened since then.
+func (n *Netstack) reset(f *flow, now time.Time, s, then tcpSnap, why string) {
+	if !f.stalled.CompareAndSwap(false, true) {
 		return
 	}
 	n.stalledFlows.Add(1)
-	then := f.owedSnap
-	attrs := append(f.attrs(now), "why", "guest silent while owing an answer", "stall_s", n.stall.Seconds())
+	attrs := append(f.attrs(now), "why", why, "stall_s", n.stall.Seconds())
 	attrs = append(attrs, tcpAttrs(f.ep)...)
 	attrs = append(attrs,
 		"during_stall_s", s.at.Sub(then.at).Seconds(),
+		"segs_in_during_stall", s.segsIn-then.segsIn,
 		"segs_out_during_stall", s.segsOut-then.segsOut,
 		"retransmits_during_stall", s.retransmits-then.retransmits,
 		"rto_timeouts_during_stall", s.rtoTimeouts-then.rtoTimeouts,
@@ -163,6 +215,8 @@ type tcpSnap struct {
 	at                                        time.Time
 	segsIn, segsOut, retransmits, rtoTimeouts uint64
 	framesIn, framesOut, framesLost           uint64
+	queued                                    int    // bytes for the guest, unsent or unacknowledged
+	sndWnd                                    uint32 // the guest's receive window; 0 when it's closed
 }
 
 func (n *Netstack) snap(ep tcpip.Endpoint) tcpSnap {
@@ -172,6 +226,11 @@ func (n *Netstack) snap(ep tcpip.Endpoint) tcpSnap {
 		framesOut:  n.link.framesOut.Load(),
 		framesLost: n.link.framesLost.Load(),
 	}
+	s.queued = sendQueue(ep)
+	var info tcpip.TCPInfoOption
+	if err := ep.GetSockOpt(&info); err == nil {
+		s.sndWnd = info.SndWnd
+	}
 	if st, ok := ep.Stats().(*tcp.Stats); ok {
 		s.segsIn = st.SegmentsReceived.Value()
 		s.segsOut = st.SegmentsSent.Value()
@@ -179,6 +238,17 @@ func (n *Netstack) snap(ep tcpip.Endpoint) tcpSnap {
 		s.rtoTimeouts = st.SendErrors.Timeouts.Value()
 	}
 	return s
+}
+
+// sendQueue is the bytes the endpoint holds for the guest. gVisor doesn't
+// answer this for TCP; patches/gvisor-tcp-send-state.patch makes it.
+func sendQueue(ep tcpip.Endpoint) int {
+	q, err := ep.GetSockOptInt(tcpip.SendQueueSizeOption)
+	if err != nil {
+		return 0
+	}
+	// The ACK of a FIN is taken off the count too, leaving it at -1.
+	return max(q, 0)
 }
 
 // attrs describes the flow for a log line.
@@ -221,11 +291,13 @@ func tcpAttrs(ep tcpip.Endpoint) []any {
 			"rtt_ms", info.RTT.Milliseconds(),
 			"rto_ms", info.RTO.Milliseconds(),
 			"cwnd", info.SndCwnd,
+			"snd_wnd", info.SndWnd,
 		)
 	}
 	if q, err := ep.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err == nil {
 		a = append(a, "recv_queue_bytes", q)
 	}
+	a = append(a, "send_queue_bytes", sendQueue(ep))
 	return a
 }
 

@@ -746,6 +746,10 @@ defmodule CrewAgent.VM do
   # plane's finished timeouts cover a guest that doesn't.
   defp after_guest_state(state, _), do: state
 
+  @doc "An exit with the TCP flows its box reset as stalled (§14.3), when there were any."
+  def with_stalled(exit, n) when is_integer(n) and n > 0, do: Map.put(exit, :stalled_flows, n)
+  def with_stalled(exit, _), do: exit
+
   defp finish(state) do
     state = flush(state)
     # Steps still waiting to be coalesced go out before the VM's end.
@@ -755,10 +759,10 @@ defmodule CrewAgent.VM do
           Event.new("vm.steps", %{vm_id: state.vm_id, steps: Enum.map(state.steps, &stringify/1)})
         )
 
-    {code, driver_reason} =
+    {code, driver_reason, stalled} =
       case state.driver.exit_status(state.vm_id) do
-        {:ok, %{code: code, reason: reason}} -> {code, reason}
-        _ -> {0, unknown_exit(state.meta, now_ms())}
+        {:ok, %{code: code, reason: reason} = s} -> {code, reason, s[:stalled_flows]}
+        _ -> {0, unknown_exit(state.meta, now_ms()), nil}
       end
 
     reason = exit_reason(state, code, driver_reason)
@@ -769,22 +773,23 @@ defmodule CrewAgent.VM do
       "code" => code,
       "reason" => reason,
       "at" => now_ms(),
-      "detail" => state.exit_detail
+      "detail" => state.exit_detail,
+      "stalled_flows" => stalled
     }
 
     :ok = SafeFS.write_atomic(Path.join(state.dir, "exited.json"), Jason.encode!(exited), 0o640)
     if cleanup == :ok, do: Cleanup.done(state.vm_id)
 
-    emit(
-      Event.new("vm.exited", %{
-        vm_id: state.vm_id,
-        reason: reason,
-        exit_status: code,
-        uptime_ms: uptime,
-        cleanup: if(cleanup == :ok, do: "ok", else: "error"),
-        detail: state.exit_detail
-      })
-    )
+    event = %{
+      vm_id: state.vm_id,
+      reason: reason,
+      exit_status: code,
+      uptime_ms: uptime,
+      cleanup: if(cleanup == :ok, do: "ok", else: "error"),
+      detail: state.exit_detail
+    }
+
+    emit(Event.new("vm.exited", with_stalled(event, stalled)))
 
     Logger.info("VM #{state.vm_id} exited (#{reason}, status #{code})")
 

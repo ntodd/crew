@@ -14,6 +14,7 @@ defmodule CrewWeb.BoxLive.Show do
   alias CrewWeb.UsageComponents
 
   @usage_days 30
+  @stalled_days 7
   @usage_refresh_ms 60_000
 
   @impl true
@@ -95,6 +96,8 @@ defmodule CrewWeb.BoxLive.Show do
       box: box,
       online: Agents.online?(box.id),
       metrics: Metrics.latest_box(box.id),
+      stalled_flows:
+        VMs.stalled_flows(box.id, DateTime.add(DateTime.utc_now(), -@stalled_days, :day)),
       inventory: VMs.inventory(box.id),
       vms: VMs.box_vms(box.id),
       allocation: VMs.allocation(box.id),
@@ -131,6 +134,11 @@ defmodule CrewWeb.BoxLive.Show do
   defp package_link(_package), do: nil
 
   defp busy_count(vms), do: Enum.count(vms, &(&1.state == "busy"))
+
+  defp stalled(1), do: "1 stalled connection"
+  defp stalled(n), do: "#{n} stalled connections"
+
+  defp stalled_days, do: @stalled_days
 
   defp vm_count(1, nil), do: "1 VM"
   defp vm_count(n, nil), do: "#{n} VMs"
@@ -580,6 +588,13 @@ defmodule CrewWeb.BoxLive.Show do
             </p>
           </div>
           <p :if={is_nil(@metrics)} class="text-sm text-ink-3">No metrics yet.</p>
+          <p
+            :if={@box.type == "mac-vz"}
+            id="stalled-flows"
+            class={["mt-3 text-xs", if(@stalled_flows > 0, do: "text-ink", else: "text-ink-3")]}
+          >
+            {stalled(@stalled_flows)} reset in the last {stalled_days()} days
+          </p>
         </.panel>
 
         <.panel
