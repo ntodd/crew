@@ -300,13 +300,19 @@ defmodule CrewAgent.VM do
         # 8 MiB of bounce buffer, not 64: virtio needs none, and what the
         # kernel keeps is counted in CrewProtocol.GuestMemory.
         "swiotlb=4096",
-        "root=/dev/vda rw rootfstype=ext4",
+        "root=/dev/vda rw rootfstype=ext4" <> root_flags(config),
         "ip=#{lease.guest}::#{lease.gateway}:#{lease.netmask}::eth0:off",
         "crew.vm=#{vm_id} crew.token=#{token} crew.api=http://#{config.service_ip}:7777"
       ],
       " "
     )
   end
+
+  # The disk goes with the VM, so a job's fsync needn't wait for the host's
+  # disk. Cloud Hypervisor always offers the guest a flush and passes it on.
+  # Without this, 300 SQLite commits took 4.0 s, not 0.3 s.
+  defp root_flags(%{driver: "cloud-hypervisor"}), do: " rootflags=nobarrier"
+  defp root_flags(_), do: ""
 
   defp guest_arch do
     if :erlang.system_info(:system_architecture) |> to_string() |> String.contains?("aarch64"),

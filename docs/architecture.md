@@ -236,6 +236,14 @@ that history still shows.
   unless asked, and without them a job moves about a tenth of the
   traffic for nine times the CPU. Concurrent short-lived jobs can stall
   on host compaction when the VMM asks for huge pages.
+- **The guest mounts its disk with `nobarrier`.** Firecracker ran with its
+  default `Unsafe` cache, which offers the guest no flush. Cloud Hypervisor
+  always offers one, has no setting to ignore it, and passes each to the
+  host's disk, where 300 SQLite commits took 4.0 s against 0.5 s under
+  Firecracker. The disk is deleted with its VM, so a flush protects
+  nothing. `rootflags=nobarrier` on the command line brings it to 0.3 s,
+  and works with guest images already released
+  ([measurements](benchmarks/linux-vmm-disk-2026-12-27.md)).
 - **A guest reset ends the VM.** Firecracker x86 exited when the guest
   rebooted (`reboot=k`); Cloud Hypervisor boots it again, on a used disk
   with a token the agent has taken back. `cloud-run` reads the VMM's

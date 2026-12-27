@@ -1776,7 +1776,9 @@ crew-vmctl, with the details this section leaves out, is
     because concurrent short-lived jobs can stall on the host's
     compaction when the VMM asks for them;
   - the clone, raw, with direct I/O: the guest has its own page cache,
-    and a second copy on the host would be charged to the job's unit;
+    and a second copy on the host would be charged to the job's unit. The
+    guest mounts it with `nobarrier` (§13.3), since Cloud Hypervisor
+    passes every flush on to the host's disk;
   - the lease's tap and MAC, with checksum and segmentation offloads on.
     Cloud Hypervisor leaves them off unless asked, and without them a job
     moves about a tenth of the traffic for nine times the CPU;
@@ -2589,6 +2591,9 @@ crew.vm=<vm_id> crew.token=<token> crew.api=http://10.199.0.1:7777
 - **`swiotlb=4096`** holds the bounce buffer to 8 MiB: virtio needs none,
   and what the kernel keeps is counted in `CrewProtocol.GuestMemory`
   (§8.3).
+- **`rootflags=nobarrier`**, after `rootfstype=ext4`, on Cloud Hypervisor
+  only: a job's `fsync` doesn't wait for the host's disk, which the VM's
+  clone won't outlive (§11.3).
 - **A Flatcar box still on Firecracker** boots its guests with its own
   release's arguments: `console=ttyS0 reboot=k panic=1 pci=off quiet
   loglevel=4` on x86_64, and `console=ttyS0 panic=1 quiet loglevel=4` on

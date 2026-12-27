@@ -822,6 +822,19 @@ defmodule CrewAgent.Driver.CloudHypervisorTest do
     end
   end
 
+  # A job's disk goes with its VM, so its fsyncs needn't reach the host's
+  # disk. Cloud Hypervisor always offers the guest a flush, and has no
+  # setting that ignores one.
+  test "Cloud Hypervisor guests mount their disk without write barriers", ctx do
+    for arch <- ["x64", "arm64"] do
+      args = CrewAgent.VM.boot_args(ctx.config, CrewAgent.Net.lease(3), "id", "tok", arch)
+      assert args =~ " root=/dev/vda rw rootfstype=ext4 rootflags=nobarrier "
+    end
+
+    vz = %{ctx.config | driver: "vz"}
+    refute CrewAgent.VM.boot_args(vz, CrewAgent.Net.lease(3), "id", "tok") =~ "rootflags"
+  end
+
   # Whether Crew may reboot the host is crew-vmctl's to say (info's
   # can_reboot), not the driver's name: every Linux box is
   # cloud-hypervisor, and a Flatcar box may be rebooted, a shared host not.
