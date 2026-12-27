@@ -1465,7 +1465,7 @@ both ends. The vocabulary is fixed: there's no generic exec.
 |---|---|---|
 | `op.result` | `op_id`, ok / error {code, message} | Every command |
 | `vm.state` | `vm_id`, `state` ∈ {booted, runner_listening, job_started, job_finished, job_refused}, `at`, `detail` (≤ 1 KiB) | Transitions the agent or guest observes |
-| `vm.exited` | `vm_id`, `reason` ∈ {poweroff, crashed, killed_deadline, killed_stop, killed_disk, boot_failed}, `exit_status`, `uptime_ms`, `cleanup` ok / error | The VMM process is gone and cleanup has run |
+| `vm.exited` | `vm_id`, `reason` ∈ {poweroff, crashed, killed_deadline, killed_stop, killed_disk, boot_failed}, `exit_status`, `uptime_ms`, `cleanup` ok / error, `stalled_flows` (mac-vz, when above 0; §14.3) | The VMM process is gone and cleanup has run |
 | `vm.log` | `vm_id`, `epoch`, `seq`, `lines` [{n, t, step_ref, text, truncated}] | Every 250 ms or 64 KiB (§16.2) |
 | `vm.log.gone` | `vm_id`, `epoch`, `up_to_seq` | The lines asked for are no longer held |
 | `vm.steps` | `vm_id`, `steps` [{ref, name, number, status, started_at, completed_at, conclusion}] (≤ 1000) | At most once a second |
@@ -2626,7 +2626,7 @@ header timeout.
 | `GET /v1/payload` | none | `{jit_config, ca_pem, mirrors, strict_registry_cache, policy: {fork_prs, repo_full_name}, size, labels}` | **Once**. Afterwards 410, recorded as `vm.state` detail `payload_refetch`. A strict start requires the guest header `X-Crew-Strict-Registry-Cache: 1`. Otherwise the agent returns 412 and withholds the payload. |
 | `POST /v1/state` | `{state, at, detail}` | 204, or `{"stop": true}` once a stop is requested | Each state once, forward only, at most 20 per VM. `job_refused` is allowed after `job_started`. |
 | `POST /v1/steps` | `{steps: [...]}` (≤ 1000, ≤ 256 KiB) | 204 or `{"stop": true}` | At most 2 a second. The agent forwards at most 1 `vm.steps` a second, coalesced. |
-| `POST /v1/log` | NDJSON lines `{t, step_ref, text}` | 204, 413 or `{"stop": true}` | ≤ 1 MiB per request, ≤ 8 requests a second. The VM's total is capped at `log_limit_bytes` (default 100 MiB). Past it: 413, and the agent appends a single truncation marker. |
+| `POST /v1/log` | NDJSON lines `{t, step_ref, text}` | 204, 413, 422 or `{"stop": true}` | ≤ 10,000 lines and ≤ 1 MiB per request; ≤ 8 requests and ≤ 24,000 lines a second. Over 10,000 lines: 422, nothing added. The VM's total is capped at `log_limit_bytes` (default 100 MiB). Past it: 413, and the agent appends a single truncation marker. |
 | `POST /v1/metrics` | `{t, cpu_pct, mem_used_mib, mem_total_mib, disk_used_mib, net_rx_bytes, net_tx_bytes}`, and optionally `{mem_peak_mib, oom_kills, cpu_some_us, mem_some_us, mem_full_us}` | 204 or `{"stop": true}` | At most 1 every 2 s |
 | `GET /v1/control` | none | Long poll (≤ 30 s): `{"stop": true}` or 204 | 1 open at a time |
 
@@ -2867,16 +2867,25 @@ VMs don't use it. Instead, each `crew-vz` helper:
   - the destination is in `blocked4`, or in the `site4` list (pushed by the
     agent), **checked on the actual address dialled**; or
   - the VM already has 2048 connections open.
-- **Resets a TCP flow whose guest goes silent:** once bytes to the guest
-  are waiting on an acknowledgement (or its window is closed) and the
-  guest sends nothing on the flow for two minutes, the helper resets it
-  with a RST, so the client sees an error instead of waiting until the
-  job's timeout. Idle flows, and guests that aren't reading but answer
-  window probes, are left alone; the remote side is the macOS kernel's.
-  The retransmission timeout toward the guest is capped at 10 s and
-  gVisor's own give-up, which sends no RST, is pushed past the reset. Each
-  reset is counted (`stalled_flows`) and logged with the guest's TCP
-  state; the final counters go into `vz-exited.json`.
+- **Resets a TCP flow whose bytes for the guest go nowhere for 30 s,**
+  with a RST, so the client sees an error and retries instead of waiting
+  until the job's timeout. That's either:
+  - the guest silent: bytes are waiting on an acknowledgement (or its
+    window is closed), and it sends nothing on the flow; or
+  - the helper's own sender stuck: bytes are queued and the guest's
+    window is open, none are acknowledged, and no retransmission timer fires, whatever the guest
+    sends meanwhile. Two gVisor bugs did this (`native/patches`).
+
+  Idle flows, and guests that aren't reading but answer window probes, are
+  left alone; the remote side is the macOS kernel's. The retransmission
+  timeout toward the guest is capped at 2.5 s and gVisor's own give-up,
+  which sends no RST, is pushed past the reset. Each reset is counted
+  (`stalled_flows`) and logged with the guest's TCP state; the final
+  counters go into `vz-exited.json`. A VM's count, when it isn't 0, goes
+  to the control plane in `vm.exited`, and again in the inventory's
+  `exited`: the activity feed announces it once, and the box's page adds
+  up the last 7 days. An agent sends it only to a control plane whose join
+  reply has `stalled_flows`.
 - **Performance:** spike S4 sets the floor at ≥ 1 Gbit/s for `docker pull`.
 - **This is the vz driver's isolation boundary** (§19.4 #7), and
   conformance item 5 is its acceptance test.
@@ -3151,7 +3160,7 @@ they don't, live log capture doesn't ship.** In that case the job page
 shows steps and timings while the job runs, and GitHub's log afterwards.
 
 **Shipping lines:**
-- **crew-guest → agent:** batches every 250 ms or 64 KiB.
+- **crew-guest → agent:** batches every 250 ms or 64 KiB, at most 10,000 lines per request.
 - **Agent → control plane:**
   - The agent numbers lines (`n`, per VM) and sends `vm.log` with `epoch`
     and `seq`.

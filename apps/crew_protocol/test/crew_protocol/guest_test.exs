@@ -167,6 +167,43 @@ defmodule CrewProtocol.GuestTest do
 
       assert {:ok, [%{text: "a"}, %{text: "b"}], 1} = Guest.parse_ndjson(body, @life)
     end
+
+    test "the line cap counts blank, malformed and unterminated lines" do
+      line = ~s({"text":"ok"})
+      body = String.duplicate("\n", 9_998) <> "junk\n" <> line
+      assert {:ok, [%{text: "ok"}], 9_999} = Guest.parse_ndjson(body, @life)
+      assert {:ok, [%{text: "ok"}], 9_999} = Guest.parse_ndjson(body <> "\n", @life)
+      assert {:error, :too_many_lines} = Guest.parse_ndjson(body <> "\n" <> line, @life)
+
+      assert {:error, :too_many_lines} =
+               Guest.parse_ndjson(String.duplicate("\n", 1_048_576), @life)
+
+      assert {:ok, [], 0} = Guest.parse_ndjson("", @life)
+    end
+
+    test "a MiB of 13-byte records is refused before splitting or decoding any lines" do
+      record = ~s({"text":""}\r\n)
+      body = "         " <> String.duplicate(record, 80_659)
+      assert byte_size(body) == 1_048_576
+
+      # Trace only the parser task, so other tests can still decode JSON.
+      Code.ensure_loaded!(Jason)
+      session = :trace.session_create(:log_parser, self(), [])
+      on_exit(fn -> :trace.session_destroy(session) end)
+      1 = :trace.function(session, {String, :split, 3}, true, [])
+      1 = :trace.function(session, {Jason, :decode, 1}, true, [])
+
+      task =
+        Task.async(fn ->
+          1 = :trace.process(session, self(), true, [:call, :arity])
+          Guest.parse_ndjson(body, @life)
+        end)
+
+      assert {:error, :too_many_lines} = Task.await(task)
+      ref = :trace.delivered(session, task.pid)
+      assert_receive {:trace_delivered, _, ^ref}, 1_000
+      refute_received {:trace, _, :call, _}
+    end
   end
 
   describe "metrics" do

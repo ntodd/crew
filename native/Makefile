@@ -55,7 +55,7 @@ integration: crew-vz
 vendor:
 	GOFLAGS= GOPROXY=https://proxy.golang.org,direct $(GO) mod tidy
 	GOFLAGS= GOPROXY=https://proxy.golang.org,direct $(GO) mod vendor
-	patch -N -F 0 -p1 < patches/gvisor-cubic-ack-window.patch
+	for p in patches/*.patch; do patch -N -F 0 -p1 < $$p || exit 1; done
 
 clean:
 	rm -rf crew-vz/bin crew-vmctl/bin

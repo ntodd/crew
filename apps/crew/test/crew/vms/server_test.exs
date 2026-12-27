@@ -10,6 +10,86 @@ defmodule Crew.VMs.ServerTest do
     :ok
   end
 
+  describe "flows a box reset as stalled" do
+    test "are counted against the box once, and announced", %{box: box, repo: repo} do
+      Crew.Activity.subscribe()
+      since = DateTime.add(DateTime.utc_now(), -7, :day)
+      id = place(box, repo)
+      to_idle(box, id)
+      assert VMs.stalled_flows(box.id, since) == 0
+
+      exited = %{
+        "vm_id" => id,
+        "reason" => "poweroff",
+        "cleanup" => "ok",
+        "stalled_flows" => 2
+      }
+
+      agent_event(box, "vm.exited", exited)
+      assert_receive {:activity, %{kind: "flows_stalled"} = event}
+      assert event.box_id == box.id
+      assert event.message =~ box.name
+      assert event.message =~ "2 stalled connections"
+      await_state(id, "destroyed")
+      assert VMs.stalled_flows(box.id, since) == 2
+
+      # vm.exited is resent until it's acknowledged.
+      agent_event(box, "vm.exited", exited)
+      refute_receive {:activity, %{kind: "flows_stalled"}}, 50
+      assert VMs.stalled_flows(box.id, since) == 2
+      assert VMs.stalled_flows(box.id, DateTime.add(DateTime.utc_now(), 1, :hour)) == 0
+    end
+
+    test "are counted from the inventory when their vm.exited never came", %{box: box, repo: repo} do
+      Crew.Activity.subscribe()
+      id = place(box, repo)
+      to_idle(box, id)
+
+      entry = %{
+        "vm_id" => id,
+        "alive" => false,
+        "exited" => %{"reason" => "poweroff", "cleanup" => "ok", "at" => 5, "stalled_flows" => 3}
+      }
+
+      agent_event(box, "box.inventory", %{"vms" => [entry], "images" => []})
+      assert_receive {:activity, %{kind: "flows_stalled"}}
+      await_state(id, "destroyed")
+      assert VMs.stalled_flows(box.id, DateTime.add(DateTime.utc_now(), -7, :day)) == 3
+    end
+
+    test "count by when they were reported, not when the VM was requested", %{
+      box: box,
+      repo: repo
+    } do
+      id = place(box, repo)
+      to_idle(box, id)
+      long_ago = DateTime.add(DateTime.utc_now(), -8, :day)
+
+      Crew.Repo.update_all(from(v in Crew.VMs.VM, where: v.id == ^id),
+        set: [requested_at: long_ago]
+      )
+
+      agent_event(box, "vm.exited", %{
+        "vm_id" => id,
+        "reason" => "poweroff",
+        "cleanup" => "ok",
+        "stalled_flows" => 1
+      })
+
+      await_state(id, "destroyed")
+      assert VMs.stalled_flows(box.id, DateTime.add(DateTime.utc_now(), -7, :day)) == 1
+    end
+
+    test "aren't announced when there were none", %{box: box, repo: repo} do
+      Crew.Activity.subscribe()
+      id = place(box, repo)
+      to_idle(box, id)
+      agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
+      await_state(id, "destroyed")
+      refute_received {:activity, %{kind: "flows_stalled"}}
+    end
+  end
+
   describe "a placement" do
     test "registers a runner with the class's labels and sends vm.start with its JIT config", %{
       box: box,
@@ -407,7 +487,7 @@ defmodule Crew.VMs.ServerTest do
       # delete is tried again.
       assert_receive {:runner_deleted, path}
       assert String.ends_with?(path, "/#{runner_id}")
-      assert_receive {:runner_deleted, _}
+      assert_receive {:runner_deleted, _}, 1_000
       assert %{state: "finished", alive: false} = VMs.get!(id)
       assert VMs.allocation(box.id).count == 1
 
@@ -436,7 +516,11 @@ defmodule Crew.VMs.ServerTest do
 
       assert_receive {:runner_deleted, _}
       agent_event(box, "vm.exited", %{"vm_id" => id, "reason" => "poweroff", "cleanup" => "ok"})
-      assert_receive {:runner_deleted, _}
+
+      # The cleanup has settled; the runner is still busy, so its delete
+      # keeps being retried.
+      eventually(fn -> VMs.get!(id).fail_reason == "unlinked" end)
+      assert_receive {:runner_deleted, _}, 1_000
       assert %{state: "finished", fail_reason: "unlinked"} = VMs.get!(id)
       assert VMs.allocation(box.id).count == 1
 

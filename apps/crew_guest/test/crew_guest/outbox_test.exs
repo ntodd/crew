@@ -96,7 +96,7 @@ defmodule CrewGuest.OutboxTest do
     end
 
     test "a request is at most 1 MiB, and requests at most 8 a second", %{api: api} do
-      record_request_starts(api)
+      record_outbox_starts()
       o = start_outbox(api)
       sent = lines(1..96, 32_768)
       Outbox.log(o, sent)
@@ -107,13 +107,42 @@ defmodule CrewGuest.OutboxTest do
       assert Enum.all?(reqs, &(&1.bytes <= 1_048_576))
       assert FakeAPI.log_texts(api) == Enum.map(sent, & &1.text)
 
-      # The Outbox starts requests 140 ms apart. The client sees each start
-      # a moment later, but connecting and uploading come after, so they
-      # can't eat into the gap the way they did at the server.
-      starts = request_starts("/v1/log")
+      # Timed where the Outbox starts each request. The client and the
+      # server see it later, by however long its task waited to run, and
+      # a late first task shrinks the first gap they see.
+      starts = outbox_starts(o, :log)
       assert length(starts) == length(reqs)
       gaps = Enum.chunk_every(starts, 2, 1, :discard)
-      assert Enum.all?(gaps, fn [a, b] -> b - a >= 100 end)
+      assert Enum.all?(gaps, fn [a, b] -> b - a >= 140 end)
+    end
+
+    test "short lines are split at the line cap, including the drop marker", %{api: api} do
+      line = %{t: 1, step_ref: nil, text: ""}
+      bytes = byte_size(Jason.encode!(line)) + 1
+      o = start_outbox(api, buffer_bytes: bytes * 10_000)
+      Outbox.log(o, List.duplicate(line, 10_001))
+      assert :ok = Outbox.flush(o, 3_000)
+
+      assert [first, second] = FakeAPI.requests(api, "/v1/log")
+      assert length(first.cast.lines) == 10_000
+      assert hd(first.cast.lines).text =~ "1 log lines dropped"
+      assert [%{text: ""}] = second.cast.lines
+    end
+
+    test "a 422 drops that batch and later logs still go", %{api: api} do
+      FakeAPI.respond(api, "/v1/log", [{422, nil}, {204, nil}])
+      o = start_outbox(api, batch_ms: 60_000, batch_bytes: 1)
+      Outbox.log(o, [%{t: 1, step_ref: nil, text: "refused"}])
+      eventually(fn -> length(FakeAPI.requests(api, "/v1/log")) == 1 end)
+
+      Outbox.log(o, [%{t: 2, step_ref: nil, text: "next"}])
+      assert :ok = Outbox.flush(o, 3_000)
+
+      assert [%{status: 422}, %{status: 204, cast: %{lines: [marker, next]}}] =
+               FakeAPI.requests(api, "/v1/log")
+
+      assert marker.text =~ "1 log lines dropped"
+      assert next.text == "next"
     end
 
     test "text is cleaned before it's sent", %{api: api} do

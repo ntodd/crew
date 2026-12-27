@@ -1272,6 +1272,9 @@ type TCPInfoOption struct {
 	// SndCwnd is the congestion window, in packets.
 	SndCwnd uint32
 
+	// SndWnd is the peer's advertised receive window, in bytes.
+	SndWnd uint32
+
 	// SndSsthresh is the threshold between slow start and congestion
 	// avoidance.
 	SndSsthresh uint32

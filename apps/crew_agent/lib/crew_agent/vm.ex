@@ -38,6 +38,10 @@ defmodule CrewAgent.VM do
 
   # Per-endpoint rates (§13.4): {requests, window_ms}.
   @rates %{steps: {2, 1_000}, log: {8, 1_000}, metrics: {1, 2_000}}
+  # The log endpoint also charges each request by its line count (capped
+  # at the protocol's per-message maximum), so 8 dense requests can't turn
+  # into 80,000 parsed lines a second.
+  @log_lines_per_window 24_000
 
   # -- API ---------------------------------------------------------------------
 
@@ -518,11 +522,14 @@ defmodule CrewAgent.VM do
   def handle_call({:log, body}, _from, state) do
     limit = state.meta["log_limit_bytes"] || 104_857_600
 
-    case rate(state, :log) do
-      {:ok, state} ->
+    case rate_log(state, body) do
+      {:ok, state, line_count} ->
         cond do
           state.log_truncated ->
             {:reply, {:error, :too_large}, state}
+
+          match?({:error, :too_many_lines}, line_count) ->
+            {:reply, {:error, :too_many_lines}, state}
 
           state.log_bytes + byte_size(body) > limit ->
             state =
@@ -741,6 +748,10 @@ defmodule CrewAgent.VM do
   # plane's finished timeouts cover a guest that doesn't.
   defp after_guest_state(state, _), do: state
 
+  @doc "An exit with the TCP flows its box reset as stalled (§14.3), when there were any."
+  def with_stalled(exit, n) when is_integer(n) and n > 0, do: Map.put(exit, :stalled_flows, n)
+  def with_stalled(exit, _), do: exit
+
   defp finish(state) do
     state = flush(state)
     # Steps still waiting to be coalesced go out before the VM's end.
@@ -750,10 +761,10 @@ defmodule CrewAgent.VM do
           Event.new("vm.steps", %{vm_id: state.vm_id, steps: Enum.map(state.steps, &stringify/1)})
         )
 
-    {code, driver_reason} =
+    {code, driver_reason, stalled} =
       case state.driver.exit_status(state.vm_id) do
-        {:ok, %{code: code, reason: reason}} -> {code, reason}
-        _ -> {0, unknown_exit(state.meta, now_ms())}
+        {:ok, %{code: code, reason: reason} = s} -> {code, reason, s[:stalled_flows]}
+        _ -> {0, unknown_exit(state.meta, now_ms()), nil}
       end
 
     reason = exit_reason(state, code, driver_reason)
@@ -764,22 +775,23 @@ defmodule CrewAgent.VM do
       "code" => code,
       "reason" => reason,
       "at" => now_ms(),
-      "detail" => state.exit_detail
+      "detail" => state.exit_detail,
+      "stalled_flows" => stalled
     }
 
     :ok = SafeFS.write_atomic(Path.join(state.dir, "exited.json"), Jason.encode!(exited), 0o640)
     if cleanup == :ok, do: Cleanup.done(state.vm_id)
 
-    emit(
-      Event.new("vm.exited", %{
-        vm_id: state.vm_id,
-        reason: reason,
-        exit_status: code,
-        uptime_ms: uptime,
-        cleanup: if(cleanup == :ok, do: "ok", else: "error"),
-        detail: state.exit_detail
-      })
-    )
+    event = %{
+      vm_id: state.vm_id,
+      reason: reason,
+      exit_status: code,
+      uptime_ms: uptime,
+      cleanup: if(cleanup == :ok, do: "ok", else: "error"),
+      detail: state.exit_detail
+    }
+
+    emit(Event.new("vm.exited", with_stalled(event, stalled)))
 
     Logger.info("VM #{state.vm_id} exited (#{reason}, status #{code})")
 
@@ -958,6 +970,36 @@ defmodule CrewAgent.VM do
     if length(recent) >= limit,
       do: {:error, :rate_limited, state},
       else: {:ok, %{state | rates: Map.put(state.rates, key, [now | recent])}}
+  end
+
+  defp rate_log(state, body) do
+    {limit, window} = Map.fetch!(@rates, :log)
+    now = now_ms()
+    recent = state.rates |> Map.get(:log, []) |> Enum.filter(fn {at, _} -> at > now - window end)
+
+    if length(recent) >= limit do
+      {:error, :rate_limited, state}
+    else
+      count = Guest.count_lines(body)
+
+      charge =
+        case count do
+          {:ok, n} -> n
+          {:error, :too_many_lines} -> Guest.max_lines()
+        end
+
+      used = Enum.reduce(recent, 0, fn {_, lines}, acc -> acc + lines end)
+
+      if used + charge > @log_lines_per_window do
+        # Count the rejected request too, so the line budget can't be
+        # probed endlessly without hitting the request cap.
+        recent = [{now, 0} | recent]
+        {:error, :rate_limited, %{state | rates: Map.put(state.rates, :log, recent)}}
+      else
+        recent = [{now, charge} | recent]
+        {:ok, %{state | rates: Map.put(state.rates, :log, recent)}, count}
+      end
+    end
   end
 
   defp stop_flag(%{stop_requested: true}), do: %{"stop" => true}

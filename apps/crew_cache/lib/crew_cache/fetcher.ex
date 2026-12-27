@@ -6,7 +6,9 @@ defmodule CrewCache.Fetcher do
   wrong kind can't decide the outcome for the right one.
 
   The download runs in its own linked process, writing a temporary file
-  in the store and hashing as it goes; it carries on if the clients go.
+  in the store and hashing as it goes. It starts when the first client
+  joins, so a fetch can't end before anyone is there for its outcome,
+  and it carries on if the clients go.
   Clients `open/1` the fetch and tail the file (`stream/3`), so the
   first byte reaches every client as soon as it's on disk. The last byte
   is held back until the digest is verified: a mismatch cuts every
@@ -224,20 +226,20 @@ defmodule CrewCache.Fetcher do
 
   # -- server -----------------------------------------------------------------
 
+  # The download starts at the first join, not here: open/2 starts the
+  # fetch and then joins it, and a download that ended in between would
+  # take its outcome with it, so the starter would fetch again.
   @impl true
   def init(spec) do
     Process.flag(:trap_exit, true)
-    tmp = Store.tmp_path()
-    counter = :atomics.new(1, signed: false)
-    parent = self()
-    worker = spawn_link(fn -> download(parent, spec, tmp, counter) end)
+    Process.send_after(self(), :unjoined, @idle_ms)
 
     {:ok,
      %{
        spec: spec,
-       tmp: tmp,
-       counter: counter,
-       worker: worker,
+       tmp: Store.tmp_path(),
+       counter: :atomics.new(1, signed: false),
+       worker: nil,
        waiting: [],
        subs: %{},
        parked: [],
@@ -248,7 +250,7 @@ defmodule CrewCache.Fetcher do
 
   @impl true
   def handle_call(:join, {pid, _} = from, state) do
-    state = subscribe(state, pid)
+    state = state |> start_download() |> subscribe(pid)
 
     cond do
       match?({:error, _}, state.done) -> {:reply, state.done, state}
@@ -256,6 +258,14 @@ defmodule CrewCache.Fetcher do
       true -> {:noreply, %{state | waiting: [from | state.waiting]}}
     end
   end
+
+  defp start_download(%{worker: nil} = state) do
+    %{spec: spec, tmp: tmp, counter: counter} = state
+    parent = self()
+    %{state | worker: spawn_link(fn -> download(parent, spec, tmp, counter) end)}
+  end
+
+  defp start_download(state), do: state
 
   defp subscribe(state, pid) do
     if Map.has_key?(state.subs, pid),
@@ -310,6 +320,10 @@ defmodule CrewCache.Fetcher do
        %{state | subs: Map.delete(state.subs, pid), parked: List.delete(state.parked, pid)}}
 
   def handle_info(:linger_over, state), do: {:stop, :normal, state}
+
+  # Its starter never joined (it went between open/2's start and join).
+  def handle_info(:unjoined, %{worker: nil} = state), do: {:stop, :normal, state}
+  def handle_info(:unjoined, state), do: {:noreply, state}
 
   @impl true
   def handle_cast({:leave, pid}, state) do

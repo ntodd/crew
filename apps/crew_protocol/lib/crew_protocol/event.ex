@@ -63,7 +63,10 @@ defmodule CrewProtocol.Event do
       exit_status: {:int, default: 0},
       uptime_ms: {:integer, default: 0},
       cleanup: {{:enum, ["ok", "error"]}, required: true},
-      detail: {:text, max: 1024}
+      detail: {:text, max: 1024},
+      # mac-vz only, and only when there were any (§14.3): the TCP flows
+      # the VM's helper reset because their bytes had stopped moving.
+      stalled_flows: {:integer, min: 0, max: @int32}
     ],
     "vm.log" => [
       vm_id: {:uuid, required: true},
@@ -142,7 +145,8 @@ defmodule CrewProtocol.Event do
                reason: {{:enum, @exit_reasons}, required: true},
                cleanup: {{:enum, ["ok", "error"]}, []},
                exit_status: {:int, default: 0},
-               at: {:integer, required: true}}, []}}}, required: true, max: 1000},
+               at: {:integer, required: true},
+               stalled_flows: {:integer, min: 0, max: @int32}}, []}}}, required: true, max: 1000},
       images:
         {{:list,
           {:object, id: {:uuid, required: true}, state: {{:enum, @image_states}, required: true}}},

@@ -294,15 +294,25 @@ defmodule CrewAgent.Driver.VZ do
     with {:ok, body} <- File.read(path),
          {:ok, %{"code" => code} = record} <- Jason.decode(body) do
       log_stalls(vm_id, record["net"])
-      {:ok, %{code: code, reason: reason(record["reason"])}}
+
+      {:ok,
+       %{
+         code: code,
+         reason: reason(record["reason"]),
+         stalled_flows: stalled_flows(record["net"])
+       }}
     else
       _ -> :unknown
     end
   end
 
+  defp stalled_flows(%{"stalled_flows" => n}) when is_integer(n) and n > 0, do: n
+  defp stalled_flows(_net), do: 0
+
   # The helper resets a TCP flow whose bytes wait untaken past its stall
   # timeout (native/crew-vz/netstack/flow.go). Each one is a job that
-  # would have hung; the VM's vz.log, kept for an hour, has the detail.
+  # would have hung; the VM's vz.log, kept for an hour, has the detail,
+  # and vm.exited takes the count to the control plane.
   defp log_stalls(vm_id, %{"stalled_flows" => n} = net) when is_integer(n) and n > 0 do
     Logger.warning(
       "VM #{vm_id}: crew-vz reset #{n} stalled TCP flows " <>

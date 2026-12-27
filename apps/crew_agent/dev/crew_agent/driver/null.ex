@@ -107,10 +107,18 @@ defmodule CrewAgent.Driver.Null do
     case File.read(path) do
       {:ok, body} ->
         [code | rest] = String.split(String.trim(body), " ")
-        {:ok, %{code: String.to_integer(code), reason: List.first(rest)}}
+        {:ok, %{code: String.to_integer(code), reason: List.first(rest), stalled_flows: stalled_flows(vm_id)}}
 
       _ ->
         :unknown
+    end
+  end
+
+  # Tests write it, standing in for the vz helper's count.
+  defp stalled_flows(vm_id) do
+    case File.read(Path.join(Config.vm_dir(Config.get(), vm_id), "null-stalled-flows")) do
+      {:ok, n} -> String.to_integer(n)
+      _ -> 0
     end
   end
 

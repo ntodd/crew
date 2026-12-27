@@ -24,7 +24,7 @@ defmodule CrewWeb.AgentChannel do
 
       send(self(), :after_join)
 
-      {:ok, %{inventory_cleanup: true},
+      {:ok, %{inventory_cleanup: true, stalled_flows: true},
        socket |> assign(:box, box) |> assign(:join, join) |> assign(:directory, directory)}
     else
       {:error, :unauthorized} -> {:error, %{reason: "unauthorized"}}

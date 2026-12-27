@@ -13,6 +13,10 @@ defmodule CrewGuest.FakeAPI do
   `{status, json_or_nil}`, `:drop` (the connection is killed, so the
   client sees a transport error) or `{:delay, ms, answer}`. The last
   scripted answer for a path is kept and repeats.
+
+  With `on_arrival: pid`, each request sends `pid` a
+  `{:fake_api_arrived, path, at}` as soon as it's stamped, before its body
+  is read.
   """
 
   use GenServer
@@ -81,7 +85,7 @@ defmodule CrewGuest.FakeAPI do
 
     {:ok, server} =
       Bandit.start_link(
-        plug: {CrewGuest.FakeAPI.Plug, self()},
+        plug: {CrewGuest.FakeAPI.Plug, {self(), Keyword.get(opts, :on_arrival)}},
         ip: :loopback,
         port: Keyword.get(opts, :port, 0),
         startup_log: false
@@ -175,12 +179,13 @@ defmodule CrewGuest.FakeAPI do
     @moduledoc false
     import Elixir.Plug.Conn
 
-    def init(api), do: api
+    def init({_api, _on_arrival} = opts), do: opts
 
-    def call(conn, api) do
+    def call(conn, {api, on_arrival}) do
       # Stamped before the body is read, so a slow upload doesn't make the
       # request look like it started late.
       at = System.monotonic_time(:millisecond)
+      if on_arrival, do: send(on_arrival, {:fake_api_arrived, conn.request_path, at})
       {:ok, raw, conn} = read_body(conn, length: 64_000_000)
 
       req = %{

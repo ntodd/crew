@@ -156,7 +156,13 @@ defmodule CrewAgent.Connection do
     after_update(socket.assigns.config)
     Reporter.report_now()
     VMs.connected()
-    {:ok, assign(socket, joined: true, inventory_cleanup: reply["inventory_cleanup"] == true)}
+
+    {:ok,
+     assign(socket,
+       joined: true,
+       inventory_cleanup: reply["inventory_cleanup"] == true,
+       stalled_flows: reply["stalled_flows"] == true
+     )}
   end
 
   defp after_update(config) do
@@ -299,28 +305,41 @@ defmodule CrewAgent.Connection do
   # invalid UTF-8 byte would raise there and take this process with it,
   # again on every reconnect for a result. Scrubbed here as a last line.
   defp safe_push(socket, event) do
-    wire = Event.to_wire(event)
-
-    wire =
-      if event.type == "box.inventory" and socket.assigns[:inventory_cleanup] != true do
-        update_in(wire, ["payload", "vms"], fn vms ->
-          Enum.map(vms, fn
-            %{"exited" => exit} = entry when is_map(exit) ->
-              Map.put(entry, "exited", Map.delete(exit, "cleanup"))
-
-            entry ->
-              entry
-          end)
-        end)
-      else
-        wire
-      end
-
-    push(socket, socket.assigns.topic, "event", wire)
+    push(socket, socket.assigns.topic, "event", wire(event, socket.assigns))
   catch
     kind, reason ->
       {:error, {:push_failed, Exception.format_banner(kind, reason)}}
   end
+
+  @doc false
+  # The event without the fields an older control plane refuses: its join
+  # reply names the ones it knows. A refused vm.exited is dropped, and the
+  # VM would hold its place until the next inventory.
+  def wire(event, caps) do
+    unknown =
+      for {cap, field} <- [inventory_cleanup: "cleanup", stalled_flows: "stalled_flows"],
+          caps[cap] != true,
+          do: field
+
+    event |> Event.to_wire() |> drop_unknown(unknown)
+  end
+
+  defp drop_unknown(%{"type" => "vm.exited"} = wire, unknown),
+    do: update_in(wire, ["payload"], &Map.drop(&1, unknown -- ["cleanup"]))
+
+  defp drop_unknown(%{"type" => "box.inventory"} = wire, unknown) do
+    update_in(wire, ["payload", "vms"], fn vms ->
+      Enum.map(vms, fn
+        %{"exited" => exit} = entry when is_map(exit) ->
+          Map.put(entry, "exited", Map.drop(exit, unknown))
+
+        entry ->
+          entry
+      end)
+    end)
+  end
+
+  defp drop_unknown(wire, _unknown), do: wire
 
   defp describe({:upgrade_failure, %{status_code: status}}), do: "refused with HTTP #{status}"
   defp describe(reason), do: inspect(reason)

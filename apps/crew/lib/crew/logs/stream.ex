@@ -35,23 +35,23 @@ defmodule Crew.Logs.Stream do
     Map.get(Application.get_env(:crew, :log_timers_ms, %{}), name, defaults[name])
   end
 
-  def start_link(vm_id),
-    do:
-      GenServer.start_link(__MODULE__, vm_id,
-        name: {:via, Registry, {@registry, {:log_stream, vm_id}}}
-      )
+  def start_link(vm_id), do: GenServer.start_link(__MODULE__, vm_id, name: name(vm_id))
+
+  defp name(vm_id), do: {:via, Registry, {@registry, {:log_stream, vm_id}}}
 
   def child_spec(vm_id),
     do: %{id: {__MODULE__, vm_id}, start: {__MODULE__, :start_link, [vm_id]}, restart: :temporary}
 
   @doc "Hands an agent's log event to the VM's stream, starting it if need be."
   def deliver(vm_id, message) do
+    # Not Registry.lookup/2: it lists a stream that's died until the
+    # Registry has handled the exit, and a batch cast to it is lost.
     pid =
-      case Registry.lookup(@registry, {:log_stream, vm_id}) do
-        [{pid, _}] ->
+      case GenServer.whereis(name(vm_id)) do
+        pid when is_pid(pid) ->
           pid
 
-        [] ->
+        nil ->
           case DynamicSupervisor.start_child(Crew.Logs.Supervisor, {__MODULE__, vm_id}) do
             {:ok, pid} -> pid
             {:error, {:already_started, pid}} -> pid

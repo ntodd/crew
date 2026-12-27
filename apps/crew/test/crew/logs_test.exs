@@ -136,6 +136,38 @@ defmodule Crew.LogsTest do
     assert Process.whereis(Crew.Logs.Supervisor) == sup
   end
 
+  test "a batch that comes before the Registry has dropped a dead stream opens a new one", %{
+    box: box,
+    vm_id: id
+  } do
+    log(box, id, 1, lines(1..1))
+    [{pid, _}] = Registry.lookup(Crew.Registry, {:log_stream, id})
+    :sys.get_state(pid)
+
+    # The Registry drops a dead process's names when its partition gets
+    # the exit, after anyone watching has seen it go. Hold the partition
+    # so the dead stream stays listed while the next batch arrives.
+    # (Crew.Registry has one partition; with more, this one may not be
+    # the stream's, and the lookup below fails.)
+    partition = Process.whereis(Crew.Registry.PIDPartition0)
+    # A test that times out never reaches `after`.
+    on_exit(fn -> :sys.resume(partition) end)
+    :sys.suspend(partition)
+
+    try do
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert [{^pid, _}] = Registry.lookup(Crew.Registry, {:log_stream, id})
+
+      log(box, id, 2, lines(2..2))
+    after
+      :sys.resume(partition)
+    end
+
+    await_texts(id, ["line 1", "line 2"])
+  end
+
   test "vm.log.gone marks the lost lines at once", %{box: box, vm_id: id} do
     log(box, id, 1, lines(1..2))
     log(box, id, 4, lines(9..9))

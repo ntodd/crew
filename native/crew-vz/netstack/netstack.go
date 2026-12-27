@@ -12,9 +12,9 @@
 //     process as the Mac, after blocked4/site4 checks on the socket address
 //     actually connected (net.Dialer.Control).
 //   - Refusals are RST for TCP and ICMP port unreachable for UDP.
-//   - A TCP flow with bytes queued for a guest that has sent nothing on
-//     it for StallTimeout is reset (flow.go), so a wedged flow fails and
-//     the client can retry, instead of a job hanging until its timeout.
+//   - A TCP flow whose bytes for the guest have gone nowhere for
+//     StallTimeout is reset (flow.go), so a wedged flow fails and the
+//     client can retry, instead of a job hanging until its timeout.
 package netstack
 
 import (
@@ -59,12 +59,14 @@ const (
 	copyBufSmall = 16 << 10
 	copyBufLarge = 128 << 10
 
-	// DefaultStallTimeout is how long a guest may say nothing on a flow
-	// with bytes queued for it before the flow is reset. The guest is
-	// microseconds away and, with guestMaxRTO, hears a retransmission or
-	// a window probe every few seconds, which a live guest answers even
-	// when it isn't reading: two minutes of nothing is a wedge.
-	DefaultStallTimeout = 2 * time.Minute
+	// DefaultStallTimeout is how long bytes for the guest may go nowhere
+	// before their flow is reset: the guest silent while it owes an
+	// answer, or the helper's sender stuck. The guest is microseconds
+	// away and, with guestMaxRTO, hears a retransmission or a window
+	// probe at least every 2.5 s, which a live guest answers even when it
+	// isn't reading: a dozen unanswered is a wedge, and a job waiting on
+	// it gets its error in seconds.
+	DefaultStallTimeout = 30 * time.Second
 	// maxClosingFlowLogs caps the flows logged when the network closes.
 	maxClosingFlowLogs = 32
 )
@@ -84,9 +86,8 @@ type Options struct {
 	// default checks Policy.CheckDialAddress in net.Dialer.Control.
 	DialDirect DialFunc
 
-	// StallTimeout is how long a TCP flow may have bytes queued for the
-	// guest while the guest sends nothing on it before it's reset. Zero
-	// means DefaultStallTimeout.
+	// StallTimeout is how long a TCP flow's bytes for the guest may go
+	// nowhere before it's reset. Zero means DefaultStallTimeout.
 	StallTimeout time.Duration
 
 	Logger *slog.Logger

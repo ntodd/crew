@@ -12,6 +12,9 @@ defmodule CrewCache.Upstream do
   - **Every connection goes through `CrewCache.Dial`**, so the upstream
     and every redirect target are resolved by the cache and refused in
     blocked4 or site4. One Finch pool per host.
+  - **An upstream that sends nothing** for `upstream_idle_ms` (15 s) fails
+    its request, headers or body, so a blob that stops arriving is cut
+    short and the client retries it.
   - Nothing here logs a header or a token.
 
   A `:sink` gets the final 2xx response's headers and body as they
@@ -162,7 +165,7 @@ defmodule CrewCache.Upstream do
           Keyword.get(opts, :finch, @finch),
           acc,
           &step(&1, &2, sink, max_body),
-          receive_timeout: Keyword.get(opts, :receive_timeout, 30_000),
+          receive_timeout: Keyword.get(opts, :receive_timeout, Config.get().upstream_idle_ms),
           pool_timeout: Keyword.get(opts, :pool_timeout, 10_000)
         )
       rescue

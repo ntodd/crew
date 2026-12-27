@@ -27,8 +27,13 @@ defmodule CrewAgent.ReviewFixesTest do
   test "retained log batches count every line, not just its text" do
     vm_id = start()
     token = token_of(vm_id)
-    body = String.duplicate(~s({"text":""}\n), 20_000)
-    Req.post!(api() <> "/v1/log", body: body, auth: {:bearer, token}, retry: false)
+    body = String.duplicate(~s({"text":""}\n), 10_000)
+
+    for _ <- 1..2 do
+      assert %{status: 204} =
+               Req.post!(api() <> "/v1/log", body: body, auth: {:bearer, token}, retry: false)
+    end
+
     state = :sys.get_state(VM.whereis(vm_id))
     assert state.unacked_bytes + state.pending_bytes >= 20_000 * 32
     VMs.stop(vm_id, true, 0)
