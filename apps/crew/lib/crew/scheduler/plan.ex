@@ -632,7 +632,7 @@ defmodule Crew.Scheduler.Plan do
   agent's eviction order) it can spare. Besides the ready ones
   `remove_images` would spare, an image the box failed can go: the
   agent lists only images on its disk, and one there it can't boot (a
-  0.3.2 x64 image after a move to Cloud Hypervisor) holds room its
+  0.3.3 x64 image after a move to Cloud Hypervisor) holds room its
   replacement may need, so it lists those first.
   """
   def pressure_eviction(snap, box_id, lru) do

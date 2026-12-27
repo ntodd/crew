@@ -1827,7 +1827,7 @@ crew-vmctl, with the details this section leaves out, is
   `cloud-run`: a `/dev/kvm` owned by a group other than root's, and
   Landlock.
 
-**Before Cloud Hypervisor.** Crew 0.3.2 and earlier ran Flatcar boxes'
+**Before Cloud Hypervisor.** Crew 0.3.3 and earlier ran Flatcar boxes'
 VMs under Firecracker (1.17.0 last) and its jailer: the unit's main
 process was jailer, which `exec`ed the VMM in a chroot as the lease's
 uid (S10), with `--no-api` and the whole configuration in a

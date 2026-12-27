@@ -341,7 +341,7 @@ defmodule Crew.Scheduler.PlanTest do
       assert Plan.pressure_eviction(snap, "box-a", ~w(img-4 img-1)) == nil
     end
 
-    # An image on the box's disk that it can't boot (failed: a 0.3.2 x64
+    # An image on the box's disk that it can't boot (failed: a 0.3.3 x64
     # image after a move to Cloud Hypervisor) holds room its replacement
     # may need. The agent lists such images first; the default and one a
     # VM started from still stay.

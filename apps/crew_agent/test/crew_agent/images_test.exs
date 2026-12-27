@@ -288,7 +288,7 @@ defmodule CrewAgent.ImagesTest do
   end
 
   # Cloud Hypervisor boots an x86-64 kernel only at its PVH entry (Xen's
-  # PHYS32_ENTRY ELF note), which guest images up to 0.3.2 don't have:
+  # PHYS32_ENTRY ELF note), which guest images up to 0.3.3 don't have:
   # a box that ran them under Firecracker still has them on disk.
   describe "on an x86-64 Cloud Hypervisor box, a kernel without a PVH entry" do
     setup ctx do
@@ -318,7 +318,7 @@ defmodule CrewAgent.ImagesTest do
 
       assert {:error, why} = Images.usable(ctx.x64, old)
       assert why =~ "isn't an ELF vmlinux with a PVH entry"
-      assert why =~ "0.3.2"
+      assert why =~ "0.3.3"
       assert why =~ "default"
       assert Images.usable(ctx.x64, new) == :ok
       assert Images.unusable(ctx.x64) == [{old, why}]

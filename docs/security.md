@@ -111,7 +111,7 @@ departs.
   reboot it.
 
 **Flatcar boxes not yet moved** run Firecracker and its jailer on the
-agent they have, Crew 0.3.2's or earlier, with that release's
+agent they have, Crew 0.3.3's or earlier, with that release's
 protections: a chroot per VM, the same per-lease uid and gid, a private
 `/dev/kvm` and `tun` node, seccomp, and `--no-api` with the whole
 configuration in a file. They get no agent updates, security fixes

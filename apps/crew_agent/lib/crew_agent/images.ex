@@ -32,14 +32,14 @@ defmodule CrewAgent.Images do
   end
 
   @no_pvh "the image's kernel isn't an ELF vmlinux with a PVH entry, which Crew needs to boot " <>
-            "an x86-64 guest under Cloud Hypervisor (guest images up to 0.3.2 were built " <>
+            "an x86-64 guest under Cloud Hypervisor (guest images up to 0.3.3 were built " <>
             "without one): make a newer x64 image the default"
 
   @doc """
   Whether this box can boot the image's kernel: `:ok`, or `{:error,
   why}` for the admin. Crew boots an x86-64 guest under Cloud
   Hypervisor only from an ELF `vmlinux` with a PVH entry
-  (`CrewAgent.Images.Kernel`), which guest images up to 0.3.2 lack; on
+  (`CrewAgent.Images.Kernel`), which guest images up to 0.3.3 lack; on
   arm64 it boots the `Image` as it is, and the other drivers take any
   kernel.
   """
@@ -176,7 +176,7 @@ defmodule CrewAgent.Images do
   @doc """
   The images here in the order an image pressure report offers them for
   eviction: first those prepared here that this box can't boot
-  (`unusable/1`, say a 0.3.2 x64 image after a move to Cloud
+  (`unusable/1`, say a 0.3.3 x64 image after a move to Cloud
   Hypervisor), which hold room their replacement may need; then the
   ready ones, least recently used first. Images prepared before access
   tracking count from their ready marker. A VM's image is the control

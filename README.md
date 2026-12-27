@@ -79,7 +79,7 @@ A fleet can mix types.
 All three Linux types run job VMs with Cloud Hypervisor. The `linux-metal`
 and `linux-vm` types run the same Flatcar image and agent and differ only
 in how they are installed. For how each type isolates a job, see the
-[security model](docs/security.md). A Flatcar box added on Crew 0.3.2 or
+[security model](docs/security.md). A Flatcar box added on Crew 0.3.3 or
 earlier still runs Firecracker until you reprovision it: follow the
 [Cloud Hypervisor move](docs/setup/upgrading.md#move-a-flatcar-box-from-firecracker-to-cloud-hypervisor).
 For an existing nested Mac worker, follow the

@@ -3,7 +3,7 @@ defmodule CrewAgent.Images.Kernel do
   Whether Cloud Hypervisor boots a guest kernel on x86-64 at its PVH
   entry point, which the kernel names in a PT_NOTE segment: Xen's
   `XEN_ELFNOTE_PHYS32_ENTRY` (note name "Xen", type 18), present when
-  it's built with `CONFIG_PVH`. Guest images up to 0.3.2 were built
+  it's built with `CONFIG_PVH`. Guest images up to 0.3.3 were built
   without it, for Firecracker, which starts the kernel at its ELF entry.
 
   Cloud Hypervisor v54.1 loads the kernel with linux-loader 0.14.0's

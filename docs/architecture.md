@@ -165,7 +165,7 @@ The other spikes are recorded here as they run.
 
 Every Linux box runs its VMs under Cloud Hypervisor
 (`CrewAgent.Driver.CloudHypervisor`, spec §11.3). Flatcar boxes ran
-Firecracker and its jailer through Crew 0.3.2; the notes below say where
+Firecracker and its jailer through Crew 0.3.3; the notes below say where
 that history still shows.
 
 - **crew-vmctl** (`native/crew-vmctl`, Go, standard library and the
@@ -389,7 +389,7 @@ that history still shows.
   Foreman's manifest at the commit `fetch-cloud-hypervisor.sh` names,
   aarch64 by `packaging/release/cloud-hypervisor-aarch64.sha256`, and the
   fetch fails if they name different versions. Firecracker 1.17.0 was
-  pinned in `native/crew-vmctl/firecracker.env` through 0.3.2.
+  pinned in `native/crew-vmctl/firecracker.env` through 0.3.3.
 - **Measured** on the M3's Flatcar VM (arm64, nested), under Firecracker:
   crew-guest fetched its payload about 1.9 s after `vm.start`; a forced
   stop's `vm.exited` came about 1.2 s after `vm.stop`, mostly the agent's
@@ -828,7 +828,7 @@ that history still shows.
   `etc/nft.conf`, `etc/connlimit.rules`, and crew-vmctl's five units in
   `etc/systemd/` (`native/crew-vmctl/etc/systemd`); the cache's,
   `bin/crew_cache`. The install refuses a release without any of them.
-  Releases up to 0.3.2 carried `bin/jailer` and `bin/firecracker`
+  Releases up to 0.3.3 carried `bin/jailer` and `bin/firecracker`
   instead, and no `bin/cloud-hypervisor`; builds from before every Linux
   box ran Cloud Hypervisor put it in linux-amd64's alone, for native
   workers.
@@ -967,7 +967,7 @@ that history still shows.
   an approval: an old agent that has only joined would refuse it.
 - **An x86-64 guest image needs a PVH entry** to boot under Cloud
   Hypervisor, which starts a `vmlinux` only there (Xen's
-  `PHYS32_ENTRY` note); images up to 0.3.2 were built without
+  `PHYS32_ENTRY` note); images up to 0.3.3 were built without
   `CONFIG_PVH`. On an x86-64 box the agent reads the kernel's ELF
   program headers and notes (`CrewAgent.Images.Kernel`, bounded reads),
   and an image without one isn't ready: the inventory says failed,
@@ -988,7 +988,7 @@ that history still shows.
   the page shows the failure, and clearing the pin puts it right), and
   the version boxes follow passes over prereleases while a full release
   is stored: were the first Cloud Hypervisor release a prerelease, with
-  0.3.2 still in the store, Ignitions would bring 0.3.2, which moves no
+  0.3.3 still in the store, Ignitions would bring 0.3.3, which moves no
   box and which a new box's install refuses. The first one has to be a
   full release. Reading `bin/cloud-hypervisor` from the tarball when a
   release is registered would settle both.
@@ -1606,7 +1606,7 @@ unused one) and 2100 connections at once.
 
 These runs are the record from before Linux boxes moved to Cloud
 Hypervisor: the `firecracker` column is Firecracker 1.17.0 under its
-jailer, the setup Flatcar boxes ran through Crew 0.3.2. The findings
+jailer, the setup Flatcar boxes ran through Crew 0.3.3. The findings
 and gaps after the table come from these runs.
 
 Both suites ran again in full on 2026-11-05, after the memory fix

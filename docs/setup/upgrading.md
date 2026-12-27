@@ -169,7 +169,7 @@ release notes say when the protocol changes.
 ## Move a Flatcar box from Firecracker to Cloud Hypervisor
 
 Every Linux box now runs its job VMs under Cloud Hypervisor. A
-`linux-metal` or `linux-vm` box added on Crew 0.3.2 or earlier runs them
+`linux-metal` or `linux-vm` box added on Crew 0.3.3 or earlier runs them
 under Firecracker, and keeps doing so on the agent it has until you
 reprovision it: a new OS disk over its data, from an Ignition that
 brings the new release. The box keeps its data, name, identity and
@@ -177,13 +177,13 @@ tailnet node, and jobs, labels and sizes work as before. Each box takes
 one reboot, and no jobs from the drain until you accept its new
 capabilities.
 
-1. Update the control plane first, to a release after 0.3.2, as above.
+1. Update the control plane first, to a release after 0.3.3, as above.
    Its image carries the release the boxes move to. **Deployment** then
    lists every box still on Firecracker under **Boxes to reprovision**.
 2. **Before you reprovision an x86-64 box,** make this release's x64
    guest image the x64 default on the **Images** page (the newest is,
    unless an older one is pinned: pin this one instead), and wait until
-   the page shows it ready on the box. Guest images up to 0.3.2 were
+   the page shows it ready on the box. Guest images up to 0.3.3 were
    built without the PVH entry Cloud Hypervisor needs to boot an x86-64
    kernel. Once the box has moved, its agent reports such an image as
    failed, saying why, and the box can't run a job until it has an
@@ -195,9 +195,9 @@ capabilities.
    architecture. The panel names the release the Ignition brings (it
    should be the one you updated to); if it says this control plane has
    no release for the target, the Ignition can't move the box. If it
-   names 0.3.2, stop: boxes follow the newest full release ahead of any
+   names 0.3.3, stop: boxes follow the newest full release ahead of any
    prerelease, so a control plane running a prerelease still hands out
-   0.3.2, which leaves a box on Firecracker and can't be installed on a
+   0.3.3, which leaves a box on Firecracker and can't be installed on a
    new one. Move boxes with a full release. On a
    `linux-metal` box, check the OS disk's `/dev/disk/by-id/` path (the
    page fills in the one the box was added with) and, on a box with a
