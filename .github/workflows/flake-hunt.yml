@@ -55,8 +55,10 @@ jobs:
       runs-on: crew-4x2
       agent-workflow: agent-ready.yml
       working-directory: apps/crew
-      shards: ${{ github.event_name == 'pull_request' && 2 || 4 }}
-      runs-per-shard: ${{ github.event_name == 'pull_request' && 2 || 25 }}
+      # This suite takes 70 seconds a run on the fastest box and up to 195
+      # on the slowest, so 25 runs don't fit in a shard's 60 minutes.
+      shards: ${{ github.event_name == 'pull_request' && 2 || 10 }}
+      runs-per-shard: ${{ github.event_name == 'pull_request' && 2 || 10 }}
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 
